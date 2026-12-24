@@ -9,9 +9,7 @@
     "installationFree": false,
     "pages": "$profile:main_pages",
     "requestPermissions": [
-      { "name": "ohos.permission.VIBRATE" },
-      { "name": "ohos.permission.ACCELEROMETER" },
-      { "name": "ohos.permission.GYROSCOPE" }
+      { "name": "ohos.permission.VIBRATE" }
     ],
     "abilities": [
       {

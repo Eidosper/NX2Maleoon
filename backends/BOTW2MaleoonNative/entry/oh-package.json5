@@ -1,7 +1,7 @@
 {
   "name": "entry",
   "version": "0.2.0",
-  "description": "botwrecomp backend for NX2Harmony: launcher, settings, game page with touch and physical controllers.",
+  "description": "NX2Maleoon minimal HarmonyOS shell: backend switch, start button, status line, SDL3 XComponent.",
   "main": "",
   "author": "",
   "license": "",

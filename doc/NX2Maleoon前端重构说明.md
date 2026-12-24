@@ -1,6 +1,6 @@
 # NX2Maleoon 前端重构说明（任务书）
 
-日期：2026-12-25　状态：M1 已完成，M2 实施中
+日期：2026-12-25　状态：M1 完成；M2 壳+CLI 已验收（3.3 第 2 条随 M3 首轮 HQF 完成）；M3 进行中
 
 ## 1. 背景与目标
 
@@ -19,6 +19,8 @@
 | 迭代通道 | **HQF 增量包为默认**（只替换已存在的 `libmain.so`，约 6.2MB）。不适用（新增 so / ArkTS / 资源 / 其它 so 变化）或安装失败 → 退回完整 HAP 安装。 |
 | 壳文件化 | 暂不做（从 files 目录 dlopen 受命名空间限制、还要加 loader），留作以后可选。 |
 | 极简前端范围 | 首页：[NVN]/[MLN] 切换 + 开始游戏 + 一行状态/日志摘要；内嵌原 settings/launcher ini 模板注入 `driver_env`；触控走 SDL 默认；不搬旧设置/存档/作弊/诊断页。 |
+| **可 CLI 驱动（不靠截图和模拟点按）** | 新前端必须能被命令行直接驱动和观测：按后端/env 启动、**注入游戏输入**（按 A、方向、按键序列/长按等）、查询状态（进程 / 启动阶段 / 帧数 / 日志尾行）、抓图、切段拉日志。验收与调试流程不再依赖“截图判读 + `uitest uiInput click` 模拟点按”（旧 `temp\drive_run.ps1` 那种方式退役）。壳侧要暴露对应的状态/输入接口（NAPI 或运行时脚本输入 env），M2 起可用，M4 收口进 `nx2m` CLI。 |
+| **真机安装确认** | **装 HAP 不用逐次询问**（用户 2026-12-25 明确）：`build_hap.ps1` 成功后可直接 `hdc install -r` 到真机验证；HQF 补丁同样直接 `build_hqf.ps1 -Push`。仅回滚到旧 HAP 或换包名（新沙箱）前说明影响即可。 |
 | 文档 | 本文件、`doc\参考项目.md`、`doc\调试指南.md`；MLN 技术文档放 `doc\`，日志/证据放 `log\`（已 gitignore）。 |
 
 **包名配置**（优先级从高到低）：
@@ -73,9 +75,12 @@
   - `nx2m build runtime|gamelib|hap|hqf`
   - `nx2m push [--full]`：默认走 hqf，`--full` 强制整包 HAP
   - `nx2m run [--backend nvn|mln] [--env k=v,...]`：写 settings/launcher ini → force-stop → `aa start`
+  - `nx2m input <seq>`：**注入游戏输入**（如 `a`=按 A、`a:500`=按住 500ms、`down,a`=方向+A 序列）；从标题→加载提示页→读档全用输入完成，不靠 `uitest uiInput click` 模拟点按
+  - `nx2m status` / `nx2m wait <cond>`：查询或等待状态（进程存活、启动阶段、帧数 > 0、日志出现某行），脚本据此判成功/失败而不是截图看
   - `nx2m shot <file>`：`snapshot_display` + `hdc file recv`
   - `nx2m log <file>`：拉 `botwrecomp.log` 并按起始行切段
   - `nx2m env`：看/改 bundle、设备、hdc 端口
+- 壳/运行时侧要为 CLI 暴露同一套能力：启动阶段与帧数（`bootStatus()` / `isStarted()`）已有；**输入注入**优先接运行时既有的脚本输入（env 脚本）或 `setPadKey` / `setTouchButton` 这类 NAPI，并可由 PC 侧经 `hdc`（`aa start` 参数 / `uitest` / 文件 / 端口）单条命令触发，无需改 HAP 重装。
 - 取代 `temp\drive_run.ps1`、`temp\watch_run.ps1`（当前写死 pkg）和 `temp\nx2h`（签名材料读取可保留，最终直接调用 hap-sign-tool / app_packing_tool）。
 - 配置文件统一放 `D:\NX2Maleoon\nx2m.local.json`（设备串号、hdc 端口、bundleName、测试编号前缀 nvn_/mln_）。
 - PC 渲染容器最后做。
@@ -85,9 +90,9 @@
 | 阶段 | 内容 | 出口 | 状态 |
 |---|---|---|---|
 | M1 | 配置（bundle 可调）+ HQF 脚本化 + 真实验证（内容不同的 libmain.so 走 hqf 生效） | 一条命令推 hqf 并看到新日志 | **完成 2026-12-25** |
-| M2 | 极简 HAP 前端（NVN 正确） | 验收 3.3 前两条 | 实施中 |
-| M3 | MLN 走 HQF 闭环迭代 | 下一轮 MLN 调试只用 hqf | |
-| M4 | PC 端 CLI | temp 脚本退役 | |
+| M2 | 极简 HAP 前端（NVN 正确） | 验收 3.3 前两条；NVN 标题/加载提示页/读档由 CLI 注入输入走通（不靠截图+模拟点按） | 实施中 |
+| M3 | MLN 走 HQF 闭环迭代 | 下一轮 MLN 调试只用 hqf，验证同样用 CLI 驱动 | |
+| M4 | PC 端 CLI | temp 脚本退役；`nx2m input/status/wait/shot/log` 齐备 | |
 
 ## 6. 风险与回滚
 
@@ -111,3 +116,17 @@
   - 包名解析已单测（实验 `0003 bundle-config-resolve`）：`-Bundle` / `NX2M_BUNDLE` / config 三条路径均生效；`NX2M_BUNDLE=nx2h.custom.one` 时 `build_hqf.ps1` 以该包名查已装包并报未安装（不写死）。
   - 实验编号：`0001 hqf-stamp-early`（无效，打点位置不可观测）、`0002 hqf-stamp-openlog`（成功），见 `doc\实验记录.md`。
 - 设备现状：已装 HAP（旧前端）+ HQF 3000003（libmain 带构建标记）。下一步 M2 装新 HAP 前需用户确认。
+
+### M2（2026-12-25 实施中：壳 + CLI 已验收，3.3 第 2 条随 M3 首轮 HQF 完成）
+
+- 极简壳：`entry\src\main\ets` 只留 `pages\Index.ets`（单页：NX2Maleoon 标题 / `[NVN]` `[MLN]` 切换 / `开始游戏` / 一行状态）、`entryability\EntryAbility.ets`、`common\Device.ets`；旧 `components\`、`diagnostics\`、`pages\Game.ets`、`cpp\movie_selftest.c`、`ic_*/badge_*.svg`、`movie_test.webm` 删除；保留 `app_icon.png` / `game_icon.png` / `startIcon.png`。
+- `cpp\botw_napi.cpp` 只留 `setEnv / start / setDisplayMaxHz / hotApplySettings / isStarted / gameVersion / bootStatus`；`botwrecomp` 目标只编 `botw_napi.cpp` + ace_napi；`main` 占位目标 POST_BUILD 拷 `work\botwrecomp-ohos\libmain.so`。
+- 模板：`rawfile\botwrecompandroid.ini`（运行时真正读的 ini，含 `driver_env`，模板清空 `gpu_model`/`driver_env`）、`botwrecomp_launcher.ini`、`settings.json`。开始游戏时写入 `driver_env` = `LARECOMP_BACKEND=<nvn|mln>`（MLN 补 `LARECOMP_MLN_VK=1`，NVN 删），并接受 CLI 传来的额外 token；旧文件里残留的 `LARECOMP_TEST_ID/CODE` 不再带入下一次启动。
+- **CLI 通道**（§2 要求落地）：
+  - CLI → App：`aa start -b <bundle> -a EntryAbility --ps nx2m <base64(json)>`，`EntryAbility.onNewWant/onCreate` 解码进 `AppStorage('nx2m.cmd')`，页面 `@StorageLink @Watch` 执行；应用在跑时同一 pid（只进 `onNewWant`）。命令：`start{backend,env}` / `input{keys}` / `stop`。
+  - App → CLI：页面每 500 ms 写 `filesDir\nx2m_status.json`（`ts/boot/cmdSeq/started/backend/stage/frames/elapsed/inputUntil/inputActive/notice/logTail`）。hdc shell（uid 2000）只能读应用沙箱、写不了，所以命令不走文件。
+  - 输入注入：运行时自带 `LARECOMP_INPUT="<frame>:<BUTTON>:<frames>,..."`（`hle\input.c`，frame=`renderer_present_count()`=`bootStatus().frames`）。壳按「`bootStatus().frames` + 8」把相对序列（`A`、`A:20`、`UP+A:6`、`WAIT:30`）换算成绝对帧 `setenv`，序列跑完自动清掉 `LARECOMP_INPUT`。
+  - PC 侧：`scripts\nx2m.ps1`（`env/launch/start/run/input/wait/status/shot/log/stop`，复用 `nx2m_config.ps1` 的 device/bundle/port）。`run` = force-stop → aa start → start(backend/env) → 等 frames≥1。
+- 验证（实验 `0004 m2-nvn-cli`）：`nx2m.ps1 run -Backend nvn -EnvExtra "LARECOMP_TEST_ID=0004 LARECOMP_TEST_CODE=m2-nvn-cli"` → 24 s 到标题页 30 FPS（浮窗 `#0004 m2-nvn-cli`）→ `input "A"` ×3 → 存档列表「读取哪个数据?」→ 确认「是否读取此数据? 开始」→ 加载提示页「准星的操作 / Next tips A」→ 洞窟读档画面。全程无截图判读、无 `uitest` 模拟点按；证据 `log\evidence-20261225-0004-m2-nvn-cli\`。
+- 用户决定（2026-12-25）：**装 HAP 不用逐次询问**，`build_hap.ps1` 后直接 `hdc install -r`。
+- 设备现状：已装 M2 HAP（含 CLI 通道，03:14 构建），patch code 0。

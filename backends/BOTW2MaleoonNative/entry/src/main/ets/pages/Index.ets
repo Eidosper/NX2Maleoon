@@ -1,548 +1,482 @@
-// The app's start page, a game launcher: the game's art and title, what is ready on this phone (game data, shader
-// seed, saves), the big start button, and the 设置 / 存档 / 关于 pages. Settings are saved as they change (env.txt for
-// the next start); 开始游戏 backs the saves up when they changed, turns the window to full-screen landscape and opens
-// the game page (pages/Game, the native runtime). Landscape and full screen, as the game: the art and the start on
-// the left, the pages on the right.
+// NX2Maleoon shell: the whole UI is this one page — the backend switch [NVN]/[MLN], 开始游戏, and one status line.
+// 开始游戏 writes the embedded templates (runtime settings with driver_env = chosen backend, launcher preferences,
+// settings.json) into filesDir and then shows the SDL3 XComponent (libraryname 'SDL3'): SDL's OHOS startup dlopen()s
+// libmain.so (the botwrecomp runtime) when the surface is created. Settings pages, saves, cheats and the on-screen pad
+// are not part of this shell; touch goes through SDL.
+//
+// CLI channel (no screenshots / no simulated taps needed, see doc\NX2Maleoon前端重构说明.md §2):
+//   - commands arrive as an ability Want parameter (aa start --ps nx2m <base64(json)>): EntryAbility decodes it into
+//     AppStorage 'nx2m.cmd', this page runs it on change (and on load for a cold start). One JSON command each:
+//       {"seq": <ms>, "cmd": "start", "backend": "nvn|mln", "env": "<extra driver_env tokens>"}
+//       {"seq": <ms>, "cmd": "input", "keys": "A,WAIT:20,UP+A:6"}   (scripted buttons, relative to now)
+//       {"seq": <ms>, "cmd": "stop"}
+//   - every 500 ms tick writes filesDir/nx2m_status.json (started / backend / stage / frames / elapsed /
+//     inputUntil / inputActive / logTail); the PC side waits on that instead of reading a screenshot.
 import { common } from '@kit.AbilityKit';
-import { hilog } from '@kit.PerformanceAnalysisKit';
+import { window } from '@kit.ArkUI';
 import { fileIo as fs } from '@kit.CoreFileKit';
+import { util } from '@kit.ArkTS';
+import { hilog } from '@kit.PerformanceAnalysisKit';
 import botw from 'libbotwrecomp.so';
-import { BotwSettings } from '../components/Settings/SettingsModel';
-import { SettingsPanel } from '../components/Settings/SettingsPanel';
-import { SavesPanel } from '../components/Saves/SavesPanel';
-import { AboutPanel } from '../components/About/AboutPanel';
-import { SaveStore } from '../components/Saves/SaveStore';
-import { GameProfile } from '../common/GameProfile';
-import { Ui, alpha, formatBytes } from '../common/Theme';
-import { GameButton, StatusChip } from '../common/Widgets';
-import { badge } from '../common/Icons';
-import { runtimeGameVersion, screenLongSide, screenShortSide, screenMaxRefreshHz } from '../common/Device';
-import { loadSeedStats } from '../diagnostics/SeedStats';
-import { importPipelineSeed, SeedImportSummary } from '../diagnostics/DiagExport';
+import { BootStatus } from 'libbotwrecomp.so';
 
-class TabItem {
-  key: string;
-  label: string;
-  badgeName: string;
-  constructor(key: string, label: string, badgeName: string) { this.key = key; this.label = label; this.badgeName = badgeName; }
+const DOMAIN: number = 0x4D47;
+const TAG: string = 'NX2M';
+const F_RUNTIME: string = 'botwrecompandroid.ini';
+const F_LAUNCHER: string = 'botwrecomp_launcher.ini';
+const F_SETTINGS: string = 'settings.json';
+const F_LOG: string = 'botwrecomp.log';
+const F_STATUS: string = 'nx2m_status.json';
+
+// one CLI command (EntryAbility decodes the Want parameter into AppStorage 'nx2m.cmd')
+interface Nx2mCmd {
+  seq: number;
+  cmd: string;
+  backend?: string;
+  env?: string;
+  keys?: string;
 }
 
-class DataFileRow {
-  path: string;
-  size: number;
-  sizeText: string;
-  bytesText: string;
-  constructor(path: string, size: number, sizeText: string, bytesText: string) {
-    this.path = path;
-    this.size = size;
-    this.sizeText = sizeText;
-    this.bytesText = bytesText;
+// the shell writes this every poll tick; the CLI reads it (hdc file recv) to wait on states
+interface Nx2mStatus {
+  v: number;
+  ts: number;
+  boot: number;
+  cmdSeq: number;
+  started: boolean;
+  backend: string;
+  stage: string;
+  frames: number;
+  elapsed: number;
+  inputUntil: number;
+  inputActive: boolean;
+  notice: string;
+  logTail: string;
+}
+
+function decodeUtf8(bytes: Uint8Array): string {
+  return util.TextDecoder.create('utf-8').decodeToString(bytes);
+}
+
+// value of `key = value` in an ini text ('' when absent)
+function iniValue(text: string, key: string): string {
+  const lines = text.split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+    const eq = line.indexOf('=');
+    if (eq < 0) continue;
+    if (line.substring(0, eq).trim() === key) return line.substring(eq + 1).trim();
   }
+  return '';
 }
 
-const TABS: TabItem[] = [new TabItem('settings', '设置', 'settings'), new TabItem('saves', '存档', 'save'),
-  new TabItem('about', '关于', 'info')];
+// replaces the `driver_env = ...` line of an ini text (appends one when the template has none)
+function iniWithDriverEnv(text: string, env: string): string {
+  const lines = text.split('\n');
+  let found = false;
+  for (let i = 0; i < lines.length; i++) {
+    const eq = lines[i].indexOf('=');
+    if (eq < 0) continue;
+    if (lines[i].substring(0, eq).trim() === 'driver_env') {
+      lines[i] = 'driver_env = ' + env;
+      found = true;
+      break;
+    }
+  }
+  if (!found) lines.push('driver_env = ' + env);
+  return lines.join('\n');
+}
+
+// settings.json is the old shell's JSON dump of every option; only its driver_env line is updated.
+function jsonWithDriverEnv(text: string, env: string): string {
+  const lines = text.split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    const t = lines[i].trim();
+    if (!t.startsWith('"driver_env"')) continue;
+    const comma = t.endsWith(',') ? ',' : '';
+    const lead = lines[i].substring(0, lines[i].indexOf('"'));
+    lines[i] = lead + '"driver_env": "' + env + '"' + comma;
+    return lines.join('\n');
+  }
+  return text;
+}
+
+// driver_env for the chosen backend: keep every other token (test ids, tuning flags), replace LARECOMP_BACKEND, and
+// make sure MLN's Vulkan emission switch is on for mln (mln_abi_available() needs LARECOMP_MLN_VK) and gone for nvn.
+function envFor(env: string, backend: string): string {
+  const out: string[] = [];
+  const parts = env.split(' ');
+  for (let i = 0; i < parts.length; i++) {
+    const t = parts[i].trim();
+    if (t.length === 0) continue;
+    if (t.startsWith('LARECOMP_BACKEND=') || t.startsWith('LARECOMP_MLN_VK=')) continue;
+    out.push(t);
+  }
+  out.unshift('LARECOMP_BACKEND=' + backend);
+  if (backend === 'mln') out.push('LARECOMP_MLN_VK=1');
+  return out.join(' ');
+}
+
+function backendOf(env: string): string {
+  const parts = env.toLowerCase().split(' ');
+  for (let i = 0; i < parts.length; i++) {
+    const t = parts[i].trim();
+    if (t === 'larecomp_backend=mln' || t === 'larecomp_backend=1' || t === 'larecomp_backend=on' ||
+      t === 'larecomp_backend=true') return 'mln';
+  }
+  return 'nvn';
+}
 
 @Entry
 @Component
 struct Index {
-  @State settings: BotwSettings = new BotwSettings();
-  @State message: string = '';
-  @State tab: string = 'settings';
-  @State dataSize: number = -1;   // files/<dataDir>/romfs.bin in bytes, -1 when it is not there
-  @State dlcInfo: string = '无 DLC';
-  @State seedCount: number = 0;
-  @State seedUses: number = 0;
-  @State seedRtCount: number = 0;
-  @State seedRtUses: number = 0;
-  @State seedImportPending: boolean = false;
-  @State wizardHidden: boolean = false;
-  @State wizardBusy: boolean = false;
-  @State wizardMsg: string = '';
-  @State focusGroup: string = '';
-  @State focusTick: number = 0;
-  @State saveSlots: number = 0;
-  @State glow: number = 0.25;     // the start button's breathing light
-  @State directStart: boolean = false;   // 直接进入游戏: next cold launches skip the launcher
-  @State dataDialogOpen: boolean = false;
-  @State dataDialogRoot: string = '';
-  @State dataDialogSummary: string = '';
-  @State dataDialogError: string = '';
-  @State dataDialogRows: DataFileRow[] = [];
-  private targetGame: boolean = false;
-  private autoStartPending: boolean = false;
+  @State started: boolean = false;
+  @State backend: string = 'nvn';
+  @State loaded: boolean = false;
+  @State stage: string = '';
+  @State frames: number = 0;
+  @State elapsed: number = 0;
+  @State logTail: string = '';
+  @State notice: string = '';
+  // CLI command pushed by EntryAbility from the Want parameter (aa start --ps nx2m <base64>)
+  @StorageLink('nx2m.cmd') @Watch('onCmdChanged') cmdJson: string = '';
+  private filesDir: string = '';
+  private env: string = '';
+  private poll: number = -1;
+  private reApplied: boolean = false;
+  private cmdSeq: number = 0;
+  private boot: number = 0;
+  private inputUntil: number = 0;
+  private inputActive: boolean = false;
 
   private context(): common.UIAbilityContext {
     return this.getUIContext().getHostContext() as common.UIAbilityContext;
   }
 
-  aboutToAppear(): void {
-    const filesDir = this.context().filesDir;
-    botw.setDisplayMaxHz(screenMaxRefreshHz());
-    botw.start(filesDir);
-    const view = AppStorage.get<string>('botwView') ?? '';
-    AppStorage.setOrCreate('botwView', '');
-    this.targetGame = view === 'game';
-    this.settings = BotwSettings.load(filesDir);
-    this.checkData();
-    if (view === '') {
-      const launches = (parseInt(this.settings.get('launch_count')) || 0) + 1;
-      this.settings.set('launch_count', String(launches));
-    }
-    this.directStart = this.computeDirectStart();
-    // 直接进入游戏: only a normal cold start auto-enters. Restarting into the game page (apply settings) keeps
-    // its own path, and 回到启动页 (view=launcher) must never bounce straight back into the game.
-    this.autoStartPending = view === '' && this.directStart && this.dataSize >= 0;
-    this.saveSettings();
-    this.getUIContext().animateTo({ duration: 1600, iterations: -1, playMode: PlayMode.Alternate, curve: Curve.EaseInOut },
-      () => { this.glow = 0.7; });
-  }
-
-  private computeDirectStart(): boolean {
-    const stored = this.settings.get('direct_start');
-    if (stored === 'on') return true;
-    if (stored === 'off') return false;
-    const launches = parseInt(this.settings.get('launch_count')) || 1;
-    return this.settings.get('debug_mode') !== 'on' && launches >= 2;
-  }
-
-  private toggleDirectStart(): void {
-    this.directStart = !this.directStart;
-    this.settings.set('direct_start', this.directStart ? 'on' : 'off');
-    this.saveSettings();
-  }
-
-  onPageShow(): void {
-    this.checkData();
-    if (this.targetGame) {
-      this.targetGame = false;
-      this.getUIContext().getRouter().replaceUrl({ url: 'pages/Game' });
-    } else if (this.autoStartPending) {
-      this.autoStartPending = false;
-      if (this.dataSize >= 0) this.start();
-    }
-  }
-
-  // What is on this phone already: the game data NX2Harmony sends, the shader seed and the save slots.
-  private checkData(): void {
-    const filesDir = this.context().filesDir;
+  // Full-screen landscape without the system bars. Re-applied once the first frames arrive: creating SDL's window
+  // resets them, which shrank the surface to 2442x939 on the phone without this.
+  private async fullScreen(): Promise<void> {
     try {
-      const s = fs.statSync(filesDir + '/' + GameProfile.dataDir + '/romfs.bin');
-      this.dataSize = s.size;
+      const win = await window.getLastWindow(this.context());
+      await win.setWindowLayoutFullScreen(true);
+      await win.setSpecificSystemBarEnabled('status', false);
+      await win.setSpecificSystemBarEnabled('navigationIndicator', false);
     } catch (e) {
-      this.dataSize = -1;
+      hilog.error(DOMAIN, TAG, 'window: %{public}s', String(e));
     }
+  }
+
+  private template(name: string): string {
     try {
-      // The Expansion Pass image has the Master Trials + Champions' Ballad content in one aoc.bin.
-      this.dlcInfo = '无 DLC';
-      const aocPaths: string[] = [filesDir + '/dlc/aoc.bin', filesDir + '/v190/dlc/aoc.bin',
-        filesDir + '/' + GameProfile.dataDir + '/dlc/aoc.bin'];
-      for (let i = 0; i < aocPaths.length; i++) {
-        if (fs.accessSync(aocPaths[i]) && fs.statSync(aocPaths[i]).size > 0) {
-          this.dlcInfo = '试炼的霸者 + 英杰们的诗篇';
-          break;
-        }
+      return decodeUtf8(this.context().resourceManager.getRawFileContentSync(name));
+    } catch (e) {
+      hilog.error(DOMAIN, TAG, 'template %{public}s: %{public}s', name, String(e));
+      return '';
+    }
+  }
+
+  private writeText(path: string, text: string): void {
+    const f = fs.openSync(path, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+    try {
+      fs.writeSync(f.fd, text);
+    } finally {
+      fs.closeSync(f);
+    }
+  }
+
+  // The existing runtime ini's driver_env is the current state (what the last start or the PC tool wrote).
+  private loadState(): void {
+    let rt = '';
+    try {
+      if (fs.accessSync(this.filesDir + '/' + F_RUNTIME)) rt = fs.readTextSync(this.filesDir + '/' + F_RUNTIME);
+    } catch (e) {
+      hilog.error(DOMAIN, TAG, 'read ini: %{public}s', String(e));
+    }
+    // The ini's driver_env only tells which backend ran last; the env of a new start is clean (LARECOMP_BACKEND +
+    // LARECOMP_MLN_VK) unless the start command carries extra tokens. Old test tags (LARECOMP_TEST_ID/CODE) left in
+    // the file must not leak into the next run's overlay header.
+    this.env = '';
+    if (rt.length === 0) rt = this.template(F_RUNTIME);
+    this.backend = backendOf(iniValue(rt, 'driver_env'));
+    this.logTail = this.readLogTail();
+  }
+
+  private choose(b: string): void {
+    if (this.started) return;
+    this.backend = b;
+  }
+
+  private async startGame(extraEnv: string = ''): Promise<void> {
+    if (this.started) return;
+    this.notice = '';
+    try {
+      const env = envFor(extraEnv, this.backend);
+      const rt = this.template(F_RUNTIME);
+      const launcher = this.template(F_LAUNCHER);
+      if (rt.length === 0 || launcher.length === 0) throw new Error('缺少 rawfile 模板');
+      this.writeText(this.filesDir + '/' + F_RUNTIME, iniWithDriverEnv(rt, env));
+      this.writeText(this.filesDir + '/' + F_LAUNCHER, launcher);
+      const settings = this.template(F_SETTINGS);
+      if (settings.length > 0) this.writeText(this.filesDir + '/' + F_SETTINGS, jsonWithDriverEnv(settings, env));
+      this.env = env;
+      hilog.info(DOMAIN, TAG, 'start: backend=%{public}s driver_env=%{public}s', this.backend, env);
+      await this.fullScreen();
+      // Re-run start(): it reads console_mode / frame_rate from the launcher ini just written.
+      const r = botw.start(this.filesDir);
+      hilog.info(DOMAIN, TAG, '%{public}s', r);
+      this.started = true;
+      this.startPoll();
+    } catch (e) {
+      this.notice = '启动失败: ' + String(e);
+      hilog.error(DOMAIN, TAG, 'startGame: %{public}s', String(e));
+    }
+  }
+
+  private startPoll(): void {
+    if (this.poll >= 0) clearInterval(this.poll);
+    this.poll = setInterval(() => { this.refresh(); }, 500);
+    this.refresh();
+  }
+
+  private refresh(): void {
+    try {
+      this.loaded = botw.isStarted();
+      const s: BootStatus = botw.bootStatus();
+      this.stage = s.stage;
+      this.frames = Math.round(s.frames);
+      this.elapsed = s.elapsed;
+    } catch (e) {
+      hilog.error(DOMAIN, TAG, 'boot status: %{public}s', String(e));
+    }
+    if (this.inputActive && this.frames >= this.inputUntil + 2) {
+      // the scripted sequence is over: drop LARECOMP_INPUT so the runtime stops treating this as a test run
+      this.inputActive = false;
+      botw.setEnv('LARECOMP_INPUT', '');
+    }
+    this.logTail = this.readLogTail();
+    if (!this.reApplied && this.frames > 0) {
+      this.reApplied = true;
+      this.fullScreen();
+    }
+    this.writeStatus();
+  }
+
+  // ---- CLI channel: commands from the ability Want (AppStorage 'nx2m.cmd'), status out to nx2m_status.json ----
+  onCmdChanged(): void {
+    this.executeCmd(this.cmdJson);
+  }
+
+  private executeCmd(text: string): void {
+    try {
+      const c = JSON.parse(text) as Nx2mCmd;
+      if (!c || !(c.seq > this.cmdSeq)) return;
+      this.cmdSeq = c.seq;
+      const cmd = c.cmd ? c.cmd : '';
+      hilog.info(DOMAIN, TAG, 'cmd %{public}s seq=%{public}d', cmd, c.seq);
+      if (cmd === 'start') {
+        if (c.backend === 'nvn' || c.backend === 'mln') this.backend = c.backend;
+        if (!this.started) this.startGame(c.env ? c.env : '');
+      } else if (cmd === 'input') {
+        if (this.started) this.scheduleInput(c.keys ? c.keys : '');
+      } else if (cmd === 'stop') {
+        this.context().terminateSelf();
       }
     } catch (e) {
-      this.dlcInfo = '无 DLC';
+      hilog.error(DOMAIN, TAG, 'cmd: %{public}s', String(e));
     }
+  }
+
+  // Scripted buttons through the runtime's own LARECOMP_INPUT ("<frame>:<BUTTON>:<frames>,..." absolute frames):
+  // keys = comma-separated steps "NAME[:frames]", optional "+" combos ("UP+A:6"), WAIT:<frames> only advances time.
+  // Each step is converted to frames counted from the current renderer frame (bootStatus().frames is the same
+  // counter input_frame() gets), so the CLI never needs to know the absolute frame.
+  private scheduleInput(keys: string): void {
+    let s: BootStatus;
     try {
-      const st = loadSeedStats(filesDir, false);
-      this.seedCount = st.count;
-      this.seedUses = st.usesTotal;
-      const str = loadSeedStats(filesDir, true);
-      this.seedRtCount = str.count;
-      this.seedRtUses = str.usesTotal;
-      this.seedImportPending = st.importPending || str.importPending;
+      s = botw.bootStatus();
     } catch (e) {
-      this.seedCount = 0;
-      this.seedUses = 0;
-      this.seedRtCount = 0;
-      this.seedRtUses = 0;
-      this.seedImportPending = false;
-    }
-    try {
-      this.saveSlots = new SaveStore(filesDir, this.context().cacheDir).currentSlots().length;
-    } catch (e) {
-      this.saveSlots = 0;
-    }
-  }
-
-  private fmtDataSize(n: number): string {
-    if (n >= 1024 * 1024 * 1024) return (n / 1024 / 1024 / 1024).toFixed(2) + ' GB';
-    if (n >= 1024 * 1024) return (n / 1024 / 1024).toFixed(1) + ' MB';
-    if (n >= 1024) return (n / 1024).toFixed(1) + ' KB';
-    return n + ' B';
-  }
-
-  private fmtBytesExact(n: number): string {
-    const s = String(n);
-    let out = '';
-    for (let i = 0; i < s.length; i++) {
-      if (i > 0 && (s.length - i) % 3 === 0) out += ',';
-      out += s.charAt(i);
-    }
-    return out;
-  }
-
-  // The game-data card opens this list: every file under the app's files/ root, largest first, with exact bytes.
-  private openDataFiles(): void {
-    const filesDir = this.context().filesDir;
-    this.dataDialogRoot = filesDir;
-    this.dataDialogError = '';
-    const all: DataFileRow[] = [];
-    let total = 0;
-    try {
-      if (fs.accessSync(filesDir)) {
-        const rels: string[] = fs.listFileSync(filesDir, { recursion: true });
-        for (const raw of rels) {
-          const rel = raw.startsWith('/') ? raw.substring(1) : raw;
-          const full = filesDir + '/' + rel;
-          try {
-            const st = fs.statSync(full);
-            if (st.isDirectory()) continue;
-            const size = st.size;
-            total += size;
-            all.push(new DataFileRow('files/' + rel, size, this.fmtDataSize(size), this.fmtBytesExact(size)));
-          } catch (e) {
-            // A file that vanished between listing and stat is skipped; the rest of the list is still useful.
-          }
-        }
-      }
-    } catch (e) {
-      this.dataDialogError = '读取 files 目录失败：' + String(e);
-    }
-    all.sort((a: DataFileRow, b: DataFileRow) => {
-      if (a.size !== b.size) return b.size - a.size;
-      return a.path < b.path ? -1 : (a.path > b.path ? 1 : 0);
-    });
-    const limit = 400;
-    const shown = all.length > limit ? all.slice(0, limit) : all;
-    this.dataDialogRows = shown;
-    this.dataDialogSummary = 'files/ · ' + all.length + ' 个文件 · 共 ' + this.fmtDataSize(total) +
-      ' (' + this.fmtBytesExact(total) + ' B)' +
-      (all.length > limit ? ' · 仅显示最大的 ' + limit + ' 个' : '');
-    this.dataDialogOpen = true;
-  }
-
-  @Builder
-  private dataFileDialog() {
-    Stack({ alignContent: Alignment.Center }) {
-      Column().width('100%').height('100%').backgroundColor('#B8000000')
-        .onClick(() => { this.dataDialogOpen = false; })
-      Column() {
-        Row() {
-          Image(badge('data')).width(26).height(26).margin({ right: 9 })
-          Column() {
-            Text('应用 files 详细列表').fontSize(16).fontWeight(FontWeight.Bolder).fontColor(Ui.text)
-            Text(this.dataDialogSummary).fontSize(11).fontColor(Ui.text2).margin({ top: 3 })
-          }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-          Text('关闭').fontSize(13).fontWeight(FontWeight.Bold).fontColor(GameProfile.accent)
-            .padding({ left: 13, right: 13, top: 7, bottom: 7 })
-            .borderRadius(9).backgroundColor(alpha(GameProfile.accent, 0.15))
-            .border({ width: 1, color: alpha(GameProfile.accent, 0.55) })
-            .onClick(() => { this.dataDialogOpen = false; })
-        }.width('100%').alignItems(VerticalAlign.Center)
-        Text('根目录：' + this.dataDialogRoot).fontSize(10).fontColor(Ui.text3)
-          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%').margin({ top: 6, bottom: 8 })
-        if (this.dataDialogError.length > 0) {
-          Text(this.dataDialogError).fontSize(12).fontColor(Ui.bad).width('100%').padding({ top: 16, bottom: 16 })
-        } else if (this.dataDialogRows.length === 0) {
-          Text('files 目录里还没有文件').fontSize(12).fontColor(Ui.text3).width('100%').padding({ top: 16, bottom: 16 })
-        } else {
-          Scroll() {
-            Column() {
-              ForEach(this.dataDialogRows, (r: DataFileRow) => {
-                Row() {
-                  Text(r.path).fontSize(11).fontColor(Ui.text).layoutWeight(1)
-                  Column() {
-                    Text(r.sizeText).fontSize(12).fontWeight(FontWeight.Bold).fontColor(Ui.text)
-                    if (r.size >= 1024) {
-                      Text(r.bytesText + ' B').fontSize(9).fontColor(Ui.text3).margin({ top: 2 })
-                    }
-                  }.alignItems(HorizontalAlign.End).margin({ left: 10 })
-                }.width('100%').alignItems(VerticalAlign.Top)
-                  .padding({ top: 7, bottom: 7 }).border({ width: { bottom: 1 }, color: Ui.line })
-              }, (r: DataFileRow) => r.path)
-            }.width('100%').alignItems(HorizontalAlign.Start)
-          }.width('100%').layoutWeight(1).scrollBar(BarState.Auto).align(Alignment.Top).edgeEffect(EdgeEffect.Spring)
-        }
-      }
-      .width('84%').height('84%')
-      .padding({ left: 16, right: 16, top: 13, bottom: 10 })
-      .borderRadius({ topLeft: 18, bottomRight: 18, topRight: 8, bottomLeft: 8 })
-      .backgroundColor(Ui.card).border({ width: 1, color: Ui.line })
-      .shadow({ radius: 34, color: '#CC000000', offsetY: 8 })
-      .onClick(() => {})
-    }.width('100%').height('100%')
-  }
-
-  private saveSettings(): boolean {
-    try {
-      this.settings.save(this.context().filesDir, screenLongSide(), screenShortSide());
-      return true;
-    } catch (e) {
-      this.message = '保存设置失败：' + String(e);
-      return false;
-    }
-  }
-
-  private askStart(): void {
-    if (this.dataSize >= 0) {
-      this.start();
+      hilog.error(DOMAIN, TAG, 'input: boot status: %{public}s', String(e));
       return;
     }
-    this.getUIContext().showAlertDialog({
-      title: '手机上还没有游戏数据',
-      message: '在电脑上用 NX2Harmony 构建一次，它会把游戏数据推送到这台手机。没有数据时游戏无法启动。',
-      primaryButton: { value: '知道了', action: () => {} },
-      secondaryButton: { value: '仍然开始', action: () => { this.start(); } }
-    });
+    let cursor = Math.round(s.frames) + 8;   // a few frames of margin for the next input_frame() poll
+    const parts = keys.split(',');
+    const out: string[] = [];
+    for (let i = 0; i < parts.length; i++) {
+      const tok = parts[i].trim();
+      if (tok.length === 0) continue;
+      let name = tok;
+      let len = 5;
+      const colon = tok.indexOf(':');
+      if (colon >= 0) {
+        name = tok.substring(0, colon).trim();
+        const n = Number.parseInt(tok.substring(colon + 1).trim());
+        if (!Number.isNaN(n) && n > 0) len = n;
+      }
+      if (name === 'WAIT') {
+        cursor += len;
+        continue;
+      }
+      const btns = name.split('+');
+      for (let j = 0; j < btns.length; j++) {
+        const b = btns[j].trim().toUpperCase();
+        if (b.length > 0) out.push(cursor.toString() + ':' + b + ':' + len.toString());
+      }
+      cursor += len + 4;
+    }
+    if (out.length === 0) return;
+    const spec = out.join(',');
+    botw.setEnv('LARECOMP_INPUT', spec);
+    this.inputUntil = cursor;
+    this.inputActive = true;
+    hilog.info(DOMAIN, TAG, 'input: %{public}s -> %{public}s', keys, spec);
   }
 
-  private async start(): Promise<void> {
-    const context = this.context();
-    if (!this.saveSettings()) return;
-    botw.start(context.filesDir);
+  private writeStatus(): void {
     try {
-      const kept = new SaveStore(context.filesDir, context.cacheDir).autoBackup();
-      if (kept.length > 0) hilog.info(0x4D47, 'NGLauncher', 'saves backed up: %{public}s', kept);
+      const st: Nx2mStatus = {
+        v: 1, ts: Date.now(), boot: this.boot, cmdSeq: this.cmdSeq, started: this.started,
+        backend: this.backend, stage: this.stage, frames: this.frames, elapsed: this.elapsed,
+        inputUntil: this.inputUntil, inputActive: this.inputActive, notice: this.notice, logTail: this.logTail,
+      };
+      this.writeText(this.filesDir + '/' + F_STATUS, JSON.stringify(st));
     } catch (e) {
-      hilog.error(0x4D47, 'NGLauncher', 'save backup: %{public}s', String(e));
+      hilog.error(DOMAIN, TAG, 'status: %{public}s', String(e));
     }
-    this.getUIContext().getRouter().replaceUrl({ url: 'pages/Game' });
   }
 
-  @Builder
-  private hero() {
-    Row() {
-      Stack() {
-        Image($r('app.media.game_icon')).width(72).height(72).borderRadius(19)
-      }
-      .padding(3)
-      .borderRadius(25)
-      .linearGradient({ angle: 135, colors: [[GameProfile.accent, 0], [GameProfile.accent2, 1]] })
-      .shadow({ radius: 26, color: alpha(GameProfile.accent, 0.5), offsetY: 6 })
-      Column() {
-        Text(GameProfile.short.split('').join(' '))
-          .fontSize(12).fontWeight(FontWeight.Bolder).fontColor(GameProfile.accent).letterSpacing(2)
-        Text(GameProfile.title).fontSize(22).fontWeight(FontWeight.Bolder).fontColor(Ui.text).margin({ top: 2 })
-          .maxLines(2)
-        Row() {
-          Text('v' + GameProfile.version).fontSize(11).fontWeight(FontWeight.Bold).fontColor('#0B1118')
-            .backgroundColor(GameProfile.accent).borderRadius(8).padding({ left: 8, right: 8, top: 2, bottom: 2 })
-          Text('鸿蒙原生运行 大肥鱼移植').fontSize(11).fontColor(Ui.text2)
-            .backgroundColor(alpha(Ui.card2, 0.9)).borderRadius(8).padding({ left: 8, right: 8, top: 2, bottom: 2 })
-            .margin({ left: 6 })
-        }.margin({ top: 6 })
-      }.alignItems(HorizontalAlign.Start).margin({ left: 16 }).layoutWeight(1)
-    }.width('100%').alignItems(VerticalAlign.Center)
-  }
-
-  private fmtUses(n: number): string {
-    if (n >= 100000000) return (n / 100000000).toFixed(1) + ' 亿';
-    if (n >= 10000) return (n / 10000).toFixed(1) + ' 万';
-    return String(n);
-  }
-
-  @Builder
-  private chips() {
-    Row({ space: 8 }) {
-      Column() {
-        StatusChip({ badgeName: 'data', label: '游戏数据', value: this.dataSize >= 0 ? formatBytes(this.dataSize) : '未推送',
-          note: this.dlcInfo + ' · 点击查看', state: this.dataSize >= 0 ? 0 : 2 }).width('100%')
-      }
-      .layoutWeight(1)
-      .onClick(() => { this.openDataFiles(); })
-      Column() {
-        StatusChip({ badgeName: 'shader', label: '管线种子',
-          value: (this.seedCount > 0 || this.seedRtCount > 0)
-            ? ('非RT ' + this.seedCount + ' / RT ' + this.seedRtCount + ' 条') : '未收集',
-          note: (this.seedCount > 0 || this.seedRtCount > 0)
-            ? ('触发 非RT ' + this.fmtUses(this.seedUses) + ' / RT ' + this.fmtUses(this.seedRtUses) + ' 次') : '通关后导出',
-          state: (this.seedCount > 0 || this.seedRtCount > 0) ? 0 : 1 }).width('100%')
-      }
-      .layoutWeight(1)
-      .onClick(() => {
-        this.tab = 'settings';
-        this.focusGroup = '诊断';
-        this.focusTick++;
-        this.checkData();
-      })
-      StatusChip({ badgeName: 'slot', label: '存档', value: this.saveSlots > 0 ? this.saveSlots + ' 个' : '还没有',
-        state: 0 }).layoutWeight(1)
-    }.width('100%')
-  }
-
-  private wizardVisible(): boolean {
-    const launches = parseInt(this.settings.get('launch_count')) || 1;
-    return this.dataSize >= 0 && !this.wizardHidden && launches <= 3 &&
-      this.seedCount === 0 && this.seedRtCount === 0;
-  }
-
-  private async pickWizardSeed(): Promise<void> {
-    if (this.wizardBusy) return;
-    this.wizardBusy = true;
+  // Last non-empty line of botwrecomp.log: only the tail of the file is read (it grows to several MB per run).
+  private readLogTail(): string {
+    const path = this.filesDir + '/' + F_LOG;
     try {
-      const context = this.context();
-      const sum: SeedImportSummary = await importPipelineSeed(context);
-      if (sum.picked) {
-        this.wizardMsg = '已选择社区种子：' + sum.name + '（' + (sum.rt ? '光追' : '非光追') +
-          '），下次以对应模式开始游戏时自动合并。';
-        this.getUIContext().getPromptAction().showToast({ message: '种子已准备好，下次启动合并' });
-      } else {
-        this.wizardMsg = '已取消选择';
+      if (!fs.accessSync(path)) return '';
+      const size = fs.statSync(path).size;
+      if (size <= 0) return '';
+      const len = Math.min(1200, size);
+      const buf = new ArrayBuffer(len);
+      const f = fs.openSync(path, fs.OpenMode.READ_ONLY);
+      try {
+        fs.readSync(f.fd, buf, { offset: size - len, length: len });
+      } finally {
+        fs.closeSync(f);
       }
-      this.checkData();
+      const lines = decodeUtf8(new Uint8Array(buf)).split('\n');
+      for (let i = lines.length - 1; i >= 1; i--) {   // line 0 may start mid-character
+        const s = lines[i].trim();
+        if (s.length > 0) return s;
+      }
     } catch (e) {
-      this.wizardMsg = '导入失败：' + ((e as Error).message ?? String(e));
+      // (a log being written; the next poll tries again)
     }
-    this.wizardBusy = false;
+    return '';
+  }
+
+  // The one status line: backend / state (loaded, boot stage or frames) / log tail.
+  private status(): string {
+    let tail = this.logTail;
+    if (tail.length > 140) tail = tail.substring(0, 140) + '…';
+    if (tail.length === 0) tail = '无';
+    if (!this.started) return '后端 ' + this.backend.toUpperCase() + ' · 未启动 · 日志尾: ' + tail;
+    let state = '未加载';
+    if (this.loaded) state = this.frames > 0 ? ('运行中 ' + this.frames + ' 帧') : (this.stage.length > 0 ? this.stage : '启动中');
+    return '后端 ' + this.backend.toUpperCase() + ' · ' + state + ' ' + this.elapsed.toFixed(1) + 's · 日志尾: ' + tail;
+  }
+
+  aboutToAppear(): void {
+    this.filesDir = this.context().filesDir;
+    this.boot = Date.now();
+    this.loadState();
+    if (this.cmdJson.length > 0) this.executeCmd(this.cmdJson);   // cold start with a CLI command in the Want
+    this.writeStatus();
+  }
+
+  aboutToDisappear(): void {
+    if (this.poll >= 0) clearInterval(this.poll);
+    this.poll = -1;
   }
 
   @Builder
-  private precompileWizard() {
-    Column() {
-      Row() {
-        Text('首次预编译向导').fontSize(13).fontWeight(FontWeight.Bolder).fontColor(Ui.text)
-        Blank()
-        Text('隐藏').fontSize(11).fontColor(Ui.text3).onClick(() => { this.wizardHidden = true; })
-      }.width('100%')
-      Text((this.dataSize >= 0 ? '✓' : '○') + ' 1. 游戏数据：' + (this.dataSize >= 0 ? '已就绪' : '未推送') +
-        '  ' + ((this.seedCount > 0 || this.seedRtCount > 0 || this.seedImportPending) ? '✓' : '○') +
-        ' 2. 管线种子：' + (this.seedCount > 0 || this.seedRtCount > 0 ? '已收集' :
-          (this.seedImportPending ? '已导入，待下次启动合并' : '未收集（可导入社区 .bws）')) +
-        '  ○ 3. 开始游戏')
-        .fontSize(11).fontColor(Ui.text2).lineHeight(17).margin({ top: 6 })
-      Text('先进入游戏会自动收集管线，首次进新区域可能编译着色器。也可以先导入社区分享的 .bws 种子减少卡顿；种子不会改动存档。')
-        .fontSize(10).fontColor(Ui.text3).lineHeight(15).margin({ top: 4 })
-      Row({ space: 8 }) {
-        GameButton({ label: this.wizardBusy ? '正在读取…' : '导入 .bws 种子', active: !this.wizardBusy,
-          onTap: () => { this.pickWizardSeed(); } })
-        GameButton({ label: '直接开始游戏', primary: true, onTap: () => { this.askStart(); } })
-      }.margin({ top: 6 })
-      if (this.wizardMsg.length > 0) {
-        Text(this.wizardMsg).fontSize(10).fontColor(Ui.text2).lineHeight(15).margin({ top: 4 })
-      }
-    }
-    .width('100%').alignItems(HorizontalAlign.Start)
-    .padding({ left: 10, right: 10, top: 8, bottom: 8 }).margin({ top: 4, bottom: 6 })
-    .borderRadius({ topLeft: 12, bottomRight: 12, topRight: 4, bottomLeft: 4 })
-    .backgroundColor(alpha(GameProfile.accent, 0.10)).border({ width: 1, color: alpha(GameProfile.accent, 0.45) })
-  }
-
-  @Builder
-  private directStartToggle() {
-    Row({ space: 6 }) {
-      Stack({ alignContent: Alignment.Center }) {
-        if (this.directStart) {
-          Text('✓').fontSize(13).fontWeight(FontWeight.Bolder).fontColor('#0B1118')
-        }
-      }
-      .width(18).height(18).borderRadius(5)
-      .backgroundColor(this.directStart ? GameProfile.accent : alpha(Ui.card2, 0.9))
-      .border({ width: 1, color: this.directStart ? GameProfile.accent : alpha(Ui.text3, 0.7) })
-      Text('下次直接进入').fontSize(12).fontWeight(FontWeight.Medium)
-        .fontColor(this.directStart ? Ui.text : Ui.text2)
-    }
-    .padding({ left: 8, right: 10, top: 4, bottom: 4 })
-    .borderRadius(10)
-    .backgroundColor(alpha(Ui.card, 0.94))
-    .border({ width: 1, color: this.directStart ? alpha(GameProfile.accent, 0.8) : Ui.line })
-    .offset({ x: -10, y: -14 })
-    .onClick(() => { this.toggleDirectStart(); })
-  }
-
-  @Builder
-  private startButton() {
-    Stack({ alignContent: Alignment.TopEnd }) {
-      Stack() {
-        Column().width('100%').height(62).borderRadius({ topLeft: 22, bottomRight: 22, topRight: 6, bottomLeft: 6 })
-          .backgroundColor(GameProfile.accent).opacity(this.glow).blur(18)
-        GameButton({ label: '开始游戏', badgeName: 'play', primary: true, big: true, fill: true,
-          onTap: () => { this.askStart(); } })
-      }.width('100%')
-      this.directStartToggle()
-    }.width('100%')
-  }
-
-  @Builder
-  private tabBar() {
-    Row() {
-      ForEach(TABS, (t: TabItem) => {
-        Row() {
-          Image(badge(t.badgeName)).width(22).height(22).margin({ right: 6 })
-            .opacity(this.tab === t.key ? 1 : 0.55)
-          Text(t.label).fontSize(14).fontWeight(this.tab === t.key ? FontWeight.Bolder : FontWeight.Medium)
-            .fontColor(this.tab === t.key ? Ui.text : Ui.text2)
-        }
-        .layoutWeight(1)
-        .justifyContent(FlexAlign.Center)
-        .height(40)
-        .borderRadius(20)
-        .backgroundColor(this.tab === t.key ? alpha(GameProfile.accent, 0.22) : Color.Transparent)
-        .border({ width: this.tab === t.key ? 1 : 0, color: alpha(GameProfile.accent, 0.8) })
-        .animation({ duration: 180, curve: Curve.Friction })
-        .onClick(() => { this.tab = t.key; })
-      }, (t: TabItem) => t.key)
-    }
-    .width('100%')
-    .padding(4)
-    .borderRadius(24)
-    .backgroundColor(alpha(Ui.card, 0.92))
-    .border({ width: 1, color: Ui.line })
-    .shadow({ radius: 14, color: '#80000000', offsetY: 4 })
-  }
-
-  @Builder
-  private page() {
-    Column() {
-      if (this.tab === 'saves') {
-        SavesPanel({ cheatsOn: this.settings.get('cheats') === 'on', onChanged: () => { this.checkData(); } })
-      } else if (this.tab === 'about') {
-        AboutPanel()
-      } else {
-        SettingsPanel({ settings: $settings, gameVersion: runtimeGameVersion(),
-          focusGroup: this.focusGroup, focusTick: this.focusTick,
-          onChanged: () => { this.saveSettings(); } })
-      }
-    }
-    .layoutWeight(1)
-    .height('100%')
-    .padding(12)
-    .borderRadius({ topLeft: 22, bottomRight: 22, topRight: 8, bottomLeft: 8 })
-    .backgroundColor(alpha(Ui.card, 0.9))
-    .border({ width: 1, color: Ui.line })
+  private BackendButton(value: string, label: string) {
+    Button(label)
+      .fontSize(20)
+      .fontWeight(this.backend === value ? FontWeight.Bolder : FontWeight.Normal)
+      .height(52)
+      .width(150)
+      .backgroundColor(this.backend === value ? (value === 'mln' ? '#2E8B57' : '#3A7BD5') : '#22262C')
+      .fontColor(this.backend === value ? '#FFFFFF' : '#9AA4B2')
+      .borderRadius(10)
+      .border({ width: 1, color: this.backend === value ? '#88FFFFFF' : '#33FFFFFF' })
+      .onClick(() => { this.choose(value); })
   }
 
   build() {
-    Stack({ alignContent: Alignment.TopStart }) {
-      // the game's art across the whole screen, blurred, darkening towards the pages on the right
-      Image($r('app.media.game_icon')).width('100%').height('100%').objectFit(ImageFit.Cover).blur(48).opacity(0.45)
-      Column().width('100%').height('100%')
-        .linearGradient({ angle: 90, colors: [[alpha(Ui.bg, 0.45), 0], [alpha(Ui.bg, 0.8), 0.42], [Ui.bg, 0.75]] })
-      Row({ space: 18 }) {
-        Column({ space: 12 }) {
-          this.hero()
-          this.chips()
-          if (this.wizardVisible()) {
-            this.precompileWizard()
+    Stack() {
+      if (this.started) {
+        // SDL3's OHOS backend owns this surface and dlopen()s libmain.so (the botwrecomp runtime) when it is created.
+        XComponent({ id: 'SDL_XComponent', type: XComponentType.SURFACE, libraryname: 'SDL3' })
+          .width('100%')
+          .height('100%')
+          .focusable(true)
+          .defaultFocus(true)
+      }
+      if (!this.started) {
+        Column() {
+          Text('NX2Maleoon')
+            .fontSize(40)
+            .fontWeight(FontWeight.Bolder)
+            .fontColor('#F2F2F2')
+          Text('旷野之息 1.9.0 · botwrecomp')
+            .fontSize(16)
+            .fontColor('#A0A8B0')
+            .margin({ top: 6 })
+          Row({ space: 16 }) {
+            this.BackendButton('nvn', 'NVN')
+            this.BackendButton('mln', 'MLN')
           }
-          Blank()
-          if (this.message.length > 0) {
-            Text(this.message).fontSize(12).fontColor(Ui.bad)
+          .margin({ top: 36 })
+          Button('开始游戏')
+            .fontSize(24)
+            .fontWeight(FontWeight.Bold)
+            .height(64)
+            .width(260)
+            .backgroundColor('#3A7BD5')
+            .fontColor('#FFFFFF')
+            .margin({ top: 40 })
+            .onClick(() => { this.startGame(); })
+          if (this.notice.length > 0) {
+            Text(this.notice)
+              .fontSize(14)
+              .fontColor('#FF6B6B')
+              .margin({ top: 10 })
           }
-          this.startButton()
-          this.tabBar()
-        }.width('40%').height('100%')
-        this.page()
-      }.width('100%').height('100%').padding({ left: 36, right: 36, top: 22, bottom: 18 })
-      if (this.dataDialogOpen) {
-        this.dataFileDialog()
+          Text(this.status())
+            .fontSize(14)
+            .fontColor('#8892A0')
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .textAlign(TextAlign.Center)
+            .width('100%')
+            .padding({ left: 24, right: 24 })
+            .margin({ top: 30 })
+        }
+        .width('100%')
+        .height('100%')
+        .justifyContent(FlexAlign.Center)
+        .alignItems(HorizontalAlign.Center)
+      } else if (this.frames <= 0) {
+        // Boot feedback while the runtime has not drawn its first frame yet; gone once the game shows.
+        Text(this.status())
+          .fontSize(13)
+          .fontColor('#C8D0DC')
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .padding({ left: 14, right: 14, top: 6, bottom: 6 })
+          .backgroundColor('#99000000')
+          .borderRadius(6)
+          .position({ x: 12, y: 10 })
       }
     }
     .width('100%')
     .height('100%')
-    .backgroundColor(Ui.bg)
+    .backgroundColor(Color.Black)
   }
 }

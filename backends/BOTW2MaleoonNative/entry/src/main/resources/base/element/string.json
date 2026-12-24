@@ -2,31 +2,15 @@
   "string": [
     {
       "name": "module_desc",
-      "value": "旷野之息 1.9.0 原生运行（botwrecomp）"
+      "value": "NX2Maleoon 极简前端：旷野之息 1.9.0（botwrecomp）"
     },
     {
       "name": "EntryAbility_desc",
-      "value": "旷野之息 1.9.0 原生运行（botwrecomp）"
+      "value": "NX2Maleoon：旷野之息 1.9.0 原生运行（NVN / MLN）"
     },
     {
       "name": "EntryAbility_label",
       "value": "旷野之息"
-    },
-    {
-      "name": "perm_reason_MICROPHONE",
-      "value": "Used to record audio"
-    },
-    {
-      "name": "perm_reason_CAMERA",
-      "value": "Used to record video"
-    },
-    {
-      "name": "perm_reason_INTERNET",
-      "value": "Used to download additional content"
-    },
-    {
-      "name": "perm_reason_READ_PASTEBOARD",
-      "value": "Used to read from the pasteboard"
     }
   ]
 }
