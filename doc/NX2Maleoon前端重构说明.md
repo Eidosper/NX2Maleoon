@@ -1,6 +1,6 @@
 # NX2Maleoon 前端重构说明（任务书）
 
-日期：2026-12-25　状态：方向已确认，待实施
+日期：2026-12-25　状态：M1 已完成，M2 实施中
 
 ## 1. 背景与目标
 
@@ -82,12 +82,12 @@
 
 ## 5. 阶段拆分
 
-| 阶段 | 内容 | 出口 |
-|---|---|---|
-| M1 | 配置（bundle 可调）+ HQF 脚本化 + 真实验证（内容不同的 libmain.so 走 hqf 生效） | 一条命令推 hqf 并看到新日志 |
-| M2 | 极简 HAP 前端（NVN 正确） | 验收 3.3 前两条 |
-| M3 | MLN 走 HQF 闭环迭代 | 下一轮 MLN 调试只用 hqf |
-| M4 | PC 端 CLI | temp 脚本退役 |
+| 阶段 | 内容 | 出口 | 状态 |
+|---|---|---|---|
+| M1 | 配置（bundle 可调）+ HQF 脚本化 + 真实验证（内容不同的 libmain.so 走 hqf 生效） | 一条命令推 hqf 并看到新日志 | **完成 2026-12-25** |
+| M2 | 极简 HAP 前端（NVN 正确） | 验收 3.3 前两条 | 实施中 |
+| M3 | MLN 走 HQF 闭环迭代 | 下一轮 MLN 调试只用 hqf | |
+| M4 | PC 端 CLI | temp 脚本退役 | |
 
 ## 6. 风险与回滚
 
@@ -95,3 +95,18 @@
 - HQF 仅支持 debug 签名应用（当前 HAP 即 debug 证书）；换正式签名后此通道不可用。
 - 回滚：保留当前 HAP（artifacts/release/dev）与 `temp\` 脚本；任何一步失败都退回 `build_hap.ps1` + `hdc install -r`。
 - 旧前端与 nx2h 暂时不删；`D:\NX2Harmony` 也未动。
+
+## 7. 实施记录
+
+### M1（2026-12-25 完成）
+
+- `nx2m.local.json`（仓库根，gitignore）：`device` / `hdcPort` / `app.bundleName` / `hqf.nextPatchVersionCode` / `testPrefix`。
+- `backends\BOTW2MaleoonNative\scripts\nx2m_config.ps1`：公共配置解析（`Resolve-Nx2mBundle` 按 `-Bundle` > `NX2M_BUNDLE` > `nx2m.local.json app.bundleName` > `app.json5` 占位；`Get-Nx2mDevice` / `Get-Nx2mHdcPort` / `Get-Nx2mPython`（找带 cryptography 的 Python，不依赖 PATH 上的沙箱 python）/ `Get-Nx2mInstalledInfo` 解析 `bm quickfix -q`）。
+- `native-harmonyos\build_hap.ps1`：包名改走 `nx2m_config.ps1`（`-Bundle` / `NX2M_BUNDLE` / 配置），保留 `TOTK_OHOS_BUNDLE` 旧入口；打印 `bundle: <name>`。
+- `native-harmonyos\build_hqf.ps1` + `sign_hqf.py`：一条命令完成 strip → patch.json → app_packing_tool(hqf) → hap-sign-tool(sign-app + verify-app) → 落盘 `artifacts\release\<Tag>\botwrecomp-<Tag>.hqf`；`-Push` 走 `hdc file send` + `bm quickfix -a -f <hqf> -d -o` 并用 `bm quickfix -q` 确认新 `patchVersionCode`；`-Run` 仅 `aa force-stop` + `aa start`。`patchVersionCode` 自动 = `max(已装补丁 + 1, nx2m.local.json hqf.nextPatchVersionCode, 3000002)`。
+- 构建标记：`overlay\runtime\nvn\vulkan\device.c` 在 `android_log_file()` 之后加 `LOG("[nx2m] runtime build %s %s\n", __DATE__, __TIME__)`（不能放 `plat_reserve_guest`：开日志前的 early 缓冲只保留首行且只在日志文件首次创建时落盘，实测丢行）。日志里可直接看到当前跑的是哪次构建的 `libmain.so`。
+- 真机验证（设备 patch 3000001 残留 → 依次推到 3000002、3000003）：
+  - `build_hqf.ps1 -Tag m1probe -Push` 输出 `pushed: ... now runs patch version code 3000003`；
+  - 用旧前端启动（`temp\drive_run.ps1`，NVN），日志出现 `02:58:09.879 [nx2m] runtime build Dec 25 2026 02:57:16` → 补丁里的 libmain 确实被加载（02:57 构建，HAP 内的是 02:04 的）；证据 `log\evidence-20261225-m1-hqf\`。
+  - 包名解析已单测：`-Bundle` / `NX2M_BUNDLE` / config 三条路径均生效；`NX2M_BUNDLE=nx2h.custom.one` 时 `build_hqf.ps1` 以该包名查已装包并报未安装（不写死）。
+- 设备现状：已装 HAP（旧前端）+ HQF 3000003（libmain 带构建标记）。下一步 M2 装新 HAP 前需用户确认。

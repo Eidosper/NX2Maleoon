@@ -1,17 +1,19 @@
-# Build the botwrecomp backend HAP. NX2Harmony applies the per-PC bundle name and signing before calling this script;
-# a standalone run reads AppScope/app.json5 (or -Bundle) and applies the per-user nx2h signing itself.
-# Usage: pwsh -File backends\botwrecomp\native-harmonyos\build_hap.ps1 [-Tag dev] [-Bundle nx2h.<bundle>]
+# Build the botwrecomp backend HAP. The bundle name comes from <repo>\nx2m.local.json (app.bundleName), unless given by
+# -Bundle or $env:NX2M_BUNDLE. The per-user nx2h signing configuration is swapped in before the hvigor build and put back
+# afterwards (AppScope/app.json5 holds a neutral placeholder only).
+# Usage: pwsh -File backends\BOTW2MaleoonNative\native-harmonyos\build_hap.ps1 [-Tag dev] [-Bundle nx2h.<bundle>]
 param([string]$Tag = 'dev', [string]$DevEcoRoot = '', [string]$Bundle = '')
 $ErrorActionPreference = 'Stop'
 $scriptDir = $PSScriptRoot
 $root = (Resolve-Path "$scriptDir\..").Path
 $repo = (Resolve-Path "$root\..\..").Path
-if (-not $DevEcoRoot) { $DevEcoRoot = if ($env:TOTK_DEVECO) { $env:TOTK_DEVECO } else { 'C:\Program Files\Huawei\DevEco Studio' } }
+. "$root\scripts\nx2m_config.ps1"
+if (-not $DevEcoRoot) { $DevEcoRoot = Get-Nx2mDevecoRoot }
 $node = Join-Path $DevEcoRoot 'tools\node\node.exe'
 $ohpm = Join-Path $DevEcoRoot 'tools\ohpm\bin\pm-cli.js'
 $hvigor = Join-Path $DevEcoRoot 'tools\hvigor\bin\hvigorw.js'
 foreach ($t in $node, $ohpm, $hvigor) { if (-not (Test-Path $t)) { throw "missing $t (set TOTK_DEVECO)" } }
-$python = if ($env:PYTHON) { $env:PYTHON } else { 'python' }
+$python = Get-Nx2mPython
 
 $libDir = "$root\entry\libs\arm64-v8a"
 $runtime = "$repo\work\botwrecomp-ohos\libmain.so"
@@ -39,13 +41,12 @@ $out = "$root\artifacts\release\$Tag"
 New-Item -ItemType Directory -Force $out | Out-Null
 $log = "$out\build.log"
 $fromPc = [bool]$env:TOTK_OHOS_BUNDLE
-if (-not $Bundle) { $Bundle = $env:TOTK_OHOS_BUNDLE }
-if (-not $Bundle) {
-    $m = [regex]::Match((Get-Content -Raw -Encoding utf8 "$root\AppScope\app.json5"), '"bundleName"\s*:\s*"([^"]+)"')
-    if ($m.Success) { $Bundle = $m.Groups[1].Value }
-}
+$cfg = Get-Nx2mConfig -RepoRoot $repo
+if (-not $Bundle -and $env:TOTK_OHOS_BUNDLE) { $Bundle = $env:TOTK_OHOS_BUNDLE }
+if (-not $Bundle) { $Bundle = Resolve-Nx2mBundle -RepoRoot $repo -Config $cfg }
 if (-not $fromPc) {
-    if (-not $Bundle) { throw 'no bundleName in AppScope/app.json5 (pass -Bundle)' }
+    if (-not $Bundle) { throw 'no bundleName: pass -Bundle, set NX2M_BUNDLE, or set app.bundleName in nx2m.local.json' }
+    "bundle: $Bundle"
     $signCode = "import sys; from pathlib import Path; sys.path.insert(0, r'$repo\temp'); from nx2h import signing; print(signing.apply(Path(r'$root'), '$Bundle'))"
     & $python -c $signCode 2>&1 | Tee-Object -FilePath $log
     if ($LASTEXITCODE) { throw 'signing.apply failed' }

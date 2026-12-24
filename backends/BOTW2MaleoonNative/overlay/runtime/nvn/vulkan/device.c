@@ -2964,6 +2964,8 @@ void ui_window_init(void) {
     {   // Driver compatibility (the start screen's Settings > Prelaunch): applied before the driver loads
         extern void android_log_file(bool on);
         android_log_file(g_settings.log_file);
+        // NX2M build stamp: which libmain.so runs (the installed HAP image or an HQF patch), read from botwrecomp.log.
+        LOG("[nx2m] runtime build %s %s\n", __DATE__, __TIME__);
         {   // The driver's own switches from the settings (#227: Samsung phones under Turnip want
             // FD_DEV_FEATURES=enable_tp_ubwc_flag_hint=1): NAME=value pairs separated by spaces, each up to the next space;
             // a TU_DEBUG given there wins over LRZ's below
