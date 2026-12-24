@@ -108,5 +108,6 @@
 - 真机验证（设备 patch 3000001 残留 → 依次推到 3000002、3000003）：
   - `build_hqf.ps1 -Tag m1probe -Push` 输出 `pushed: ... now runs patch version code 3000003`；
   - 用旧前端启动（`temp\drive_run.ps1`，NVN），日志出现 `02:58:09.879 [nx2m] runtime build Dec 25 2026 02:57:16` → 补丁里的 libmain 确实被加载（02:57 构建，HAP 内的是 02:04 的）；证据 `log\evidence-20261225-m1-hqf\`。
-  - 包名解析已单测：`-Bundle` / `NX2M_BUNDLE` / config 三条路径均生效；`NX2M_BUNDLE=nx2h.custom.one` 时 `build_hqf.ps1` 以该包名查已装包并报未安装（不写死）。
+  - 包名解析已单测（实验 `0003 bundle-config-resolve`）：`-Bundle` / `NX2M_BUNDLE` / config 三条路径均生效；`NX2M_BUNDLE=nx2h.custom.one` 时 `build_hqf.ps1` 以该包名查已装包并报未安装（不写死）。
+  - 实验编号：`0001 hqf-stamp-early`（无效，打点位置不可观测）、`0002 hqf-stamp-openlog`（成功），见 `doc\实验记录.md`。
 - 设备现状：已装 HAP（旧前端）+ HQF 3000003（libmain 带构建标记）。下一步 M2 装新 HAP 前需用户确认。
