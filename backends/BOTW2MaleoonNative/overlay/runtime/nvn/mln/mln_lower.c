@@ -371,27 +371,23 @@ static void apply_op(MlnLowerer *L, const MlnCmdBuffer *cb, const MlnOp *op) {
             } else L->stats.unsupported++;
             break;
         }
-        case MLN_OP_SET_VERTEX_ATTRIBS: {  // side table on `cb` (also for sub-buffers reached through CALL)
-            uint32_t first = op->set_vertex_attribs.first_index, n = op->set_vertex_attribs.count;
+        case MLN_OP_SET_VERTEX_ATTRIBS: {  // b92: first_index is the side-table index (mln_cmd.c attrib_snap_push), not a partial-bind start
+            uint32_t si = op->set_vertex_attribs.first_index, n = op->set_vertex_attribs.count;
             if (n > MLN_MAX_VERTEX_ATTRIBS) n = MLN_MAX_VERTEX_ATTRIBS;
-            if (first == 0) {
-                L->attrib_count = n;
-                for (uint32_t i = 0; i < n; i++) {
-                    if (cb && first + i < cb->attrib_snap_count) L->attribs[i] = cb->attrib_snap[first + i];
-                    else mlnVertexAttribStateDefaults(&L->attribs[i]);
-                }
+            L->attrib_count = n;
+            for (uint32_t i = 0; i < n; i++) {
+                if (cb && si + i < cb->attrib_snap_count) L->attribs[i] = cb->attrib_snap[si + i];
+                else mlnVertexAttribStateDefaults(&L->attribs[i]);
             }
             break;
         }
         case MLN_OP_SET_VERTEX_STREAMS: {
-            uint32_t n = op->set_vertex_streams.count;
+            uint32_t si = op->set_vertex_streams.first_index, n = op->set_vertex_streams.count;
             if (n > MLN_MAX_VERTEX_STREAMS) n = MLN_MAX_VERTEX_STREAMS;
-            if (op->set_vertex_streams.first_index == 0) {
-                L->stream_count = n;
-                for (uint32_t i = 0; i < n; i++) {
-                    if (cb && i < cb->stream_snap_count) L->streams[i] = cb->stream_snap[i];
-                    else mlnVertexStreamStateDefaults(&L->streams[i]);
-                }
+            L->stream_count = n;
+            for (uint32_t i = 0; i < n; i++) {
+                if (cb && si + i < cb->stream_snap_count) L->streams[i] = cb->stream_snap[si + i];
+                else mlnVertexStreamStateDefaults(&L->streams[i]);
             }
             break;
         }
@@ -432,10 +428,13 @@ static void apply_op(MlnLowerer *L, const MlnCmdBuffer *cb, const MlnOp *op) {
         case MLN_OP_SET_TEXTURE_POOL: st->tpool = op->ptr.ptr; break;
         case MLN_OP_SET_SAMPLER_POOL: st->spool = op->ptr.ptr; break;
         case MLN_OP_SET_TILED_CACHE: case MLN_OP_SET_SCRATCH_MEMORY: break;
-        case MLN_OP_UPDATE_UNIFORM:
+        case MLN_OP_UPDATE_UNIFORM: {
             L->stats.update_uniforms++;
-            if (L->hooks.update_uniform) L->hooks.update_uniform(L->hooks.user, op->update_uniform.dst_addr, op->update_uniform.size, op->update_uniform.src);
+            // b77: replay the record-time payload (owned), not the live src bytes
+            const void *usrc = op->update_uniform.owned ? op->update_uniform.owned : op->update_uniform.src;
+            if (L->hooks.update_uniform) L->hooks.update_uniform(L->hooks.user, op->update_uniform.dst_addr, op->update_uniform.size, usrc);
             break;
+        }
         case MLN_OP_REPORT_COUNTER: case MLN_OP_RESET_COUNTER:
             L->stats.counter_ops++;
             if (L->hooks.report_counter) L->hooks.report_counter(L->hooks.user, op->counter.mode, op->counter.addr);
@@ -458,7 +457,10 @@ static void apply_op(MlnLowerer *L, const MlnCmdBuffer *cb, const MlnOp *op) {
                                                                          st->sc_x, st->sc_y, st->sc_w, st->sc_h);
             break;
         case MLN_OP_CLEAR_TEXTURE:
-            if (L->rt_valid) open_scope(L);
+            // b77: a clear of the texture *itself* (its own throwaway render target), not an in-pass clear: close the
+            // current scope first (legacy exec.c CMD_CLEAR_TEXTURE does vk_end_pass() and restores the targets after);
+            // the next draw opens the scope again on the same render targets
+            close_scope(L);
             L->stats.clears++;
             if (L->hooks.clear_texture) L->hooks.clear_texture(L->hooks.user, op->clear_texture.texture, &op->clear_texture.view, op->clear_texture.has_view != 0, op->clear_texture.region, op->clear_texture.color, op->clear_texture.mask);
             break;
@@ -626,6 +628,48 @@ int mlnLowerSelftest(void) {
     mlnCmdBufferEnd(cb);
     mlnLowerSubmit(L, cb);
     CHK(m.dispatch == 1);
+
+    // b92: a *second* vertex-state bind inside one recording must take effect. The op's first_index is the index into
+    // the cb's attrib_snap/stream_snap side tables; before b92 apply_op only honoured the op whose index was 0, so
+    // every draw after the first bind of a recording kept the very first attrib/stream state (title text drew with
+    // the 0x16/stride-8 layout of the first UI bind instead of its own 0x22/stride-28 one).
+    mlnLowererResetState(L);
+    mlnCmdBufferBegin(cb);
+    MlnVertexAttribState at_a[2];
+    for (int i = 0; i < 2; i++) mlnVertexAttribStateDefaults(&at_a[i]);
+    mlnVertexAttribStateSetFormat(&at_a[0], 0x23, 0); mlnVertexAttribStateSetStreamIndex(&at_a[0], 0);
+    mlnVertexAttribStateSetFormat(&at_a[1], 0x28, 12); mlnVertexAttribStateSetStreamIndex(&at_a[1], 0);
+    mlnCmdSetVertexAttribs(cb, 2, at_a);  // snap[0..1]
+    MlnVertexAttribState at_b[1];
+    mlnVertexAttribStateDefaults(&at_b[0]);
+    mlnVertexAttribStateSetFormat(&at_b[0], 0x22, 0); mlnVertexAttribStateSetStreamIndex(&at_b[0], 0);
+    mlnCmdSetVertexAttribs(cb, 1, at_b);  // snap[2] — the state the draw must see
+    MlnVertexStreamState st_a[1];
+    mlnVertexStreamStateDefaults(&st_a[0]);
+    mlnVertexStreamStateSetStride(&st_a[0], 20);
+    mlnCmdSetVertexStreams(cb, 1, st_a);  // snap[0]
+    MlnVertexStreamState st_b[1];
+    mlnVertexStreamStateDefaults(&st_b[0]);
+    mlnVertexStreamStateSetStride(&st_b[0], 28);
+    mlnCmdSetVertexStreams(cb, 1, st_b);  // snap[1] — the state the draw must see
+    mlnCmdBindVertexBuffer(cb, 0, 0x100000ull, 4096, 0);
+    mlnCmdBindProgram(cb, prog);
+    mlnCmdBindUniform(cb, 1, 0, 0x200000ull, 256);
+    mlnCmdBindStorage(cb, 1, 0, 0x300000ull, 512);
+    mlnCmdSetRenderTargets(cb, &rt);
+    mlnCmdSetViewport(cb, 0, 0, 1920, 1080, 0, 1);
+    mlnCmdSetScissor(cb, 0, 0, 1920, 1080);
+    mlnCmdSetDepthRange(cb, 0.0f, 1.0f);
+    mlnCmdSetBlendState(cb, &bl);
+    mlnCmdSetColorState(cb, &cs);
+    mlnCmdSetDepthStencilState(cb, &ds);
+    mlnCmdSetPolygonState(cb, &ps);
+    mlnCmdDraw(cb, 4, 0, 3, 0, 1);
+    mlnCmdBufferEnd(cb);
+    mlnLowerSubmit(L, cb);
+    CHK(m.draws == 6);
+    const MlnPipeKey *kd = m.draws == 6 ? mlnLowererPipe(L, m.draw_pipe[5]) : NULL;
+    CHK(kd && kd->attrib_count == 1 && kd->attrib_format[0] == 0x22 && kd->stream_count == 1 && kd->stream_stride[0] == 28);
 
     uint32_t f_draws = L->stats.draws, f_scopes = L->stats.scopes, f_pipes = L->stats.pipelines, f_clears = L->stats.clears;
     free(prog); free(c0); free(d0);

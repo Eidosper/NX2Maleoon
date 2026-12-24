@@ -4,6 +4,7 @@
 #pragma once
 #include <stdint.h>
 #include <stdbool.h>
+#include <stddef.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -16,6 +17,15 @@ typedef struct PassdbgAtt {
     uint32_t fmt;     // backend format enum (NVN format for both NVN and MLN, as the texture carries it)
     uint32_t vk;      // Vulkan format value
 } PassdbgAtt;
+
+// Per-draw geometry as the draw is submitted: the viewport (x, y, w, h; the guest state, before any backend-side
+// scaling), the scissor the draw runs with, and the size of the render target it draws into. Lets an NVN/MLN passdump
+// diff show draws whose viewport / target size differ (a layer drawn at the wrong size).
+typedef struct PassdbgGeom {
+    float vp_x, vp_y, vp_w, vp_h;
+    int32_t sc_x, sc_y, sc_w, sc_h;
+    uint32_t tgt_w, tgt_h;
+} PassdbgGeom;
 
 // fs/vs key: FNV-1a of the shader's code bytes at code_addr+0x30 (0x200 bytes) - the same hash exec.c uses for
 // LARECOMP_SKIP_FSHASH, so the NVN and MLN paths give the same key for the same shader and the tool's fs prefixes work
@@ -31,12 +41,18 @@ uint32_t passdbg_att_mask(uint64_t fs_key);
 
 void passdbg_pass_begin(int ncolor, const PassdbgAtt *col, const PassdbgAtt *depth);
 void passdbg_pass_end(void);
-void passdbg_draw(uint64_t vs_key, uint64_t fs_key, uint32_t blend, uint32_t cmask, uint32_t count);
+void passdbg_draw(uint64_t vs_key, uint64_t fs_key, uint32_t blend, uint32_t cmask, uint32_t count, const PassdbgGeom *geom);
 
 // Called after a frame is presented: cur_frame = frames presented so far (renderer_present_count()).
 // flush writes passdump/f<frame>/index.txt for the armed frame; arm_check arms an upcoming frame on request.
 void passdbg_frame_flush(uint64_t frame);
 void passdbg_frame_arm_check(uint64_t cur_frame);
+
+// b94: the armed frame's dump directory (<data root>/android/passdump/f<frame>, created on demand; NULL when no frame
+// is armed).  The MLN backend writes its per-pass colour-target images (p<pass id>.png) there, next to index.txt.
+const char *passdbg_dump_dir(char *buf, size_t n);
+// The pass id of the pass currently open (its ordinal in the armed frame; -1 outside a pass / not armed).
+int passdbg_cur_id(void);
 
 #ifdef __cplusplus
 }

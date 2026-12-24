@@ -207,6 +207,39 @@ def main():
             f.write(raw)
         print("saved", fn)
         summary(fn)
+    elif cmd == "pullpng":
+        # b94: pull the armed frame's per-pass colour-target PNGs (MLN writes p<id>.png beside index.txt)
+        outdir = args[0]
+        want = None
+        if len(args) > 1 and args[1].strip():
+            want = set(int(x) for x in args[1].split(",") if x.strip())
+        os.makedirs(outdir, exist_ok=True)
+        ok, raw = h.recv("botw-native.log")
+        fr, text = None, raw.decode("utf-8", "replace") if ok else ""
+        for m in re.finditer(r"passdump: frame (\d+)", text):
+            fr = int(m.group(1))
+        if fr is None:
+            print("no passdump frame in log")
+            return 2
+        ok, raw = h.recv(f"passdump/f{fr}/index.txt")
+        if not ok:
+            print("no index for f%d" % fr)
+            return 1
+        ids = [int(RE_PASS.match(ln.strip()).group(1))
+               for ln in raw.decode("utf-8", "replace").splitlines() if RE_PASS.match(ln.strip())]
+        okn = 0
+        for i in ids:
+            if want is not None and i not in want:
+                continue
+            ok, data = h.recv(f"passdump/f{fr}/p{i:03d}.png")
+            if ok:
+                fn = os.path.join(outdir, f"p{i:03d}.png")
+                with open(fn, "wb") as f:
+                    f.write(data)
+                okn += 1
+            else:
+                print("p%03d: missing" % i)
+        print("frame %d: pulled %d png(s) -> %s" % (fr, okn, outdir))
     elif cmd == "read":
         ok, raw = h.recv(args[0])
         print("read", args[0], ok, raw[:400] if ok else raw)

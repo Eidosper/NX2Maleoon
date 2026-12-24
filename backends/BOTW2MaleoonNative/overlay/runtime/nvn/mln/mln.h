@@ -170,7 +170,9 @@ typedef struct MlnOpPtr { MlnOpHdr hdr; void *ptr; } MlnOpPtr;
 typedef struct MlnOpCounter { MlnOpHdr hdr; uint32_t slot, mode; uint64_t addr; } MlnOpCounter;
 typedef struct MlnOpTiledCache { MlnOpHdr hdr; uint32_t action, tile_w, tile_h, _pad; } MlnOpTiledCache;
 typedef struct MlnOpScratch { MlnOpHdr hdr; uint32_t _pad, size; uint64_t addr; } MlnOpScratch;
-typedef struct MlnOpUpdateUniform { MlnOpHdr hdr; uint64_t dst_addr; uint32_t size, _pad; const void *src; } MlnOpUpdateUniform;
+// b77: owned = record-time copy of the payload (legacy record_copy(CMD_UPDATE_UNIFORM_BUFFER)); src is only the
+// original guest pointer and must not be read at lowering time (the frame's later updates have overwritten it).
+typedef struct MlnOpUpdateUniform { MlnOpHdr hdr; uint64_t dst_addr; uint32_t size, _pad; const void *src; void *owned; } MlnOpUpdateUniform;
 typedef struct MlnOpClearColor { MlnOpHdr hdr; uint32_t index, mask; float color[4]; } MlnOpClearColor;
 typedef struct MlnOpClearDepthStencil { MlnOpHdr hdr; uint32_t depth_enable, stencil_value, stencil_mask, kind; float depth; uint32_t _pad; } MlnOpClearDepthStencil;
 typedef struct MlnOpClearTexture { MlnOpHdr hdr; MlnTexture *texture; MlnTextureView view; uint8_t has_view; uint8_t _pad[7]; uint32_t mask; int32_t region[6]; float color[4]; } MlnOpClearTexture;

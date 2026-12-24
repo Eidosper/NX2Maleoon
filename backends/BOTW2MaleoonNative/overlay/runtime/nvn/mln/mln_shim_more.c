@@ -27,6 +27,11 @@ extern uint64_t hle_register(const char *name, HostFn fn);
 extern HostFn hle_lookup_impl(const char *name);
 
 static uint32_t g32(const uint8_t *p, int off) { uint32_t v; memcpy(&v, p + off, 4); return v; }
+static int vblog_on(void) {  // b90: LARECOMP_MLN_VBLOG=1 — log every distinct vertex attrib/stream state the guest binds
+    static int v = -1;
+    if (v < 0) v = getenv("LARECOMP_MLN_VBLOG") ? 1 : 0;
+    return v;
+}
 static uint64_t g64(const uint8_t *p, int off) { uint64_t v; memcpy(&v, p + off, 8); return v; }
 static void w32(uint8_t *p, int off, uint32_t v) { memcpy(p + off, &v, 4); }
 static void w64(uint8_t *p, int off, uint64_t v) { memcpy(p + off, &v, 8); }
@@ -836,6 +841,19 @@ MSHIM(nvnCommandBufferBindVertexAttribState) {
         mlnVertexAttribStateSetFormat(&a[i], w & 0xFFu, (uint64_t)off);
         mlnVertexAttribStateSetStreamIndex(&a[i], (w >> 8) & 0x1Fu);
     }
+    if (vblog_on()) {
+        static uint32_t lastw[16], lastn = 0xFFFFFFFFu, seq;
+        uint32_t cur[16] = {0};
+        for (uint32_t i = 0; i < n && i < 16; i++) cur[i] = g32(p, (int)(i * 4));
+        bool chg = n != lastn;
+        for (uint32_t i = 0; i < n && i < 16; i++) if (cur[i] != lastw[i]) chg = true;
+        if (chg) {
+            lastn = n;
+            for (uint32_t i = 0; i < 16; i++) lastw[i] = cur[i];
+            LOG("[mln] vblog#%u attrib n=%u %08x %08x %08x %08x\n", seq++, n,
+                n > 0 ? cur[0] : 0, n > 1 ? cur[1] : 0, n > 2 ? cur[2] : 0, n > 3 ? cur[3] : 0);
+        }
+    }
     mlnCmdSetVertexAttribs(m->cb, n, a);
 }
 
@@ -850,6 +868,18 @@ MSHIM(nvnCommandBufferBindVertexStreamState) {
         mlnVertexStreamStateDefaults(&s[i]);
         mlnVertexStreamStateSetStride(&s[i], g32(p, (int)(i * 8)));
         mlnVertexStreamStateSetDivisor(&s[i], g32(p, (int)(i * 8 + 4)));
+    }
+    if (vblog_on()) {
+        static uint32_t lasts[16], lastsd[16], lastn = 0xFFFFFFFFu, seq;
+        uint32_t cs[16] = {0}, cd[16] = {0};
+        for (uint32_t i = 0; i < n && i < 16; i++) { cs[i] = g32(p, (int)(i * 8)); cd[i] = g32(p, (int)(i * 8 + 4)); }
+        bool chg = n != lastn;
+        for (uint32_t i = 0; i < n && i < 16; i++) if (cs[i] != lasts[i] || cd[i] != lastsd[i]) chg = true;
+        if (chg) {
+            lastn = n;
+            for (uint32_t i = 0; i < 16; i++) { lasts[i] = cs[i]; lastsd[i] = cd[i]; }
+            LOG("[mln] vblog#%u stream n=%u s0=%u/%u s1=%u/%u\n", seq++, n, cs[0], cd[0], n > 1 ? cs[1] : 0, n > 1 ? cd[1] : 0);
+        }
     }
     mlnCmdSetVertexStreams(m->cb, n, s);
 }

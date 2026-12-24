@@ -16,7 +16,8 @@
 //   pass <id>: <draws> draws
 //     c0: ser <ser> <w>x<h> nvnfmt 0x<fmt> vk <vkfmt>
 //     depth: ser <ser> <w>x<h> vk <vkfmt>
-//     draw: vs <hex16> fs <hex16> blend 0x<hex> colour mask 0x<hex> count <n>
+//     draw: vs <hex16> fs <hex16> blend 0x<hex> colour mask 0x<hex> count <n> vp <x>,<y>,<w>x<h> sc <x>,<y>,<w>x<h> tgt <w>x<h>
+//   (vp/sc/tgt: the draw's viewport, scissor and render-target size - appended fields, old readers stop at count)
 #include "passdbg.h"
 
 #include <ctype.h>
@@ -47,6 +48,8 @@ typedef struct {
 typedef struct {
     uint64_t vs, fs;
     uint32_t blend, cmask, count;
+    PassdbgGeom geom;
+    uint8_t has_geom;
 } PdDraw;
 
 static struct {
@@ -256,7 +259,7 @@ void passdbg_pass_begin(int ncolor, const PassdbgAtt *col, const PassdbgAtt *dep
     g.cur_open = 1;
 }
 
-void passdbg_draw(uint64_t vs_key, uint64_t fs_key, uint32_t blend, uint32_t cmask, uint32_t count) {
+void passdbg_draw(uint64_t vs_key, uint64_t fs_key, uint32_t blend, uint32_t cmask, uint32_t count, const PassdbgGeom *geom) {
     if (!g.armed_for || !g.cur_open || g.ndraw >= PD_MAX_DRAW) return;
     PdDraw *d = &g.draws[g.ndraw++];
     d->vs = vs_key;
@@ -264,6 +267,10 @@ void passdbg_draw(uint64_t vs_key, uint64_t fs_key, uint32_t blend, uint32_t cma
     d->blend = blend;
     d->cmask = cmask;
     d->count = count;
+    if (geom) {
+        d->geom = *geom;
+        d->has_geom = 1;
+    }
 }
 
 static void pd_write_index(FILE *f) {
@@ -282,8 +289,12 @@ static void pd_write_index(FILE *f) {
             fprintf(f, "  depth: ser %d %dx%d vk %u\n", pd_ser(p->depth.tex), p->depth.w, p->depth.h, p->depth.vk);
         for (uint32_t di = p->first_draw; di < last; di++) {
             const PdDraw *d = &g.draws[di];
-            fprintf(f, "  draw: vs %016llx fs %016llx blend 0x%x colour mask 0x%x count %u\n",
+            fprintf(f, "  draw: vs %016llx fs %016llx blend 0x%x colour mask 0x%x count %u",
                     (unsigned long long)d->vs, (unsigned long long)d->fs, d->blend, d->cmask, d->count);
+            if (d->has_geom)
+                fprintf(f, " vp %.1f,%.1f,%.1fx%.1f sc %d,%d,%dx%d tgt %ux%u", d->geom.vp_x, d->geom.vp_y, d->geom.vp_w,
+                        d->geom.vp_h, d->geom.sc_x, d->geom.sc_y, d->geom.sc_w, d->geom.sc_h, d->geom.tgt_w, d->geom.tgt_h);
+            fprintf(f, "\n");
         }
     }
 }
@@ -296,6 +307,22 @@ static void pd_arm(uint64_t frame) {
     g.nser = 0;
     fprintf(stderr, "[passdbg] armed for frame %llu\n", (unsigned long long)frame);
 }
+
+// b94: the armed frame's passdump directory (same path passdbg_frame_flush() writes index.txt into).
+const char *passdbg_dump_dir(char *buf, size_t n) {
+    if (!buf || n < 2 || !g.armed_for) return NULL;
+    const char *base = pd_base();
+    if (!base) return NULL;
+    char dir[1300];
+    snprintf(dir, sizeof dir, "%s/passdump", base);
+    mkdir(dir, 0755);
+    snprintf(dir, sizeof dir, "%s/passdump/f%llu", base, (unsigned long long)g.armed_for);
+    mkdir(dir, 0755);
+    snprintf(buf, n, "%s", dir);
+    return buf;
+}
+
+int passdbg_cur_id(void) { return g.cur_open && g.npass ? (int)g.npass - 1 : -1; }
 
 void passdbg_frame_flush(uint64_t frame) {
     if (!g.armed_for || g.armed_for != frame) return;

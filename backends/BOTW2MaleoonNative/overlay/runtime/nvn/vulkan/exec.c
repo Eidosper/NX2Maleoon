@@ -12685,7 +12685,11 @@ static void draw_(CmdRec *r, bool indexed) {
                 uint64_t pd_fs = last_hash;
                 if (passdbg_armed()) {
                     pd_nvn_pass_note();
-                    passdbg_draw(pd_vs, pd_fs, st.color_state[0], st.channel_mask, (uint32_t)r->x[2]);
+                    NvnTexture *pdt0 = st.rt.color[0];
+                    PassdbgGeom pd_g = {st.viewport[0][0], st.viewport[0][1], st.viewport[0][2], st.viewport[0][3],
+                                        st.scissor[0][0], st.scissor[0][1], st.scissor[0][2], st.scissor[0][3],
+                                        pdt0 ? (uint32_t)pdt0->width : 0u, pdt0 ? (uint32_t)pdt0->height : 0u};
+                    passdbg_draw(pd_vs, pd_fs, st.color_state[0], st.channel_mask, (uint32_t)r->x[2], &pd_g);
                 }
                 if (passdbg_skip_fs(pd_fs)) {
                     stat_skipped++;

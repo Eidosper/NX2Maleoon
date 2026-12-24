@@ -21,10 +21,19 @@ const char *mlnOpName(uint32_t code) { return code < MLN_OP_COUNT ? kOpNames[cod
 
 MlnCmdBuffer *mlnCmdBufferCreate(void) { return (MlnCmdBuffer *)calloc(1, sizeof(MlnCmdBuffer)); }
 
+// b77: UPDATE_UNIFORM ops carry a record-time copy of their payload (MlnOpUpdateUniform.owned)
+static void free_owned_ops(MlnCmdBuffer *cb) {
+    if (!cb || !cb->ops) return;
+    for (uint32_t i = 0; i < cb->op_count; i++)
+        if (cb->ops[i].hdr.code == MLN_OP_UPDATE_UNIFORM && cb->ops[i].update_uniform.owned)
+            free(cb->ops[i].update_uniform.owned);
+}
+
 static void free_clones(MlnCmdBuffer *cb) {
     MlnCmdBuffer *c = cb->sub_clones;
     while (c) {
         MlnCmdBuffer *next = c->link;
+        free_owned_ops(c);
         free(c->ops); free(c->draws); free(c->passes); free(c->pass_descs); free(c->rts);
         free(c->attrib_snap); free(c->stream_snap);
         free(c);
@@ -36,6 +45,7 @@ static void free_clones(MlnCmdBuffer *cb) {
 void mlnCmdBufferDestroy(MlnCmdBuffer *cb) {
     if (!cb) return;
     free_clones(cb);
+    free_owned_ops(cb);
     free(cb->ops);
     free(cb->draws);
     free(cb->passes);
@@ -47,6 +57,7 @@ void mlnCmdBufferDestroy(MlnCmdBuffer *cb) {
 }
 
 static void side_reset(MlnCmdBuffer *cb) {
+    free_owned_ops(cb);
     free_clones(cb);
     cb->op_count = 0;
     cb->draw_count = 0;
@@ -580,6 +591,13 @@ void mlnCmdUpdateUniform(MlnCmdBuffer *cb, uint64_t dst_addr, const void *src, u
     MlnOp *op = push_op(cb, MLN_OP_UPDATE_UNIFORM, sizeof(MlnOpUpdateUniform));
     if (!op) return;
     op->update_uniform.dst_addr = dst_addr; op->update_uniform.src = src; op->update_uniform.size = size;
+    op->update_uniform.owned = NULL;
+    // b77: snapshot the payload at record time (legacy cmdbuf.c record_copy(CMD_UPDATE_UNIFORM_BUFFER) does the same):
+    // lowering happens after the whole frame has been recorded, and by then the src staging bytes hold a later value
+    if (src && size) {
+        void *own = malloc(size);
+        if (own) { memcpy(own, src, size); op->update_uniform.owned = own; }
+    }
 }
 
 void mlnCmdClearColor(MlnCmdBuffer *cb, uint32_t index, const float color[4], uint32_t mask) {
@@ -629,6 +647,18 @@ static MlnCmdBuffer *snap_clone(MlnCmdBuffer *owner, const MlnCmdBuffer *src, in
             if (c->ops[i].hdr.code == MLN_OP_CALL && c->ops[i].call.sub) {
                 MlnCmdBuffer *sub = snap_clone(owner, c->ops[i].call.sub, depth + 1);
                 c->ops[i].call.sub = sub;  // NULL just drops the call (walk(NULL) is a no-op)
+            }
+        // b77: the snapshot owns its own copy of every UPDATE_UNIFORM payload (free_owned_ops frees it with the clone)
+        for (uint32_t i = 0; i < c->op_count; i++)
+            if (c->ops[i].hdr.code == MLN_OP_UPDATE_UNIFORM) {
+                const MlnOpUpdateUniform *u = &c->ops[i].update_uniform;
+                const void *own = u->owned;
+                uint32_t sz = u->size;
+                c->ops[i].update_uniform.owned = NULL;
+                if (own && sz) {
+                    void *dup = malloc(sz);
+                    if (dup) { memcpy(dup, own, sz); c->ops[i].update_uniform.owned = dup; }
+                }
             }
     }
     if (src->pass_desc_count) {

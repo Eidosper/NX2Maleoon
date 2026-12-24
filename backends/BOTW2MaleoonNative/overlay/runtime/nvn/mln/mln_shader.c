@@ -15,6 +15,191 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+
+#include <fcntl.h>
+#include <unistd.h>
+
+// b83: without a prototype the call returns int and the pointer gets truncated to 32 bits (crash at first use)
+extern const char *rt_data_root(void);
+
+// b79: LARECOMP_MLN_SAVE_GLSL=1 dumps every translated MLN shader's GLSL into <rt_data_root()>/build/glsl/<code>_<vs|fs>.glsl
+// (same layout/name as legacy exec.c save_glsl, so the legacy dump tooling works)
+static void mln_save_glsl(const char *src, uint64_t addr, const char *suffix) {
+    if (!getenv("LARECOMP_MLN_SAVE_GLSL") || !src) return;
+    static int ndump;
+    if (ndump == 0) LOG("[mln] dumpglsl: enabled, first shader\n");
+    const char *root = rt_data_root();
+    if (!root || !root[0]) { if (ndump == 0) LOG("[mln] dumpglsl: no data root\n"); return; }
+    // b84: the key passdbg uses (FNV-1a over code+0x30..+0x230), so dump files match passdbg's fs/vs keys
+    uint64_t key = 0;
+    if (addr) {
+        const uint8_t *p = (const uint8_t *)(uintptr_t)(addr + 0x30);
+        uint64_t h = 1469598103934665603ull;
+        for (int i = 0; i < 0x200; i++) { h ^= p[i]; h *= 0x100000001B3ull; }
+        key = h;
+    }
+    char *path = malloc(4096);
+    if (!path) return;
+    snprintf(path, 4096, "%s/build", root); mkdir(path, 0755);
+    snprintf(path, 4096, "%s/build/glsl", root); mkdir(path, 0755);
+    snprintf(path, 4096, "%s/build/glsl/%08llx_%s.glsl", root, (unsigned long long)(key >> 32), suffix);
+    if (ndump < 4) LOG("[mln] dumpglsl #%d key=%016llx addr=%llx %s\n", ndump, (unsigned long long)key, (unsigned long long)addr, suffix);
+    size_t len = 0;
+    while (len < (8u << 20) && src[len]) len++;
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) { size_t off = 0; while (off < len) { ssize_t w = write(fd, src + off, len - off); if (w <= 0) break; off += (size_t)w; } close(fd); }
+    else if (ndump < 4) LOG("[mln] dumpglsl #%d open failed\n", ndump);
+    free(path);
+    ndump++;
+}
+
+// b99: LARECOMP_MLN_GLSLDBG=<stage>:<key8hex>:<mode>[,...] patches the translated GLSL of one shader (key = the same
+// FNV passdbg uses, see mln_save_glsl) to bisect MLN-only rendering faults on the device:
+//   fs magenta  -> output opaque magenta everywhere, no discard (does the draw cover its quad at all?)
+//   fs mask     -> output (sampled alpha) as grey, no discard (what does the atlas sample return?)
+//   fs uv       -> output (v1.x, v1.y, v1.z) (are the varyings wired?)
+//   vs fullscreen -> gl_Position = fullscreen quad (does the vertex stage / pipeline work at all?)
+//   vs posn     -> gl_Position = vec4(a0.xy*2-1, 0, 1) (does the vertex input reach the shader?)
+static char *glsl_dbg_replace(const char *src, const char *from, const char *to) {
+    size_t fl = strlen(from), tl = strlen(to);
+    size_t n = 0;
+    const char *p = src;
+    while ((p = strstr(p, from)) != NULL) { n++; p += fl; }
+    if (!n) return NULL;
+    size_t sl = strlen(src);
+    char *out = (char *)malloc(sl + n * (tl > fl ? tl - fl : 0) + 1);
+    if (!out) return NULL;
+    char *o = out;
+    p = src;
+    const char *q;
+    while ((q = strstr(p, from)) != NULL) {
+        size_t c = (size_t)(q - p);
+        memcpy(o, p, c); o += c;
+        memcpy(o, to, tl); o += tl;
+        p = q + fl;
+    }
+    strcpy(o, p);
+    return out;
+}
+static char *glsl_dbg_chain(char *cur, const char *from, const char *to) {
+    if (!cur) return NULL;
+    char *nx = glsl_dbg_replace(cur, from, to);
+    if (nx) { free(cur); return nx; }
+    return cur;
+}
+static char *glsl_dbg_patch(const char *src, int stage, uint64_t code) {
+    const char *e = getenv("LARECOMP_MLN_GLSLDBG");
+    if (!e || !*e || !src) return NULL;
+    const uint8_t *p8 = (const uint8_t *)(uintptr_t)(code + 0x30);
+    uint64_t h = 1469598103934665603ull;
+    for (int i = 0; i < 0x200; i++) { h ^= p8[i]; h *= 0x100000001B3ull; }
+    uint32_t want = (uint32_t)(h >> 32);
+    const char *st = stage == STAGE_VERTEX ? "vs" : "fs";
+    char *cur = NULL;
+    const char *s = e;
+    while (*s) {
+        while (*s == ',' || *s == ' ') s++;
+        const char *ep = s;
+        while (*ep && *ep != ',') ep++;
+        // token: stage:key8:mode
+        char tok[128];
+        size_t tl = (size_t)(ep - s);
+        if (tl > 0 && tl < sizeof tok) {
+            memcpy(tok, s, tl); tok[tl] = 0;
+            char *c1 = strchr(tok, ':');
+            if (c1) {
+                *c1 = 0;
+                char *c2 = strchr(c1 + 1, ':');
+                if (c2) {
+                    *c2 = 0;
+                    uint32_t key = (uint32_t)strtoul(c1 + 1, NULL, 16);
+                    const char *mode = c2 + 1;
+                    if (!strcmp(tok, st) && key == want) {
+                        if (!strcmp(st, "fs")) {
+                            if (!strcmp(mode, "magenta")) {
+                                cur = glsl_dbg_chain(cur ? cur : strdup(src), "discard;", ";");
+                                cur = glsl_dbg_chain(cur, "c0[0] = as_f(r0);", "c0[0] = 1.0;");
+                                cur = glsl_dbg_chain(cur, "c0[1] = as_f(r1);", "c0[1] = 0.0;");
+                                cur = glsl_dbg_chain(cur, "c0[2] = as_f(r2);", "c0[2] = 1.0;");
+                                cur = glsl_dbg_chain(cur, "c0[3] = as_f(r3);", "c0[3] = 1.0;");
+                            } else if (!strcmp(mode, "mask")) {
+                                cur = glsl_dbg_chain(cur ? cur : strdup(src), "discard;", ";");
+                                cur = glsl_dbg_chain(cur, "c0[0] = as_f(r0);", "c0[0] = as_f(r3);");
+                                cur = glsl_dbg_chain(cur, "c0[1] = as_f(r1);", "c0[1] = as_f(r3);");
+                                cur = glsl_dbg_chain(cur, "c0[2] = as_f(r2);", "c0[2] = as_f(r3);");
+                                cur = glsl_dbg_chain(cur, "c0[3] = as_f(r3);", "c0[3] = 1.0;");
+                            } else if (!strcmp(mode, "uv")) {
+                                cur = glsl_dbg_chain(cur ? cur : strdup(src), "discard;", ";");
+                                cur = glsl_dbg_chain(cur, "c0[0] = as_f(r0);", "c0[0] = as_f(as_u(v1[0]));");
+                                cur = glsl_dbg_chain(cur, "c0[1] = as_f(r1);", "c0[1] = as_f(as_u(v1[1]));");
+                                cur = glsl_dbg_chain(cur, "c0[2] = as_f(r2);", "c0[2] = as_f(as_u(v1[2]));");
+                                cur = glsl_dbg_chain(cur, "c0[3] = as_f(r3);", "c0[3] = 1.0;");
+                            }
+                        } else {
+                            if (!strcmp(mode, "fullscreen")) {
+                                cur = glsl_dbg_chain(cur ? cur : strdup(src),
+                                                     "gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5f;",
+                                                     "gl_Position = vec4(0.0, 0.0, 0.0, 1.0);");
+                            } else if (!strcmp(mode, "posn")) {
+                                cur = glsl_dbg_chain(cur ? cur : strdup(src),
+                                                     "gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5f;",
+                                                     "gl_Position = vec4(a0[0] * 2.0 - 1.0, a0[1] * 2.0 - 1.0, 0.0, 1.0);");
+                            } else if (!strcmp(mode, "t3")) {  // cb3 alive? expect xcl 0.161+a0.x*.25, ycl 0.443+a0.y*.25
+                                cur = glsl_dbg_chain(cur ? cur : strdup(src),
+                                                     "gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5f;",
+                                                     "gl_Position = vec4(2.0 * uintBitsToFloat(cb3[0][3]) - 1.0 + a0[0] * 0.25, 2.0 * uintBitsToFloat(cb3[1][1]) + 0.5 + a0[1] * 0.25, 0.0, 1.0);");
+                            } else if (!strcmp(mode, "t21")) {  // cb1 (cbr) alive? r21=0,0,1,1 -> xcl -0.5..0
+                                cur = glsl_dbg_chain(cur ? cur : strdup(src),
+                                                     "gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5f;",
+                                                     "gl_Position = vec4(float(r21) * 0.5 - 0.6 + a0[0] * 0.1, a0[1] * 0.2 - 0.5, 0.0, 1.0);");
+                            } else if (!strcmp(mode, "m1")) {  // real x,y from r4/r12 after loop
+                                cur = glsl_dbg_chain(cur ? cur : strdup(src),
+                                                     "gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5f;",
+                                                     "gl_Position = vec4(uintBitsToFloat(r4), uintBitsToFloat(r12), 0.0, 1.0);");
+                            } else if (!strcmp(mode, "m2")) {  // real x only
+                                cur = glsl_dbg_chain(cur ? cur : strdup(src),
+                                                     "gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5f;",
+                                                     "gl_Position = vec4(uintBitsToFloat(r4), a0[1] * 0.5 - 0.5, 0.0, 1.0);");
+                            } else if (!strcmp(mode, "m3")) {  // real y only
+                                cur = glsl_dbg_chain(cur ? cur : strdup(src),
+                                                     "gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5f;",
+                                                     "gl_Position = vec4(a0[0] * 0.5 - 0.5, uintBitsToFloat(r12), 0.0, 1.0);");
+                            } else if (!strcmp(mode, "m4")) {  // real z,w with posn xy
+                                cur = glsl_dbg_chain(cur ? cur : strdup(src),
+                                                     "gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5f;",
+                                                     "gl_Position = vec4(a0[0] * 2.0 - 1.0, a0[1] * 2.0 - 1.0, (uintBitsToFloat(r7) + uintBitsToFloat(r6)) * 0.5, uintBitsToFloat(r6));");
+                            } else if (!strcmp(mode, "tc0")) {  // cb0[17][0] (ssbo table entry 0 lo) nonzero?  xcl 0.4..0.6 if yes, -0.8..-0.6 if zero
+                                cur = glsl_dbg_chain(cur ? cur : strdup(src),
+                                                     "gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5f;",
+                                                     "gl_Position = vec4((cb0[17][0] == 0u ? -0.8 : 0.4) + a0[0] * 0.2, a0[1] * 0.2 - 0.5, 0.0, 1.0);");
+                            } else if (!strcmp(mode, "tgmap")) {  // gmap[32].x (entry count) nonzero? same layout as tc0
+                                cur = glsl_dbg_chain(cur ? cur : strdup(src),
+                                                     "gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5f;",
+                                                     "gl_Position = vec4((gmap[32].x == 0u ? -0.8 : 0.4) + a0[0] * 0.2, a0[1] * 0.2 - 0.5, 0.0, 1.0);");
+                            } else if (!strcmp(mode, "tgmap1")) {  // gmap[0].x (entry 0 lo) nonzero?  xcl 0.4..0.6 if yes
+                                cur = glsl_dbg_chain(cur ? cur : strdup(src),
+                                                     "gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5f;",
+                                                     "gl_Position = vec4((gmap[0].x == 0u ? -0.8 : 0.4) + a0[0] * 0.2, a0[1] * 0.2 - 0.5, 0.0, 1.0);");
+                            } else if (!strcmp(mode, "m1mx")) {  // same as m1 but x mirrored (tests face culling)
+                                cur = glsl_dbg_chain(cur ? cur : strdup(src),
+                                                     "gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5f;",
+                                                     "gl_Position = vec4(-uintBitsToFloat(r4), uintBitsToFloat(r12), 0.0, 1.0);");
+                            } else if (!strcmp(mode, "tg")) {  // GFast copy alive? w[1024]=16.15 -> xcl ~0.06..0.16
+                                cur = glsl_dbg_chain(cur ? cur : strdup(src),
+                                                     "gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5f;",
+                                                     "gl_Position = vec4(uintBitsToFloat(gfast_.w[1024]) * 0.05 - 0.75 + a0[0] * 0.1, a0[1] * 0.2 - 0.5, 0.0, 1.0);");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        s = ep;
+    }
+    if (cur) LOG("[mln] glsldbg: %s key=%08x patched\n", st, want);
+    return cur;
+}
 
 static MlnShaderPair *g_pairs;
 static uint32_t g_npairs, g_cpairs, g_nfail;
@@ -53,7 +238,10 @@ static int compile_stage(uint64_t code, uint32_t max_size, uint32_t csize, int s
     }
     size_t nwords = 0;
     uint64_t hash = 0;
-    uint32_t *spv = vk_glsl_to_spirv_ex(si->msl, stage, stage == STAGE_VERTEX ? "vs" : "fs", &nwords, &hash);
+    mln_save_glsl(si->msl, code, stage == STAGE_VERTEX ? "vs" : "fs");
+    char *dbg_src = glsl_dbg_patch(si->msl, stage, code);  // b99: LARECOMP_MLN_GLSLDBG
+    uint32_t *spv = vk_glsl_to_spirv_ex(dbg_src ? dbg_src : si->msl, stage, stage == STAGE_VERTEX ? "vs" : "fs", &nwords, &hash);
+    free(dbg_src);
     if (!spv || !nwords) {
         LOG("[mln] shader glsl->spirv failed stage=%d code=%llx\n", stage, (unsigned long long)code);
         maxwell_free(si);
