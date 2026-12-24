@@ -29,6 +29,7 @@
 #include "../../ohos_rt.h"
 #include "../../perf_trace.h"
 #include "vk.h"
+#include "passdbg.h"  // (pass debugger: passdump / skipfs / attctl; passdbg.c)
 #include "zihao_step1.h"  // (Zihao Step 1: read-only frame record, off unless LARECOMP_ZIHAO_ANALYZE=1)
 #ifndef VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME
 #define VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME "VK_ANDROID_external_memory_android_hardware_buffer"
@@ -2536,6 +2537,8 @@ void backend_present(NvnTexture *t) {
     frames++;
     total_frames++;
     g_frame_counter++;
+    passdbg_frame_flush(total_frames);       // pass debugger: write the armed frame's passdump (no-op otherwise)
+    passdbg_frame_arm_check(total_frames);   // ... and arm the next frame on request (passdump_req / LARECOMP_PASSDUMP)
     zihao_step1_frame_begin(total_frames);  // (Zihao Step 1: the next presented frame; a no-op when analysis is off)
 #if defined(__OHOS__)
     ohos_loadtest_on_frame(SDL_GetTicksNS());

@@ -15,6 +15,7 @@
 #include "mln_vk.h"
 #include "mln_lower.h"
 #include "mln_shader.h"
+#include "../vulkan/passdbg.h"  // (pass debugger: passdump / skipfs / attctl; passdbg.c)
 #include "../vulkan/vk.h"
 #include "../vulkan/shaders.h"
 #include "../maxwell/shader.h"
@@ -644,6 +645,10 @@ static void vk_begin_render(void *u, const MlnRenderTargets *rt, uint32_t scope_
     uint32_t nc = rt->color_count < MLN_MAX_COLOR_ATTACH ? rt->color_count : MLN_MAX_COLOR_ATTACH;
     while (nc > 0 && !rt->color[nc - 1]) nc--;
     uint32_t rw = 0, rh = 0;
+    PassdbgAtt pd_col[MLN_MAX_COLOR_ATTACH], pd_dep;  // (pass debugger: the attachments as passdbg lists them)
+    memset(pd_col, 0, sizeof pd_col);
+    memset(&pd_dep, 0, sizeof pd_dep);
+    int pd_has_dep = 0;
     for (uint32_t i = 0; i < nc; i++) {
         fmts[i] = VK_FORMAT_UNDEFINED;
         MlnTexture *mt = rt->color[i];
@@ -667,6 +672,13 @@ static void vk_begin_render(void *u, const MlnRenderTargets *rt, uint32_t scope_
         }
         fmts[i] = t->fmt;
         if (!rw) { rw = t->w; rh = t->h; }
+        if (passdbg_armed()) {
+            pd_col[i].tex = mt;
+            pd_col[i].w = t->w;
+            pd_col[i].h = t->h;
+            pd_col[i].fmt = mt->format;
+            pd_col[i].vk = (uint32_t)t->fmt;
+        }
         ca[i].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
         ca[i].imageView = t->view;
         ca[i].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -685,6 +697,14 @@ static void vk_begin_render(void *u, const MlnRenderTargets *rt, uint32_t scope_
         if (!t) { g_missing++; }
         else {
             if (!rw) { rw = t->w; rh = t->h; }
+            if (passdbg_armed()) {
+                pd_dep.tex = rt->depth;
+                pd_dep.w = t->w;
+                pd_dep.h = t->h;
+                pd_dep.fmt = rt->depth->format;
+                pd_dep.vk = (uint32_t)t->fmt;
+                pd_has_dep = 1;
+            }
             VkRenderingAttachmentInfo a;
             memset(&a, 0, sizeof a);
             a.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
@@ -724,6 +744,7 @@ static void vk_begin_render(void *u, const MlnRenderTargets *rt, uint32_t scope_
         g_missing++;
         return;
     }
+    passdbg_pass_begin((int)nc, pd_col, pd_has_dep ? &pd_dep : NULL);  // (pass debugger: no-op unless armed)
     VDBG("begin_render ok\n");
 }
 
@@ -1499,6 +1520,26 @@ static void vk_draw(void *u, const MlnLowerDraw *d, const MlnLowerState *st) {
         g_missing++;
         return;
     }
+    // pass debugger (passdbg.c): record the draw into an armed frame's passdump, skipfs / attctl (hot reload)
+    MlnPipeKey pd_kk;
+    if (passdbg_watch()) {
+        uint64_t pd_vs = passdbg_key(vs->code_addr);
+        uint64_t pd_fs = passdbg_key(fs->code_addr);
+        if (passdbg_armed())
+            passdbg_draw(pd_vs, pd_fs, k->blend_enable_mask,
+                         (uint32_t)k->write_mask[0] | ((uint32_t)k->write_mask[1] << 4) | ((uint32_t)k->write_mask[2] << 8) |
+                             ((uint32_t)k->write_mask[3] << 12),
+                         d->indexed ? d->index_count : d->vertex_count);
+        if (passdbg_skip_fs(pd_fs)) return;  // skipfs: this fragment shader's draws are not drawn
+        uint32_t pd_am = passdbg_att_mask(pd_fs);  // attctl: colour attachments not written (own pipeline variant)
+        if (pd_am) {
+            pd_kk = *k;
+            for (uint32_t t = 0; t < MLN_MAX_COLOR_ATTACH; t++)
+                if ((pd_am >> t) & 1u) pd_kk.write_mask[t] = 0;
+            pd_kk.hash = pd_kk.hash ^ (0x9E3779B97F4A7C15ull * ((uint64_t)pd_am + 0x100));
+            k = &pd_kk;
+        }
+    }
     MlnVkPipe *p = vk_pipe_get(k, sp);
     if (!p || p->state != 1) { g_missing++; return; }
     VDBG("draw pipe=%p state=%d\n", (void *)p, p->state);
@@ -1584,6 +1625,7 @@ static void vk_dispatch(void *u, uint64_t program, uint32_t gx, uint32_t gy, uin
 static void vk_end_render(void *u, uint32_t scope_id) {
     (void)u; (void)scope_id;
     g_hook_end++;
+    passdbg_pass_end();  // (pass debugger: close the passdump pass; no-op unless armed)
     if (!vk_on() || !have_device()) return;
     ring_push(4, 0, 0, 0, 0);
     VDBG("end_render active=%d\n", (int)vk_rendering_active());
@@ -1691,8 +1733,15 @@ void mlnVkPresent(uint64_t guest_tex_handle) {
         return;
     }
     // all MLN images live in GENERAL; device.c's vk_mln_present_image barriers GENERAL -> SHADER_READ_ONLY and blits
-    if (vk_mln_present_image(vt->img, vt->view, (int)VK_IMAGE_LAYOUT_GENERAL)) { g_presents++; ring_push(7, vt->w, vt->h, (uint64_t)g_frames, 0); }
-    else g_presfail++;
+    if (vk_mln_present_image(vt->img, vt->view, (int)VK_IMAGE_LAYOUT_GENERAL)) {
+        g_presents++;
+        ring_push(7, vt->w, vt->h, (uint64_t)g_frames, 0);
+        extern uint64_t renderer_present_count(void);
+        passdbg_frame_flush(renderer_present_count());      // pass debugger: write the armed frame's passdump
+        passdbg_frame_arm_check(renderer_present_count());  // ... and arm the next frame on request
+    } else {
+        g_presfail++;
+    }
     if ((g_presents & 15) == 1)
         LOG("[mln] present#%u %ux%u frames=%u fail=%u texup=%u texskip=%u/%u/%u pipes=%u shaders=%u/%u "
             "hooks{b=%u e=%u d=%u dr=%u c=%u u=%u} miss=%u descmiss=%u bdl=%u dumm=%u tb=%u td=%u low{draw=%u idraw=%u scope=%u clr=%u disp=%u call=%u unsup=%u} clrsub=%u gmd=%u rss=%uMB texnew=%u\n",

@@ -33,6 +33,7 @@
 #include "panvk_cs_hangs.h"
 #include "shader_meta_cache.h"
 #include "vk.h"
+#include "passdbg.h"  // (pass debugger: passdump / skipfs / attctl; passdbg.c, shared with the MLN path)
 #include "zihao_step1.h"  // (Zihao Step 1: read-only frame record, off unless LARECOMP_ZIHAO_ANALYZE=1)
 #include "../../ohos_hdr.h"
 #include "../../ohos_fg.h"
@@ -3126,6 +3127,9 @@ const char *renderer_stats(void) {
 // Baked state changes and pass restarts invalidate the last pipeline; dynamic state does not.
 static bool pipeline_dirty = true;
 static uint64_t vi_gen = 1;
+// pass debugger (passdbg.c) attctl mask of the current draw's fragment shader: colour attachments whose write is
+// masked out of the pipeline key (exec.c draw_: k.write_mask[i] = 0)
+static uint32_t g_pd_attctl;
 
 static void st_defaults(void) {
     pipeline_dirty = true;
@@ -12454,6 +12458,47 @@ static uint8_t g2_perf(void) {
     }
     return (uint8_t)m;
 }
+// pass debugger (passdbg.c), NVN side: an NVN "pass" is a run of consecutive draws with the same render-target set.
+// Called (only when armed) before a draw is recorded; opens a new passdump pass when the target set changed.
+static void pd_nvn_pass_note(void) {
+    static NvnTexture *c0[8], *d0;
+    static int n0 = -1;
+    int nc = st.rt.ncolor;
+    if (nc > 8) nc = 8;
+    bool same = n0 == nc && d0 == st.rt.depth;
+    if (same)
+        for (int i = 0; i < nc; i++)
+            if (c0[i] != st.rt.color[i]) { same = false; break; }
+    if (same && passdbg_pass_open()) return;  // (passdbg_pass_open: a new armed frame starts a pass of its own)
+    n0 = nc;
+    d0 = st.rt.depth;
+    for (int i = 0; i < 8; i++) c0[i] = i < nc ? st.rt.color[i] : NULL;
+    PassdbgAtt col[8];
+    memset(col, 0, sizeof col);
+    int n = nc;
+    while (n > 0 && !st.rt.color[n - 1]) n--;
+    for (int i = 0; i < n; i++) {
+        NvnTexture *t = st.rt.color[i];
+        if (!t) continue;
+        col[i].tex = t;
+        col[i].w = (int)t->width;
+        col[i].h = (int)t->height;
+        col[i].fmt = t->format;
+        col[i].vk = (uint32_t)vk_format(rt_format(i));
+    }
+    PassdbgAtt dep;
+    memset(&dep, 0, sizeof dep);
+    if (st.rt.depth) {
+        NvnTexture *t = st.rt.depth;
+        dep.tex = t;
+        dep.w = (int)t->width;
+        dep.h = (int)t->height;
+        dep.fmt = t->format;
+        dep.vk = (uint32_t)vk_format(t->format);
+    }
+    passdbg_pass_begin(n, col, st.rt.depth ? &dep : NULL);
+}
+
 static void draw_(CmdRec *r, bool indexed) {
     if (prof) prof_tp_ = SDL_GetTicksNS();
     if (!st.program) { stat_skipped++; return; }
@@ -12634,6 +12679,29 @@ static void draw_(CmdRec *r, bool indexed) {
             }
         }
         g_cur_fs_hash = last_hash;
+        {   // pass debugger (passdbg.c): record the draw into an armed frame's passdump, skipfs / attctl (hot reload)
+            if (passdbg_watch()) {
+                uint64_t pd_vs = passdbg_key(st.program->stages[0].code_addr);
+                uint64_t pd_fs = last_hash;
+                if (passdbg_armed()) {
+                    pd_nvn_pass_note();
+                    passdbg_draw(pd_vs, pd_fs, st.color_state[0], st.channel_mask, (uint32_t)r->x[2]);
+                }
+                if (passdbg_skip_fs(pd_fs)) {
+                    stat_skipped++;
+                    skip_note("passdbg");
+                    return;
+                }
+                uint32_t am = passdbg_att_mask(pd_fs);
+                if (am != g_pd_attctl) {
+                    g_pd_attctl = am;
+                    pipeline_dirty = true;  // (the write mask is part of the pipeline key)
+                }
+            } else if (g_pd_attctl) {
+                g_pd_attctl = 0;
+                pipeline_dirty = true;
+            }
+        }
         {   // Video > Effects (settings.h; effects.h: the programs, SavageWindRecomp's): an effect turned off has its draws
             // skipped - Bloom: its targets cleared instead, so the glow added over the scene is black; Ambient occlusion:
             // its last pass's target cleared to 1 (unoccluded), so the composite reads none. Less GPU work for a flatter
@@ -13169,6 +13237,7 @@ static void draw_(CmdRec *r, bool indexed) {
             // Targets the fragment shader doesn't output keep their contents on Metal, but are undefined in Vulkan
             // (NVIDIA writes black): mask them. Foliage depth pre-passes left black silhouettes (user 2026-10-08).
             k.write_mask[i] = ((pr->fs_out_mask >> (i * 4)) & 0xF) ? (st.channel_mask >> (i * 4)) & 0xF : 0;
+            if ((g_pd_attctl >> i) & 1u) k.write_mask[i] = 0;  // pass debugger attctl: stop writing this colour attachment
             if (((st.color_state[0] >> i) & 1) && !rt_kind(rt_format(i))) {
                 k.blend_on |= (uint8_t)(1u << i);
                 memcpy(k.blend[i], st.blend[i], 8);

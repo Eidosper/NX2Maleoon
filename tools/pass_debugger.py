@@ -84,8 +84,9 @@ class Hdc:
 
     def recv_text(self, remote_name):
         remote = f"{REMOTE_DIR}/{remote_name}"
-        rc, out = self._run(["file", "recv", "-b", self.bundle, remote, remote_name])
         fp = os.path.join(self.work, remote_name)
+        os.makedirs(os.path.dirname(fp), exist_ok=True)  # (hdc does not create local folders: passdump/f<N>/index.txt)
+        rc, out = self._run(["file", "recv", "-b", self.bundle, remote, fp])
         if rc == 0 and os.path.isfile(fp):
             with open(fp, "rb") as f:
                 return True, f.read()
@@ -247,6 +248,7 @@ class App:
         bar = ttk.Frame(root, padding=(8, 4))
         bar.pack(fill="x")
         ttk.Button(bar, text="从设备拉最新 index", command=self.pull_latest).pack(side="left", padx=2)
+        ttk.Button(bar, text="抓一帧 dump (下一帧)", command=self.request_dump).pack(side="left", padx=2)
         ttk.Button(bar, text="打开本地 index.txt", command=self.open_local).pack(side="left", padx=2)
         ttk.Button(bar, text="读取当前 skipfs", command=self.pull_skipfs).pack(side="left", padx=2)
         ttk.Button(bar, text="读取 attctl", command=self.pull_attctl).pack(side="left", padx=2)
@@ -324,6 +326,19 @@ class App:
             else:
                 self.set_stat("未检测到设备", "#c00")
                 self.log(f"hdc list targets: {ts}")
+        self.guard(work)()
+
+    def request_dump(self):
+        """写入 passdump_req=next：运行时（MLN/NVN 两条后端都支持）在下一个呈现帧记 passdump 并落 index.txt。"""
+        def work():
+            h = self.ensure_hdc()
+            ok, out = h.send_bytes(b"next", "passdump_req")
+            if ok:
+                self.log("已写 passdump_req=next：等 1-2 帧后再点「从设备拉最新 index」")
+                self.set_stat("已请求 dump 下一帧", "#a60")
+            else:
+                self.set_stat("passdump_req 写入失败", "#c00")
+                self.log(f"send passdump_req 失败: {out}")
         self.guard(work)()
 
     def pull_latest(self):
