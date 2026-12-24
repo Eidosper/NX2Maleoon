@@ -1,0 +1,1174 @@
+// MLN ABI shims, slices 3+4: the rest of the M1 surface (196 - 83 = 113 symbols).
+//   - command buffer recording group (56): nvnCommandBuffer* -> mlnCmd* typed ops (mln_cmd.c)
+//   - textures / views / pools (34), samplers (16), programs (4), device handle + proc address (3)
+//
+// Same conventions as mln_shim.c: guest pointers in c->x[i], float args in c->v[i], return value in c->x[0];
+// the host object pointer lives in the guest object's first 8 bytes (SH_HOST), exactly like the legacy HLE
+// objects, so guest code that shallow-copies opaque objects keeps working.  MLN's own tag (MLN_OBJ_TAG) at
+// guest offset 8 marks an object initialized under MLN; the texture builder keeps the NVN 55 layout.
+#include "mln_shim.h"
+#include "../tegra.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+#define SH_A(i) (c->x[(i)])
+#define SH_AP(i) ((void *)(uintptr_t)c->x[(i)])
+#define SH_RET(v) (c->x[0] = (uint64_t)(v))
+#define SH_F(i) (*(float *)&c->v[(i)])
+#define SH_HOSTP(guest) (*(void **)(uintptr_t)(guest))
+
+#define MSHIM(name) static void mshim_##name##_impl(Cpu *c); static void mshim_##name(Cpu *c) { mln_trace_note(#name, c); mshim_##name##_impl(c); mln_trace_zero_ret(#name, c); } static void mshim_##name##_impl(Cpu *c)
+
+#define MLN_OBJ_TAG 0x4d4c4e54u  // 'MLNT'
+
+// libc helpers in the runtime (dispatch.c): the proc-address shim hands back HLE stubs.
+extern uint64_t hle_register(const char *name, HostFn fn);
+extern HostFn hle_lookup_impl(const char *name);
+
+static uint32_t g32(const uint8_t *p, int off) { uint32_t v; memcpy(&v, p + off, 4); return v; }
+static uint64_t g64(const uint8_t *p, int off) { uint64_t v; memcpy(&v, p + off, 8); return v; }
+static void w32(uint8_t *p, int off, uint32_t v) { memcpy(p + off, &v, 4); }
+static void w64(uint8_t *p, int off, uint64_t v) { memcpy(p + off, &v, 8); }
+
+// ---------------------------------------------------------------- texture layout (Tegra block-linear)
+
+typedef struct MshTexLayout {
+    uint32_t target, flags, width, height, depth, layers, levels, format, samples, ds_mode;
+    uint64_t stride;
+    uint64_t packed_layout;
+    TexLayout l;
+    uint64_t size;
+} MshTexLayout;
+
+static bool target_is_array(uint32_t t) { return t == 3 || t == 4 || t == 6 || t == 8 || t == 9; }
+static bool bld_is_linear(const uint8_t *b) { return (g32(b, 8) & 0x10) || g32(b, 0xC) == 10; }
+
+static void bld_layout(const uint8_t *b, TexLayout *t) {
+    memset(t, 0, sizeof *t);
+    uint32_t target = g32(b, 0xC);
+    t->fmt = nvn_format_info(g32(b, 0x20));
+    t->width = g32(b, 0x10);
+    t->height = (target == 0 || target == 3) ? 1 : g32(b, 0x14);
+    if (target == 3) t->layers = g32(b, 0x14);
+    t->depth = target == 2 ? g32(b, 0x18) : 1;
+    if (target_is_array(target) && target != 3) t->layers = g32(b, 0x18);
+    if (target == 8) t->layers = 6;
+    if (!t->layers) t->layers = 1;
+    t->levels = g32(b, 0x1C) ? g32(b, 0x1C) : 1;
+    tegra_layout_init(t);
+    uint64_t pl = g64(b, 0x50);
+    if (pl && (uint32_t)pl <= 5) t->block_height_log2 = (uint32_t)pl;
+}
+
+static uint64_t bld_storage_size(const uint8_t *b) {
+    if (g32(b, 0xC) == 10) {  // buffer texture
+        const FormatInfo *fi = nvn_format_info(g32(b, 0x20));
+        return (uint64_t)g32(b, 0x10) * (fi ? fi->bpb : 0);
+    }
+    if (bld_is_linear(b)) return g64(b, 0x30) * (uint64_t)g32(b, 0x14);
+    TexLayout t;
+    bld_layout(b, &t);
+    return tegra_total_size(&t);
+}
+
+static void tex_layout_of(const MlnTexture *t, TexLayout *l) {
+    memset(l, 0, sizeof *l);
+    l->width = (uint32_t)t->width; l->height = (uint32_t)t->height; l->depth = (uint32_t)t->depth;
+    l->layers = t->layers; l->levels = (uint32_t)t->levels;
+    l->fmt = nvn_format_info(t->format);
+    l->block_height_log2 = t->block_height_log2;
+    l->block_depth_log2 = t->block_depth_log2;
+}
+
+// ---------------------------------------------------------------- texture object table
+
+typedef struct MshTexOwner {
+    uint64_t guest;
+    MlnTexture *t;
+} MshTexOwner;
+
+#define MSH_TEX_TAB 8192
+static MlnTexture *g_mln_tex_tab[MSH_TEX_TAB];
+static uint64_t g_mln_tex_debug;
+
+static uint32_t tex_hash(uint64_t addr, uint32_t fmt) {
+    uint64_t h = addr * 0x9E3779B97F4A7C15ull ^ ((uint64_t)fmt << 32);
+    return (uint32_t)(h ^ (h >> 29)) & (MSH_TEX_TAB - 1);
+}
+
+static bool tex_same_desc(const MlnTexture *a, const MlnTexture *b) {
+    return a->storage_addr == b->storage_addr && a->width == b->width && a->height == b->height &&
+           a->depth == b->depth && a->layers == b->layers && a->levels == b->levels && a->format == b->format &&
+           a->target == b->target && a->flags == b->flags && a->samples == b->samples && a->ds_mode == b->ds_mode &&
+           a->stride == b->stride && a->block_height_log2 == b->block_height_log2;
+}
+
+static MlnTexture *tex_find_same(const MlnTexture *want) {
+    uint32_t h = tex_hash(want->storage_addr, want->format);
+    for (uint32_t i = 0; i < MSH_TEX_TAB; i++) {
+        MlnTexture *e = g_mln_tex_tab[(h + i) & (MSH_TEX_TAB - 1)];
+        if (!e) return NULL;
+        if (tex_same_desc(e, want)) return e;
+    }
+    return NULL;
+}
+
+static void tex_track(MlnTexture *t) {
+    uint32_t h = tex_hash(t->storage_addr, t->format);
+    for (uint32_t i = 0; i < MSH_TEX_TAB; i++) {
+        MlnTexture **e = &g_mln_tex_tab[(h + i) & (MSH_TEX_TAB - 1)];
+        if (!*e) { *e = t; return; }
+    }
+}
+
+// Guest texture object -> MLN texture: the pointer is at guest offset 0, the MLN tag at offset 8.
+static MlnTexture *tex_of(uint64_t guest) {
+    if (guest < 0x10000) return NULL;  // (small integers are texture indices, not guest object pointers)
+    if (*(uint32_t *)(uintptr_t)(guest + 8) != MLN_OBJ_TAG) return NULL;
+    return (MlnTexture *)SH_HOSTP(guest);
+}
+
+static void mlnTexDecode(const MlnTexture *t, uint8_t swz[4]) {
+    for (int i = 0; i < 4; i++) swz[i] = (uint8_t)t->swizzle[i];
+}
+
+// ================================================================ textures (34)
+
+#define TB32(off) g32((const uint8_t *)SH_AP(0), (off))
+#define TB64(off) g64((const uint8_t *)SH_AP(0), (off))
+#define TBW32(off, v) w32((uint8_t *)SH_AP(0), (off), (uint32_t)(v))
+#define TBW64(off, v) w64((uint8_t *)SH_AP(0), (off), (uint64_t)(v))
+
+MSHIM(nvnTextureBuilderSetDevice) { TBW64(0, SH_A(1)); }
+MSHIM(nvnTextureBuilderSetDefaults) {
+    uint8_t *b = SH_AP(0);
+    memset(b + 8, 0, 0x58);
+    w32(b, 0xC, 1);  // 2D
+    w32(b, 0x10, 1); w32(b, 0x14, 1); w32(b, 0x18, 1);
+    w32(b, 0x1C, 1);
+    b[0x28] = 2; b[0x29] = 3; b[0x2A] = 4; b[0x2B] = 5;
+}
+MSHIM(nvnTextureBuilderSetFlags) { TBW32(8, SH_A(1)); }
+MSHIM(nvnTextureBuilderSetTarget) { TBW32(0xC, SH_A(1)); }
+MSHIM(nvnTextureBuilderSetWidth) { TBW32(0x10, SH_A(1)); }
+MSHIM(nvnTextureBuilderSetHeight) { TBW32(0x14, SH_A(1)); }
+MSHIM(nvnTextureBuilderSetDepth) { TBW32(0x18, SH_A(1)); }
+MSHIM(nvnTextureBuilderSetSize2D) { TBW32(0x10, SH_A(1)); TBW32(0x14, SH_A(2)); TBW32(0x18, 1); }
+MSHIM(nvnTextureBuilderSetLevels) { TBW32(0x1C, SH_A(1)); }
+MSHIM(nvnTextureBuilderSetFormat) { TBW32(0x20, SH_A(1)); }
+MSHIM(nvnTextureBuilderSetSamples) { TBW32(0x24, SH_A(1)); }
+MSHIM(nvnTextureBuilderSetSwizzle) {
+    uint8_t *b = SH_AP(0);
+    b[0x28] = (uint8_t)SH_A(1); b[0x29] = (uint8_t)SH_A(2); b[0x2A] = (uint8_t)SH_A(3); b[0x2B] = (uint8_t)SH_A(4);
+}
+MSHIM(nvnTextureBuilderSetDepthStencilMode) { TBW32(0x2C, SH_A(1)); }
+MSHIM(nvnTextureBuilderSetStride) { TBW64(0x30, SH_A(1)); }
+MSHIM(nvnTextureBuilderSetStorage) { TBW64(0x38, SH_A(1)); TBW64(0x40, SH_A(2)); }
+MSHIM(nvnTextureBuilderSetPackagedTextureLayout) {
+    const uint8_t *src = SH_AP(1);
+    TBW64(0x50, src ? *(const uint64_t *)src : 0);
+}
+MSHIM(nvnTextureBuilderGetStorageSize) { SH_RET(bld_storage_size(SH_AP(0))); }
+MSHIM(nvnTextureBuilderGetStorageAlignment) { SH_RET(bld_is_linear(SH_AP(0)) ? 32 : 512); }
+MSHIM(nvnTextureBuilderGetStorageClass) { SH_RET(0); }
+
+static uint64_t g_mln_tex_live;
+
+MSHIM(nvnTextureInitialize) {
+    uint64_t g = SH_A(0);
+    const uint8_t *b = (const uint8_t *)SH_AP(1);
+    MlnTexture *t = (MlnTexture *)calloc(1, sizeof *t);
+    if (!t) { SH_RET(0); return; }
+    mlnTextureDefaults(t);
+    t->flags = g32(b, 8);
+    t->target = g32(b, 0xC);
+    t->width = (int32_t)g32(b, 0x10);
+    t->height = (int32_t)g32(b, 0x14);
+    t->depth = (int32_t)g32(b, 0x18);
+    t->levels = g32(b, 0x1C) ? (int32_t)g32(b, 0x1C) : 1;
+    t->format = g32(b, 0x20);
+    t->samples = (int32_t)g32(b, 0x24);
+    for (int i = 0; i < 4; i++) t->swizzle[i] = b[0x28 + i];
+    t->ds_mode = g32(b, 0x2C);
+    t->stride = (uint32_t)g64(b, 0x30);
+    uint64_t pool_guest = g64(b, 0x38);
+    MlnMemoryPool *pool = pool_guest ? (MlnMemoryPool *)SH_HOSTP(pool_guest) : NULL;
+    t->pool = pool;
+    t->pool_offset = g64(b, 0x40);
+    t->storage_addr = pool ? (uint64_t)(uintptr_t)pool->storage + t->pool_offset : 0;
+    TexLayout L;
+    bld_layout(b, &L);
+    t->layers = (int32_t)(L.layers ? L.layers : 1);
+    t->block_height_log2 = L.block_height_log2;
+    t->block_depth_log2 = L.block_depth_log2;
+    t->storage_size = bld_storage_size(b);
+    t->debug_id = ++g_mln_tex_debug;
+    t->finalized = true;
+    uint8_t swz[4]; mlnTexDecode(t, swz);
+
+    // Same description already live (BOTW creates thousands of duplicates, and copies objects): share one.
+    MlnTexture *same = t->storage_addr ? tex_find_same(t) : NULL;
+    if (same) {
+        free(t);
+        t = same;
+    } else if (t->storage_addr) {
+        tex_track(t);
+    }
+    t->refs++;
+    uint64_t did = ++g_mln_tex_debug;  // the object's own debug id (like legacy: every Initialize gets one)
+    (void)did;
+    SH_HOSTP(g) = t;
+    w32((uint8_t *)(uintptr_t)g, 8, MLN_OBJ_TAG);
+    memcpy((uint8_t *)(uintptr_t)g + 12, swz, 4);
+    w64((uint8_t *)(uintptr_t)g, 16, t->debug_id);
+    g_mln_tex_live++;
+    SH_RET(1);
+}
+
+MSHIM(nvnTextureFinalize) {
+    uint64_t g = SH_A(0);
+    SH_HOSTP(g) = NULL;
+}
+
+MSHIM(nvnTextureGetFlags) {
+    MlnTexture *t = tex_of(SH_A(0));
+    SH_RET(t ? t->flags : 0);
+}
+
+MSHIM(nvnTextureGetZCullStorageSize) { SH_RET(0); }
+
+MSHIM(nvnTextureFlushTexels) { (void)c; }
+
+MSHIM(nvnTextureWriteTexels) {
+    MlnTexture *t = tex_of(SH_A(0));
+    const int32_t *r = (const int32_t *)SH_AP(2);
+    if (!t || !r || !t->storage_addr) return;
+    TexLayout l; tex_layout_of(t, &l);
+    LevelLayout ll = tegra_level(&l, 0);
+    if (r[0] == 0 && r[1] == 0 && (uint32_t)r[3] == (uint32_t)t->width && (uint32_t)r[4] == (uint32_t)t->height) {
+        tegra_swizzle((const uint8_t *)SH_AP(3), (uint8_t *)(uintptr_t)(t->storage_addr + ll.offset), ll.wb, ll.hb,
+                      r[5] > 0 ? (uint32_t)r[5] : 1, l.fmt ? l.fmt->bpb : 1, ll.block_height_log2, ll.block_depth_log2);
+    } else {
+        LOG("[mln] partial WriteTexels not implemented\n");
+    }
+}
+
+MSHIM(nvnTextureCompare) {
+    MlnTexture *a = tex_of(SH_A(0)), *b = tex_of(SH_A(1));
+    if (!a || !b) { SH_RET(0); return; }
+    SH_RET(a == b || tex_same_desc(a, b));
+}
+
+// ---- texture views (packed 16-byte guest struct)
+
+MSHIM(nvnTextureViewSetDefaults) { memset(SH_AP(0), 0, 16); }
+MSHIM(nvnTextureViewSetLevels) {
+    uint8_t *v = SH_AP(0);
+    v[6] |= 1; v[9] = (uint8_t)SH_A(1); v[10] = (uint8_t)SH_A(2);
+}
+MSHIM(nvnTextureViewSetLayers) {
+    uint8_t *v = SH_AP(0);
+    v[6] |= 2;
+    uint16_t minl = (uint16_t)SH_A(1), num = (uint16_t)SH_A(2);
+    memcpy(v + 0, &minl, 2); memcpy(v + 2, &num, 2);
+}
+MSHIM(nvnTextureViewSetFormat) {
+    uint8_t *v = SH_AP(0);
+    v[6] |= 4;
+    uint16_t f = (uint16_t)SH_A(1);
+    memcpy(v + 4, &f, 2);
+}
+MSHIM(nvnTextureViewSetSwizzle) {
+    uint8_t *v = SH_AP(0);
+    v[6] |= 8;
+    for (int i = 0; i < 4; i++) v[11 + i] = (uint8_t)SH_A(1 + i);
+}
+MSHIM(nvnTextureViewSetDepthStencilMode) { uint8_t *v = SH_AP(0); v[6] |= 16; v[8] = (uint8_t)SH_A(1); }
+MSHIM(nvnTextureViewSetTarget) { uint8_t *v = SH_AP(0); v[6] |= 32; v[7] = (uint8_t)SH_A(1); }
+
+// ---- texture / sampler pools (guest: pool@0, mempool@8, offset@16, count@24)
+
+MSHIM(nvnTexturePoolInitialize) {
+    uint64_t g = SH_A(0);
+    MlnMemoryPool *mp = (MlnMemoryPool *)SH_HOSTP(SH_A(1));
+    uint64_t off = SH_A(2);
+    uint32_t count = (uint32_t)SH_A(3);
+    MlnDescPool *p = (MlnDescPool *)calloc(1, sizeof *p);
+    if (!p) return;
+    p->count = count;
+    p->is_sampler = 0;
+    p->mem_offset = off;
+    p->addr = mp ? (void *)((uint8_t *)mp->storage + off) : NULL;
+    p->tex = count ? (MlnTexSlot *)calloc(count, sizeof(MlnTexSlot)) : NULL;
+    SH_HOSTP(g) = p;
+    w64((uint8_t *)(uintptr_t)g, 8, SH_A(1));
+    w64((uint8_t *)(uintptr_t)g, 16, off);
+    w64((uint8_t *)(uintptr_t)g, 24, count);
+}
+
+MSHIM(nvnTexturePoolRegisterTexture) {
+    MlnDescPool *p = (MlnDescPool *)SH_HOSTP(SH_A(0));
+    uint32_t id = (uint32_t)SH_A(1);
+    if (!p || !p->tex || id >= p->count) return;
+    MlnTexSlot *s = &p->tex[id];
+    s->texture = tex_of(SH_A(2));
+    if (SH_A(3)) {
+        mlnTextureViewFromGuest(&s->view, (const uint8_t *)SH_AP(3));
+        s->has_view = 1;
+    } else {
+        s->has_view = 0;
+    }
+}
+
+// ================================================================ samplers (16)
+
+typedef struct MshSmpB {
+    uint64_t device;
+    uint8_t min_filter, mag_filter, wrap[3], compare_mode, compare_func, reduction;
+    float lod_min, lod_max, lod_bias, max_aniso;
+    float border[4];
+} MshSmpB;
+
+static void smp_from_builder(const MshSmpB *b, MlnSampler *s) {
+    memset(s, 0, sizeof *s);
+    s->min_filter = b->min_filter;
+    s->mag_filter = b->mag_filter;
+    s->mipmap_filter = b->min_filter >= 4 ? 1u : 0u;  // linear mip when the min filter is *_MIPMAP_LINEAR
+    s->reduction_filter = b->reduction;
+    s->wrap_s = b->wrap[0]; s->wrap_t = b->wrap[1]; s->wrap_r = b->wrap[2];
+    s->lod_min = b->lod_min; s->lod_max = b->lod_max; s->lod_bias = b->lod_bias; s->max_aniso = b->max_aniso;
+    memcpy(s->border_color, b->border, 16);
+    s->compare = b->compare_mode ? (uint32_t)b->compare_func : 0u;
+    s->finalized = true;
+}
+
+static bool smp_same(const MlnSampler *a, const MlnSampler *b) {
+    return a->min_filter == b->min_filter && a->mag_filter == b->mag_filter && a->mipmap_filter == b->mipmap_filter &&
+           a->reduction_filter == b->reduction_filter && a->wrap_s == b->wrap_s && a->wrap_t == b->wrap_t &&
+           a->wrap_r == b->wrap_r && a->lod_min == b->lod_min && a->lod_max == b->lod_max && a->lod_bias == b->lod_bias &&
+           a->max_aniso == b->max_aniso && a->compare == b->compare &&
+           memcmp(a->border_color, b->border_color, sizeof a->border_color) == 0;
+}
+
+MSHIM(nvnSamplerBuilderSetDevice) { w64((uint8_t *)SH_AP(0), 0, SH_A(1)); }
+MSHIM(nvnSamplerBuilderSetDefaults) {
+    MshSmpB *b = (MshSmpB *)SH_AP(0);
+    uint64_t dev = b->device;
+    memset(b, 0, sizeof *b);
+    b->device = dev;
+    b->wrap[0] = b->wrap[1] = b->wrap[2] = 1;  // REPEAT
+    b->lod_min = 0; b->lod_max = 1000.0f; b->max_aniso = 1.0f;
+    b->compare_func = 4;
+}
+MSHIM(nvnSamplerBuilderSetMinMagFilter) {
+    MshSmpB *b = (MshSmpB *)SH_AP(0);
+    b->min_filter = (uint8_t)SH_A(1); b->mag_filter = (uint8_t)SH_A(2);
+}
+MSHIM(nvnSamplerBuilderSetWrapMode) {
+    MshSmpB *b = (MshSmpB *)SH_AP(0);
+    b->wrap[0] = (uint8_t)SH_A(1); b->wrap[1] = (uint8_t)SH_A(2); b->wrap[2] = (uint8_t)SH_A(3);
+}
+MSHIM(nvnSamplerBuilderSetLodClamp) { MshSmpB *b = (MshSmpB *)SH_AP(0); b->lod_min = SH_F(0); b->lod_max = SH_F(1); }
+MSHIM(nvnSamplerBuilderSetLodBias) { ((MshSmpB *)SH_AP(0))->lod_bias = SH_F(0); }
+MSHIM(nvnSamplerBuilderSetCompare) {
+    MshSmpB *b = (MshSmpB *)SH_AP(0);
+    b->compare_mode = (uint8_t)SH_A(1); b->compare_func = (uint8_t)SH_A(2);
+}
+MSHIM(nvnSamplerBuilderSetBorderColor) { memcpy(((MshSmpB *)SH_AP(0))->border, SH_AP(1), 16); }
+MSHIM(nvnSamplerBuilderSetMaxAnisotropy) { ((MshSmpB *)SH_AP(0))->max_aniso = SH_F(0); }
+MSHIM(nvnSamplerBuilderSetReductionFilter) { ((MshSmpB *)SH_AP(0))->reduction = (uint8_t)SH_A(1); }
+
+MSHIM(nvnSamplerInitialize) {
+    uint64_t g = SH_A(0);
+    const MshSmpB *b = (const MshSmpB *)SH_AP(1);
+    MlnSampler *s = (MlnSampler *)calloc(1, sizeof *s);
+    if (!s) { SH_RET(0); return; }
+    smp_from_builder(b, s);
+    SH_HOSTP(g) = s;
+    memcpy((uint8_t *)(uintptr_t)g + 8, (const uint8_t *)b + 8, sizeof(MshSmpB) - 8);
+    SH_RET(1);
+}
+
+MSHIM(nvnSamplerFinalize) { SH_HOSTP(SH_A(0)) = NULL; }
+MSHIM(nvnSamplerSetDebugLabel) { (void)c; }
+MSHIM(nvnSamplerCompare) {
+    MlnSampler *a = (MlnSampler *)SH_HOSTP(SH_A(0)), *b = (MlnSampler *)SH_HOSTP(SH_A(1));
+    if (!a || !b) { SH_RET(0); return; }
+    SH_RET(a == b || smp_same(a, b));
+}
+
+MSHIM(nvnSamplerPoolInitialize) {
+    uint64_t g = SH_A(0);
+    MlnMemoryPool *mp = (MlnMemoryPool *)SH_HOSTP(SH_A(1));
+    uint64_t off = SH_A(2);
+    uint32_t count = (uint32_t)SH_A(3);
+    MlnDescPool *p = (MlnDescPool *)calloc(1, sizeof *p);
+    if (!p) return;
+    p->count = count;
+    p->is_sampler = 1;
+    p->mem_offset = off;
+    p->addr = mp ? (void *)((uint8_t *)mp->storage + off) : NULL;
+    p->smp = count ? (MlnSampler *)calloc(count, sizeof(MlnSampler)) : NULL;
+    SH_HOSTP(g) = p;
+    w64((uint8_t *)(uintptr_t)g, 8, SH_A(1));
+    w64((uint8_t *)(uintptr_t)g, 16, off);
+    w64((uint8_t *)(uintptr_t)g, 24, count);
+}
+
+MSHIM(nvnSamplerPoolRegisterSampler) {
+    MlnDescPool *p = (MlnDescPool *)SH_HOSTP(SH_A(0));
+    uint32_t id = (uint32_t)SH_A(1);
+    if (!p || !p->smp || id >= p->count) return;
+    MlnSampler *src = (MlnSampler *)SH_HOSTP(SH_A(2));
+    if (src) p->smp[id] = *src;
+    else memset(&p->smp[id], 0, sizeof(MlnSampler));
+}
+
+// ================================================================ programs (4)
+
+static void prog_set_shaders(Cpu *c, int stride) {
+    MlnProgram *p = (MlnProgram *)SH_HOSTP(SH_A(0));
+    uint32_t n = (uint32_t)SH_A(1);
+    const uint8_t *data = (const uint8_t *)SH_AP(2);
+    if (!p) { SH_RET(0); return; }
+    memset(p->stages, 0, sizeof p->stages);
+    p->stage_mask = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        uint64_t code = g64(data, (int)(i * (uint32_t)stride));
+        uint64_t control = g64(data, (int)(i * (uint32_t)stride + 8));
+        uint32_t stage = 5;
+        if (code && *(const uint32_t *)(uintptr_t)code == 0x12345678u) {
+            uint32_t sph0 = *(const uint32_t *)(uintptr_t)(code + 0x30);
+            switch ((sph0 >> 10) & 0xF) {
+                case 1: stage = 0; break;
+                case 5: stage = 1; break;
+                case 4: stage = 2; break;
+                case 2: stage = 3; break;
+                case 3: stage = 4; break;
+                default: stage = 5; break;
+            }
+        }
+        MlnShaderStage *st = &p->stages[stage];
+        st->stage = stage;
+        st->code_addr = code;
+        st->code_size = 0;
+        if (control) {
+            uint32_t const_offset = *(const uint32_t *)(uintptr_t)(control + 0x700);
+            st->const_size = *(const uint32_t *)(uintptr_t)(control + 0x6FC);
+            // b63: the inline constant bank sits after the shader code at code + const_offset (legacy cbuf_info
+            // k == 1: guest_copy(stages[stage].code_addr + const_offset, ...)).  It used to be control + const_offset,
+            // which is a different object entirely.
+            st->const_addr = code + const_offset;
+            // b61: legacy translates with max_size = const_offset (inline-constant start = end of the code block) or
+            // 0x10000 when unset (exec.c:5599 p->cmax[i]); decoding the whole fixed 0x2000 window ran into the inline
+            // constant pool of shaders whose code ends earlier ("unknown instruction <float bits>").
+            st->code_size = const_offset ? const_offset : 0x10000;
+        }
+        p->stage_mask |= 1u << stage;
+    }
+    p->finalized = true;
+    SH_RET(1);
+}
+
+MSHIM(nvnProgramInitialize) {
+    MlnProgram *p = (MlnProgram *)calloc(1, sizeof *p);
+    SH_HOSTP(SH_A(0)) = p;
+    SH_RET(p ? 1 : 0);
+}
+MSHIM(nvnProgramFinalize) {
+    uint64_t g = SH_A(0);
+    free(SH_HOSTP(g));
+    SH_HOSTP(g) = NULL;
+}
+MSHIM(nvnProgramSetShaders) { prog_set_shaders(c, 16); }
+MSHIM(nvnProgramSetShadersExt) { prog_set_shaders(c, 24); }
+
+// ================================================================ command buffer recording (56)
+
+typedef struct MshCmd {
+    MlnCmdBuffer *cb;
+    uint64_t cmd_addr, cmd_size;
+    uint64_t ctrl_addr, ctrl_size;
+    uint64_t callback, callback_data;
+    MlnDescPool *tpool, *spool;
+} MshCmd;
+
+// b52: guest object address -> MshCmd, in HOST memory.  The game hands us a fresh stack NVNcommandBuffer whose 8 bytes
+// are stale stack garbage (b51 read SH_HOSTP(g) first and dereferenced 0xffffffff -> SIGSEGV at 1.6 s).
+typedef struct CmdMapEnt { uint64_t key; MshCmd *m; } CmdMapEnt;
+static CmdMapEnt *g_cmd_map;
+static uint32_t g_cmd_map_cap, g_cmd_map_n;
+static MshCmd *cmd_map_get(uint64_t g) {
+    if (!g || !g_cmd_map_cap) return NULL;
+    uint32_t j = (uint32_t)((g >> 4) * 2654435761u) & (g_cmd_map_cap - 1);
+    for (uint32_t i = 0; i < g_cmd_map_cap; i++) {
+        if (g_cmd_map[j].key == g) return g_cmd_map[j].m;
+        if (!g_cmd_map[j].key) return NULL;
+        j = (j + 1) & (g_cmd_map_cap - 1);
+    }
+    return NULL;
+}
+static void cmd_map_grow(void) {
+    uint32_t ncap = g_cmd_map_cap ? g_cmd_map_cap * 2 : 1024;
+    CmdMapEnt *nm = (CmdMapEnt *)calloc(ncap, sizeof *nm);
+    if (!nm) return;
+    for (uint32_t i = 0; i < g_cmd_map_cap; i++) {
+        if (!g_cmd_map[i].key) continue;
+        uint32_t j = (uint32_t)((g_cmd_map[i].key >> 4) * 2654435761u) & (ncap - 1);
+        while (nm[j].key) j = (j + 1) & (ncap - 1);
+        nm[j] = g_cmd_map[i];
+    }
+    free(g_cmd_map);
+    g_cmd_map = nm;
+    g_cmd_map_cap = ncap;
+}
+static void cmd_map_put(uint64_t g, MshCmd *m) {
+    if (!g || !m) return;
+    if (g_cmd_map_n * 2 >= g_cmd_map_cap) cmd_map_grow();
+    if (!g_cmd_map_cap) return;
+    uint32_t j = (uint32_t)((g >> 4) * 2654435761u) & (g_cmd_map_cap - 1);
+    while (g_cmd_map[j].key) {
+        if (g_cmd_map[j].key == g) { g_cmd_map[j].m = m; return; }
+        j = (j + 1) & (g_cmd_map_cap - 1);
+    }
+    g_cmd_map[j].key = g;
+    g_cmd_map[j].m = m;
+    g_cmd_map_n++;
+}
+static MshCmd *sh_cmd(uint64_t guest) { return cmd_map_get(guest); }
+
+// Command-buffer handle resolution for CallCommands / SubmitCommands: the handle is either the opaque pointer returned
+// by nvnCommandBufferEndRecording (a registered MlnCmdBuffer*) or a guest NVNcommandBuffer object pointer.
+// b51: this was a fixed 1024-entry array.  BOTW re-initializes command buffers constantly (~27k/s at boot) and the
+// table filled ~5 s after start: every later list handle was unresolvable and CallCommands/SubmitCommands dropped it
+// (black screen).  Now an open-addressing set that grows, and one guest NVNcommandBuffer object keeps one MshCmd +
+// MlnCmdBuffer for its whole life (re-Initialize reuses it), so the object count follows the game's distinct objects.
+static MlnCmdBuffer **g_cb_set;
+static uint32_t g_cb_set_cap, g_cb_set_n;
+static uint64_t g_cb_resolved, g_cb_unresolved;
+
+static void cb_set_grow(void) {
+    uint32_t ncap = g_cb_set_cap ? g_cb_set_cap * 2 : 1024;
+    MlnCmdBuffer **ns = (MlnCmdBuffer **)calloc(ncap, sizeof *ns);
+    if (!ns) return;
+    for (uint32_t i = 0; i < g_cb_set_cap; i++) {
+        MlnCmdBuffer *e = g_cb_set[i];
+        if (!e) continue;
+        uint32_t j = (uint32_t)(((uintptr_t)e >> 4) * 2654435761u) & (ncap - 1);
+        while (ns[j]) j = (j + 1) & (ncap - 1);
+        ns[j] = e;
+    }
+    free(g_cb_set);
+    g_cb_set = ns;
+    g_cb_set_cap = ncap;
+}
+static void cb_register(MlnCmdBuffer *p) {
+    if (!p) return;
+    if (g_cb_set_n * 2 >= g_cb_set_cap) cb_set_grow();
+    if (!g_cb_set_cap) return;
+    uint32_t j = (uint32_t)(((uintptr_t)p >> 4) * 2654435761u) & (g_cb_set_cap - 1);
+    while (g_cb_set[j]) {
+        if (g_cb_set[j] == p) return;
+        j = (j + 1) & (g_cb_set_cap - 1);
+    }
+    g_cb_set[j] = p;
+    g_cb_set_n++;
+}
+static bool cb_registered(const MlnCmdBuffer *p) {
+    if (!p || !g_cb_set_cap) return false;
+    uint32_t j = (uint32_t)(((uintptr_t)p >> 4) * 2654435761u) & (g_cb_set_cap - 1);
+    for (uint32_t i = 0; i < g_cb_set_cap; i++) {
+        if (g_cb_set[j] == p) return true;
+        if (!g_cb_set[j]) return false;
+        j = (j + 1) & (g_cb_set_cap - 1);
+    }
+    return false;
+}
+MlnCmdBuffer *mlnShimResolveCmd(uint64_t h) {
+    if (!h) return NULL;
+    if (cb_registered((MlnCmdBuffer *)(uintptr_t)h)) { g_cb_resolved++; return (MlnCmdBuffer *)(uintptr_t)h; }
+    // guest command-buffer object pointer route: only accept a cb that is one of ours (a garbage MshCmd* crashed here)
+    if (h >= 0x10000 && h < 0x800000000ull) {
+        MshCmd *mc = sh_cmd(h);
+        if (mc && cb_registered(mc->cb)) { g_cb_resolved++; return mc->cb; }
+    }
+    g_cb_unresolved++;
+    if (g_cb_unresolved <= 4 || (g_cb_unresolved & 0xFFFFF) == 0)
+        LOG("[mln] cb? unresolved handle 0x%llx (registered=%u unresolved=%llu)\n", (unsigned long long)h, g_cb_set_n,
+            (unsigned long long)g_cb_unresolved);
+    return NULL;
+}
+
+bool mlnShimCmdRegistered(const MlnCmdBuffer *cb) { return cb_registered(cb); }
+
+MSHIM(nvnCommandBufferInitialize) {
+    uint64_t g = SH_A(0);
+    if (!g) return;
+    MshCmd *m = sh_cmd(g);
+    if (m && m->cb) {  // same guest object initialized again: reuse its slot (re-Initialize resets nothing until Begin)
+        m->cmd_addr = 0; m->cmd_size = 0; m->ctrl_addr = 0; m->ctrl_size = 0;
+        return;
+    }
+    m = (MshCmd *)calloc(1, sizeof *m);
+    if (!m) return;
+    m->cb = mlnCmdBufferCreate();
+    if (!m->cb) { free(m); return; }
+    cb_register(m->cb);
+    cmd_map_put(g, m);
+}
+
+MSHIM(nvnCommandBufferFinalize) {
+    // NVN command-buffer handles stay valid after Finalize; keep the MshCmd + MlnCmdBuffer so re-Initialize of the same
+    // guest object reuses it and recorded list handles never dangle (nothing is freed until the process exits).
+    (void)c;
+}
+
+MSHIM(nvnCommandBufferAddCommandMemory) {
+    // Legacy skips the pool lookup once control memory is attached (BOTW calls this with a NULL pool then): dereferencing
+    // A(1) unconditionally crashed the game's world-load path.
+    MshCmd *m = sh_cmd(SH_A(0));
+    if (!m) return;
+    m->cmd_size = SH_A(3);
+    if (m->ctrl_addr) return;
+    uint64_t pool = SH_A(1);
+    MlnMemoryPool *mp = pool ? (MlnMemoryPool *)SH_HOSTP(pool) : NULL;
+    if (!mp) return;
+    m->cmd_addr = (uint64_t)(uintptr_t)mp->storage + SH_A(2);
+}
+
+MSHIM(nvnCommandBufferAddControlMemory) {
+    MshCmd *m = sh_cmd(SH_A(0));
+    if (!m) return;
+    m->ctrl_addr = SH_A(1);
+    m->ctrl_size = SH_A(2);
+}
+
+MSHIM(nvnCommandBufferBeginRecording) {
+    MshCmd *m = sh_cmd(SH_A(0));
+    if (m) mlnCmdBufferBegin(m->cb);
+}
+
+MSHIM(nvnCommandBufferEndRecording) {
+    MshCmd *m = sh_cmd(SH_A(0));
+    if (!m) { SH_RET(0); return; }
+    mlnCmdBufferEnd(m->cb);
+    SH_RET((uint64_t)(uintptr_t)m->cb);  // opaque list handle (what CallCommands / QueueSubmitCommands receive)
+}
+
+// Report usage the way NVN does (and the legacy HLE does): when control memory is attached the recorded commands
+// live in control memory and command memory stays unused (GetCommandMemoryUsed == 0); only without control memory
+// does command memory carry the list. Size each record like the legacy shadow record (CmdRec 80 B / SHADOW_K 8 = 10
+// game bytes per op) instead of an inflated per-op estimate: the game branches on "command used != 0" and advances
+// its command-memory arena by the returned count.
+static uint64_t cmd_used(const MshCmd *m) {
+    if (!m || !m->cb) return 0;
+    return (uint64_t)m->cb->op_count * 10;
+}
+MSHIM(nvnCommandBufferGetCommandMemoryUsed) {
+    MshCmd *m = sh_cmd(SH_A(0));
+    uint64_t used = m && !m->ctrl_addr ? cmd_used(m) : 0;
+    if (m && m->cmd_size && used > m->cmd_size) used = m->cmd_size;
+    SH_RET(used);
+}
+MSHIM(nvnCommandBufferGetControlMemoryUsed) {
+    MshCmd *m = sh_cmd(SH_A(0));
+    uint64_t used = m && m->ctrl_addr ? cmd_used(m) : 0;
+    if (m && m->ctrl_size && used > m->ctrl_size) used = m->ctrl_size;
+    SH_RET(used);
+}
+
+MSHIM(nvnCommandBufferSetMemoryCallback) { MshCmd *m = sh_cmd(SH_A(0)); if (m) m->callback = SH_A(1); }
+MSHIM(nvnCommandBufferSetMemoryCallbackData) { MshCmd *m = sh_cmd(SH_A(0)); if (m) m->callback_data = SH_A(1); }
+
+MSHIM(nvnCommandBufferCallCommands) {
+    MshCmd *m = sh_cmd(SH_A(0));
+    if (!m || !m->cb) return;
+    uint32_t n = (uint32_t)SH_A(1);
+    const uint64_t *h = (const uint64_t *)SH_AP(2);
+    if (!h) return;
+    for (uint32_t i = 0; i < n; i++) {
+        MlnCmdBuffer *sub = mlnShimResolveCmd(h[i]);
+        if (!sub || sub == m->cb) continue;
+        MlnCmdBuffer *snap = mlnCmdBufferTakeSnapshot(m->cb, sub);  // legacy copies the sub-list content at call time
+        if (snap) mlnCmdCall(m->cb, snap);
+    }
+}
+
+// ---- state binds (guest packed bytes -> MLN value blocks; the enum numbers are the same in NVN and Vulkan:
+// legacy put them straight into pipeline keys, so no renumbering happens here)
+
+MSHIM(nvnCommandBufferBindBlendState) {
+    MshCmd *m = sh_cmd(SH_A(0));
+    const uint8_t *b = SH_AP(1);
+    if (!m || !b) return;
+    MlnBlendState s; mlnBlendStateDefaults(&s);
+    mlnBlendStateSetTarget(&s, b[0] & 7);
+    mlnBlendStateSetBlendFunc(&s, b[1], b[2], b[3], b[4]);
+    mlnBlendStateSetBlendEquation(&s, b[5], b[6]);
+    mlnCmdSetBlendState(m->cb, &s);
+}
+
+MSHIM(nvnCommandBufferBindColorState) {
+    MshCmd *m = sh_cmd(SH_A(0));
+    const uint8_t *s = SH_AP(1);
+    if (!m || !s) return;
+    MlnColorState cs; mlnColorStateDefaults(&cs);
+    cs.blend_enable_mask = s[0];
+    cs.logic_op = s[1];
+    cs.alpha_test = s[2];
+    mlnCmdSetColorState(m->cb, &cs);
+}
+
+MSHIM(nvnCommandBufferBindChannelMaskState) {
+    MshCmd *m = sh_cmd(SH_A(0));
+    const uint8_t *p = SH_AP(1);
+    if (!m || !p) return;
+    MlnChannelMaskState cs;
+    cs.mask = g32(p, 0);
+    mlnCmdSetChannelMaskState(m->cb, &cs);
+}
+
+MSHIM(nvnCommandBufferBindDepthStencilState) {
+    MshCmd *m = sh_cmd(SH_A(0));
+    const uint8_t *d = SH_AP(1);
+    if (!m || !d) return;
+    MlnDepthStencilState ds; mlnDepthStencilStateDefaults(&ds);
+    ds.depth_test = d[0] ? 1 : 0;
+    ds.depth_write = d[1] ? 1 : 0;
+    ds.depth_func = (uint8_t)(d[2] & 0xF);
+    ds.stencil_test = d[3] ? 1 : 0;
+    ds.front_func = (uint8_t)(d[4] & 0xF);
+    ds.back_func = (uint8_t)(d[4] >> 4);
+    uint32_t ops = (uint32_t)d[5] | (uint32_t)d[6] << 8 | (uint32_t)d[7] << 16;
+    ds.front_fail = (uint8_t)(ops & 0xF);
+    ds.front_zfail = (uint8_t)((ops >> 4) & 0xF);
+    ds.front_zpass = (uint8_t)((ops >> 8) & 0xF);
+    ds.back_fail = (uint8_t)((ops >> 12) & 0xF);
+    ds.back_zfail = (uint8_t)((ops >> 16) & 0xF);
+    ds.back_zpass = (uint8_t)((ops >> 20) & 0xF);
+    mlnCmdSetDepthStencilState(m->cb, &ds);
+}
+
+MSHIM(nvnCommandBufferBindPolygonState) {
+    MshCmd *m = sh_cmd(SH_A(0));
+    const uint8_t *p = SH_AP(1);
+    if (!m || !p) return;
+    MlnPolygonState ps; mlnPolygonStateDefaults(&ps);
+    mlnPolygonStateSetCullFace(&ps, p[0]);
+    mlnPolygonStateSetFrontFace(&ps, p[1]);
+    mlnPolygonStateSetPolygonMode(&ps, p[2]);
+    mlnPolygonStateSetPolygonOffsetEnables(&ps, p[3]);
+    mlnCmdSetPolygonState(m->cb, &ps);
+}
+
+MSHIM(nvnCommandBufferBindMultisampleState) {
+    MshCmd *m = sh_cmd(SH_A(0));
+    const uint8_t *s = SH_AP(1);
+    if (!m || !s) return;
+    MlnMultisampleState ms; mlnMultisampleStateDefaults(&ms);
+    ms.enable = s[0] ? 1 : 0;
+    ms.samples = g32(s, 4);
+    ms.raster_samples = g32(s, 8);
+    ms.alpha_to_coverage = s[0xC];
+    ms.alpha_to_coverage_dither = s[0xD];
+    ms.coverage_to_color_enable = s[0xE];
+    ms.coverage_to_color_output = s[0xF];
+    mlnCmdSetMultisampleState(m->cb, &ms);
+}
+
+MSHIM(nvnCommandBufferBindProgram) {
+    MshCmd *m = sh_cmd(SH_A(0));
+    if (!m) return;
+    mlnCmdBindProgram(m->cb, (MlnProgram *)SH_HOSTP(SH_A(1)));
+}
+
+MSHIM(nvnCommandBufferBindUniformBuffer) {
+    MshCmd *m = sh_cmd(SH_A(0));
+    if (!m) return;
+    mlnCmdBindUniform(m->cb, (uint32_t)SH_A(1), (uint32_t)SH_A(2), SH_A(3), (uint32_t)SH_A(4));
+}
+
+MSHIM(nvnCommandBufferBindStorageBuffer) {
+    MshCmd *m = sh_cmd(SH_A(0));
+    if (!m) return;
+    mlnCmdBindStorage(m->cb, (uint32_t)SH_A(1), (uint32_t)SH_A(2), SH_A(3), (uint32_t)SH_A(4));
+}
+
+// b66: record only the raw handle; mln_lower.c resolves it at apply time against the pool bound by the last
+// SetTexturePool (legacy: the raw handle lives in st.tex[stage][slot], the texture is looked up at exec time).
+static void cb_bind_tex_handle(MshCmd *m, uint32_t stage, uint32_t slot, uint64_t handle) {
+    static const MlnTextureView zv;
+    mlnCmdBindTexture(m->cb, stage, slot, NULL, &zv, false, (uint32_t)handle, NULL);
+}
+
+MSHIM(nvnCommandBufferBindTexture) {
+    MshCmd *m = sh_cmd(SH_A(0));
+    if (!m) return;
+    cb_bind_tex_handle(m, (uint32_t)SH_A(1), (uint32_t)SH_A(2), SH_A(3));
+}
+
+MSHIM(nvnCommandBufferBindTexturesDeferred) {
+    MshCmd *m = sh_cmd(SH_A(0));
+    if (!m) return;
+    mlnCmdBindTexturesDeferred(m->cb, (uint32_t)SH_A(1), (uint32_t)SH_A(2), (uint32_t)SH_A(3), SH_A(4));
+}
+
+MSHIM(nvnCommandBufferBindVertexBuffer) {
+    MshCmd *m = sh_cmd(SH_A(0));
+    if (!m) return;
+    mlnCmdBindVertexBuffer(m->cb, (uint32_t)SH_A(1), SH_A(2), (uint32_t)SH_A(3), 0);
+}
+
+MSHIM(nvnCommandBufferBindVertexAttribState) {
+    MshCmd *m = sh_cmd(SH_A(0));
+    const uint8_t *p = SH_AP(2);
+    uint32_t n = (uint32_t)SH_A(1);
+    if (!m || !p) return;
+    if (n > MLN_MAX_VERTEX_ATTRIBS) n = MLN_MAX_VERTEX_ATTRIBS;
+    MlnVertexAttribState a[MLN_MAX_VERTEX_ATTRIBS];
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t w = g32(p, (int)(i * 4));
+        mlnVertexAttribStateDefaults(&a[i]);
+        // legacy exec.c: off = a >> 13 on the uint32 word (19-bit unsigned); a signed shift turned a bit-31 offset
+        // negative and the pipeline then got 4 GiB attribute offsets (b67)
+        uint32_t off = w >> 13;
+        mlnVertexAttribStateSetFormat(&a[i], w & 0xFFu, (uint64_t)off);
+        mlnVertexAttribStateSetStreamIndex(&a[i], (w >> 8) & 0x1Fu);
+    }
+    mlnCmdSetVertexAttribs(m->cb, n, a);
+}
+
+MSHIM(nvnCommandBufferBindVertexStreamState) {
+    MshCmd *m = sh_cmd(SH_A(0));
+    const uint8_t *p = SH_AP(2);
+    uint32_t n = (uint32_t)SH_A(1);
+    if (!m || !p) return;
+    if (n > MLN_MAX_VERTEX_STREAMS) n = MLN_MAX_VERTEX_STREAMS;
+    MlnVertexStreamState s[MLN_MAX_VERTEX_STREAMS];
+    for (uint32_t i = 0; i < n; i++) {
+        mlnVertexStreamStateDefaults(&s[i]);
+        mlnVertexStreamStateSetStride(&s[i], g32(p, (int)(i * 8)));
+        mlnVertexStreamStateSetDivisor(&s[i], g32(p, (int)(i * 8 + 4)));
+    }
+    mlnCmdSetVertexStreams(m->cb, n, s);
+}
+
+// Render targets: the guest record is { u64 tex[8]; u8 views[8][16]; u8 has_view[8]; u64 depth; u8 dview[16]; u8 has_dview; }
+typedef struct MshRtRec {
+    uint64_t tex[8];
+    uint8_t views[8][16];
+    uint8_t has_view[8];
+    uint64_t depth;
+    uint8_t dview[16];
+    uint8_t has_dview;
+} MshRtRec;
+
+MSHIM(nvnCommandBufferSetRenderTargets) {
+    MshCmd *m = sh_cmd(SH_A(0));
+    if (!m) return;
+    uint32_t n = (uint32_t)SH_A(1);
+    const uint64_t *colors = (const uint64_t *)SH_AP(2);
+    const uint8_t *views = (const uint8_t *)SH_AP(3);
+    uint64_t depth = SH_A(4);
+    const uint8_t *dview = (const uint8_t *)SH_AP(5);
+    MlnRenderTargets rt;
+    memset(&rt, 0, sizeof rt);
+    if (n > MLN_MAX_COLOR_TARGETS) n = MLN_MAX_COLOR_TARGETS;
+    rt.color_count = n;
+    for (uint32_t i = 0; i < n; i++) {
+        if (colors) rt.color[i] = tex_of(colors[i]);
+        if (views && rt.color[i]) {
+            mlnTextureViewFromGuest(&rt.color_view[i], views + i * 16);
+            rt.color_has_view[i] = 1;
+        }
+    }
+    if (depth) {
+        rt.depth = tex_of(depth);
+        if (rt.depth && dview) {
+            mlnTextureViewFromGuest(&rt.depth_view, dview);
+            rt.depth_has_view = 1;
+        }
+    }
+    mlnCmdSetRenderTargets(m->cb, &rt);
+}
+
+MSHIM(nvnCommandBufferSetViewport) {
+    MshCmd *m = sh_cmd(SH_A(0));
+    if (!m) return;
+    mlnCmdSetViewport(m->cb, (float)(int32_t)SH_A(1), (float)(int32_t)SH_A(2), (float)(int32_t)SH_A(3),
+                      (float)(int32_t)SH_A(4), 0.0f, 1.0f);
+}
+
+MSHIM(nvnCommandBufferSetScissor) {
+    MshCmd *m = sh_cmd(SH_A(0));
+    if (!m) return;
+    mlnCmdSetScissor(m->cb, (int32_t)SH_A(1), (int32_t)SH_A(2), (int32_t)SH_A(3), (int32_t)SH_A(4));
+}
+
+MSHIM(nvnCommandBufferSetDepthRange) {
+    MshCmd *m = sh_cmd(SH_A(0));
+    if (m) mlnCmdSetDepthRange(m->cb, SH_F(0), SH_F(1));
+}
+MSHIM(nvnCommandBufferSetDepthBounds) {
+    MshCmd *m = sh_cmd(SH_A(0));
+    if (m) mlnCmdSetDepthBounds(m->cb, SH_F(0), SH_F(1));
+}
+MSHIM(nvnCommandBufferSetBlendColor) {
+    MshCmd *m = sh_cmd(SH_A(0));
+    if (m && SH_AP(1)) mlnCmdSetBlendColor(m->cb, (const float *)SH_AP(1));
+}
+MSHIM(nvnCommandBufferSetStencilRef) { MshCmd *m = sh_cmd(SH_A(0)); if (m) mlnCmdSetStencilRef(m->cb, (uint32_t)SH_A(1)); }
+MSHIM(nvnCommandBufferSetStencilMask) { MshCmd *m = sh_cmd(SH_A(0)); if (m) mlnCmdSetStencilMask(m->cb, (uint32_t)SH_A(1)); }
+MSHIM(nvnCommandBufferSetStencilValueMask) { MshCmd *m = sh_cmd(SH_A(0)); if (m) mlnCmdSetStencilValueMask(m->cb, (uint32_t)SH_A(1)); }
+MSHIM(nvnCommandBufferSetDepthClamp) { MshCmd *m = sh_cmd(SH_A(0)); if (m) mlnCmdSetDepthClamp(m->cb, SH_A(1) != 0); }
+MSHIM(nvnCommandBufferSetRasterizerDiscard) { MshCmd *m = sh_cmd(SH_A(0)); if (m) mlnCmdSetRasterizerDiscard(m->cb, SH_A(1) != 0); }
+MSHIM(nvnCommandBufferSetPolygonOffsetClamp) {
+    MshCmd *m = sh_cmd(SH_A(0));
+    if (m) mlnCmdSetPolygonOffset(m->cb, SH_F(0), SH_F(1), SH_F(2));
+}
+MSHIM(nvnCommandBufferSetLineWidth) { MshCmd *m = sh_cmd(SH_A(0)); if (m) mlnCmdSetLineWidth(m->cb, SH_F(0)); }
+MSHIM(nvnCommandBufferSetPointSize) { MshCmd *m = sh_cmd(SH_A(0)); if (m) mlnCmdSetPointSize(m->cb, SH_F(0)); }
+
+MSHIM(nvnCommandBufferSetTexturePool) {
+    MshCmd *m = sh_cmd(SH_A(0));
+    if (!m) return;
+    MlnDescPool *p = (MlnDescPool *)SH_HOSTP(SH_A(1));
+    m->tpool = p;
+    mlnCmdSetTexturePool(m->cb, p);
+    if (!p) { static uint32_t nn; if (nn++ < 8) LOG("[mln-shim] SetTexturePool: guest=%llx -> NULL host pool\n", (unsigned long long)SH_A(1)); }
+}
+MSHIM(nvnCommandBufferSetSamplerPool) {
+    MshCmd *m = sh_cmd(SH_A(0));
+    if (!m) return;
+    MlnDescPool *p = (MlnDescPool *)SH_HOSTP(SH_A(1));
+    m->spool = p;
+    mlnCmdSetSamplerPool(m->cb, p);
+}
+
+MSHIM(nvnCommandBufferSetShaderScratchMemory) {
+    MshCmd *m = sh_cmd(SH_A(0));
+    if (m) mlnCmdSetScratchMemory(m->cb, SH_A(1), (uint32_t)SH_A(2));
+}
+MSHIM(nvnCommandBufferSetTiledCacheAction) {
+    MshCmd *m = sh_cmd(SH_A(0));
+    if (m) mlnCmdSetTiledCache(m->cb, (uint32_t)SH_A(1), 0, 0);
+}
+MSHIM(nvnCommandBufferSetTiledCacheTileSize) {
+    MshCmd *m = sh_cmd(SH_A(0));
+    if (m) mlnCmdSetTiledCache(m->cb, 0, (uint32_t)SH_A(1), (uint32_t)SH_A(2));
+}
+
+MSHIM(nvnCommandBufferReportCounter) {
+    MshCmd *m = sh_cmd(SH_A(0));
+    if (m) mlnCmdReportCounterAt(m->cb, (uint32_t)SH_A(1), SH_A(2));
+}
+MSHIM(nvnCommandBufferResetCounter) {
+    MshCmd *m = sh_cmd(SH_A(0));
+    if (m) mlnCmdResetCounter(m->cb, (uint32_t)SH_A(1));
+}
+
+MSHIM(nvnCommandBufferUpdateUniformBuffer) {
+    MshCmd *m = sh_cmd(SH_A(0));
+    if (!m) return;
+    mlnCmdUpdateUniform(m->cb, SH_A(1) + SH_A(3), SH_AP(5), (uint32_t)SH_A(4));
+}
+MSHIM(nvnCommandBufferBarrier) {
+    MshCmd *m = sh_cmd(SH_A(0));
+    if (m) mlnCmdBarrier(m->cb, (uint32_t)SH_A(1), (uint32_t)SH_A(2), (uint32_t)SH_A(3), (uint32_t)SH_A(4));
+}
+
+MSHIM(nvnCommandBufferClearColor) {
+    MshCmd *m = sh_cmd(SH_A(0));
+    if (!m) return;
+    mlnCmdClearColor(m->cb, (uint32_t)SH_A(1), (const float *)SH_AP(2), (uint32_t)SH_A(3));
+}
+MSHIM(nvnCommandBufferClearDepthStencil) {
+    MshCmd *m = sh_cmd(SH_A(0));
+    if (!m) return;
+    mlnCmdClearDepthStencil(m->cb, (uint32_t)SH_A(1), SH_F(0), (uint32_t)SH_A(2), (uint32_t)SH_A(3));
+}
+MSHIM(nvnCommandBufferClearTexture) {
+    MshCmd *m = sh_cmd(SH_A(0));
+    if (!m) return;
+    MlnTexture *t = tex_of(SH_A(1));
+    MlnTextureView v; memset(&v, 0, sizeof v);
+    bool has_view = false;
+    if (SH_A(2)) { mlnTextureViewFromGuest(&v, (const uint8_t *)SH_AP(2)); has_view = true; }
+    uint32_t mask = (uint32_t)SH_A(5);
+    if (!mask) mask = 0xF;
+    mlnCmdClearTexture(m->cb, t, &v, has_view, (const int32_t *)SH_AP(3), (const float *)SH_AP(4), mask);
+}
+
+MSHIM(nvnCommandBufferDispatchCompute) {
+    MshCmd *m = sh_cmd(SH_A(0));
+    if (m) mlnCmdDispatch(m->cb, (uint32_t)SH_A(1), (uint32_t)SH_A(2), (uint32_t)SH_A(3));
+}
+
+// Draw ABI (as legacy records it, r->x[0..] after the cmd pointer):
+//   DrawArraysInstanced:      x[0]=mode x[1]=first x[2]=count x[3]=baseInst x[4]=instances
+//   DrawElements:             x[0]=mode x[1]=indexType x[2]=count x[3]=iaddr (+baseVertex=0, baseInst=0, instances=1)
+//   DrawElementsBaseVertex:   ... x[4]=baseVertex (+baseInst=0, instances=1)
+//   DrawElementsInstanced:    ... x[4]=baseVertex x[5]=baseInst x[6]=instances
+MSHIM(nvnCommandBufferDrawArraysInstanced) {
+    MshCmd *m = sh_cmd(SH_A(0));
+    if (m) mlnCmdDraw(m->cb, (uint32_t)SH_A(1), (uint32_t)SH_A(2), (uint32_t)SH_A(3), (uint32_t)SH_A(4), (uint32_t)SH_A(5));
+}
+MSHIM(nvnCommandBufferDrawElements) {
+    MshCmd *m = sh_cmd(SH_A(0));
+    if (m) mlnCmdDrawIndexed(m->cb, (uint32_t)SH_A(1), (uint32_t)SH_A(2), SH_A(4), (uint32_t)SH_A(3), 1, 0, 0);
+}
+MSHIM(nvnCommandBufferDrawElementsBaseVertex) {
+    MshCmd *m = sh_cmd(SH_A(0));
+    if (m) mlnCmdDrawIndexed(m->cb, (uint32_t)SH_A(1), (uint32_t)SH_A(2), SH_A(4), (uint32_t)SH_A(3), 1, (int32_t)SH_A(5), 0);
+}
+MSHIM(nvnCommandBufferDrawElementsInstanced) {
+    MshCmd *m = sh_cmd(SH_A(0));
+    if (m) mlnCmdDrawIndexed(m->cb, (uint32_t)SH_A(1), (uint32_t)SH_A(2), SH_A(4), (uint32_t)SH_A(3), (uint32_t)SH_A(7), (int32_t)SH_A(5), (uint32_t)SH_A(6));
+}
+
+// ================================================================ device: handle + proc address (3)
+
+MSHIM(nvnDeviceGetTextureHandle) {
+    SH_RET((SH_A(1) & 0xFFFFFull) | ((SH_A(2) & 0xFFFull) << 20));
+}
+
+MSHIM(nvnDeviceGetProcAddress) {
+    const char *name = (const char *)SH_AP(1);
+    SH_RET(name && *name ? hle_register(name, hle_lookup_impl(name)) : 0);
+}
+
+// ================================================================ table
+
+static const struct { const char *name; HostFn fn; } kShimsMore[] = {
+    // textures / views / pools (34)
+    {"nvnTextureBuilderSetDevice", mshim_nvnTextureBuilderSetDevice},
+    {"nvnTextureBuilderSetDefaults", mshim_nvnTextureBuilderSetDefaults},
+    {"nvnTextureBuilderSetFlags", mshim_nvnTextureBuilderSetFlags},
+    {"nvnTextureBuilderSetTarget", mshim_nvnTextureBuilderSetTarget},
+    {"nvnTextureBuilderSetWidth", mshim_nvnTextureBuilderSetWidth},
+    {"nvnTextureBuilderSetHeight", mshim_nvnTextureBuilderSetHeight},
+    {"nvnTextureBuilderSetDepth", mshim_nvnTextureBuilderSetDepth},
+    {"nvnTextureBuilderSetSize2D", mshim_nvnTextureBuilderSetSize2D},
+    {"nvnTextureBuilderSetLevels", mshim_nvnTextureBuilderSetLevels},
+    {"nvnTextureBuilderSetFormat", mshim_nvnTextureBuilderSetFormat},
+    {"nvnTextureBuilderSetSamples", mshim_nvnTextureBuilderSetSamples},
+    {"nvnTextureBuilderSetSwizzle", mshim_nvnTextureBuilderSetSwizzle},
+    {"nvnTextureBuilderSetDepthStencilMode", mshim_nvnTextureBuilderSetDepthStencilMode},
+    {"nvnTextureBuilderSetStride", mshim_nvnTextureBuilderSetStride},
+    {"nvnTextureBuilderSetStorage", mshim_nvnTextureBuilderSetStorage},
+    {"nvnTextureBuilderSetPackagedTextureLayout", mshim_nvnTextureBuilderSetPackagedTextureLayout},
+    {"nvnTextureBuilderGetStorageSize", mshim_nvnTextureBuilderGetStorageSize},
+    {"nvnTextureBuilderGetStorageAlignment", mshim_nvnTextureBuilderGetStorageAlignment},
+    {"nvnTextureBuilderGetStorageClass", mshim_nvnTextureBuilderGetStorageClass},
+    {"nvnTextureInitialize", mshim_nvnTextureInitialize},
+    {"nvnTextureFinalize", mshim_nvnTextureFinalize},
+    {"nvnTextureGetFlags", mshim_nvnTextureGetFlags},
+    {"nvnTextureGetZCullStorageSize", mshim_nvnTextureGetZCullStorageSize},
+    {"nvnTextureFlushTexels", mshim_nvnTextureFlushTexels},
+    {"nvnTextureWriteTexels", mshim_nvnTextureWriteTexels},
+    {"nvnTextureCompare", mshim_nvnTextureCompare},
+    {"nvnTextureViewSetDefaults", mshim_nvnTextureViewSetDefaults},
+    {"nvnTextureViewSetLevels", mshim_nvnTextureViewSetLevels},
+    {"nvnTextureViewSetLayers", mshim_nvnTextureViewSetLayers},
+    {"nvnTextureViewSetFormat", mshim_nvnTextureViewSetFormat},
+    {"nvnTextureViewSetSwizzle", mshim_nvnTextureViewSetSwizzle},
+    {"nvnTextureViewSetDepthStencilMode", mshim_nvnTextureViewSetDepthStencilMode},
+    {"nvnTextureViewSetTarget", mshim_nvnTextureViewSetTarget},
+    {"nvnTexturePoolInitialize", mshim_nvnTexturePoolInitialize},
+    {"nvnTexturePoolRegisterTexture", mshim_nvnTexturePoolRegisterTexture},
+    // samplers (16)
+    {"nvnSamplerBuilderSetDevice", mshim_nvnSamplerBuilderSetDevice},
+    {"nvnSamplerBuilderSetDefaults", mshim_nvnSamplerBuilderSetDefaults},
+    {"nvnSamplerBuilderSetMinMagFilter", mshim_nvnSamplerBuilderSetMinMagFilter},
+    {"nvnSamplerBuilderSetWrapMode", mshim_nvnSamplerBuilderSetWrapMode},
+    {"nvnSamplerBuilderSetLodClamp", mshim_nvnSamplerBuilderSetLodClamp},
+    {"nvnSamplerBuilderSetLodBias", mshim_nvnSamplerBuilderSetLodBias},
+    {"nvnSamplerBuilderSetCompare", mshim_nvnSamplerBuilderSetCompare},
+    {"nvnSamplerBuilderSetBorderColor", mshim_nvnSamplerBuilderSetBorderColor},
+    {"nvnSamplerBuilderSetMaxAnisotropy", mshim_nvnSamplerBuilderSetMaxAnisotropy},
+    {"nvnSamplerBuilderSetReductionFilter", mshim_nvnSamplerBuilderSetReductionFilter},
+    {"nvnSamplerInitialize", mshim_nvnSamplerInitialize},
+    {"nvnSamplerFinalize", mshim_nvnSamplerFinalize},
+    {"nvnSamplerSetDebugLabel", mshim_nvnSamplerSetDebugLabel},
+    {"nvnSamplerCompare", mshim_nvnSamplerCompare},
+    {"nvnSamplerPoolInitialize", mshim_nvnSamplerPoolInitialize},
+    {"nvnSamplerPoolRegisterSampler", mshim_nvnSamplerPoolRegisterSampler},
+    // programs (4)
+    {"nvnProgramInitialize", mshim_nvnProgramInitialize},
+    {"nvnProgramFinalize", mshim_nvnProgramFinalize},
+    {"nvnProgramSetShaders", mshim_nvnProgramSetShaders},
+    {"nvnProgramSetShadersExt", mshim_nvnProgramSetShadersExt},
+    // command buffer recording (56)
+    {"nvnCommandBufferInitialize", mshim_nvnCommandBufferInitialize},
+    {"nvnCommandBufferFinalize", mshim_nvnCommandBufferFinalize},
+    {"nvnCommandBufferAddCommandMemory", mshim_nvnCommandBufferAddCommandMemory},
+    {"nvnCommandBufferAddControlMemory", mshim_nvnCommandBufferAddControlMemory},
+    {"nvnCommandBufferBeginRecording", mshim_nvnCommandBufferBeginRecording},
+    {"nvnCommandBufferEndRecording", mshim_nvnCommandBufferEndRecording},
+    {"nvnCommandBufferGetCommandMemoryUsed", mshim_nvnCommandBufferGetCommandMemoryUsed},
+    {"nvnCommandBufferGetControlMemoryUsed", mshim_nvnCommandBufferGetControlMemoryUsed},
+    {"nvnCommandBufferSetMemoryCallback", mshim_nvnCommandBufferSetMemoryCallback},
+    {"nvnCommandBufferSetMemoryCallbackData", mshim_nvnCommandBufferSetMemoryCallbackData},
+    {"nvnCommandBufferCallCommands", mshim_nvnCommandBufferCallCommands},
+    {"nvnCommandBufferBindBlendState", mshim_nvnCommandBufferBindBlendState},
+    {"nvnCommandBufferBindColorState", mshim_nvnCommandBufferBindColorState},
+    {"nvnCommandBufferBindChannelMaskState", mshim_nvnCommandBufferBindChannelMaskState},
+    {"nvnCommandBufferBindDepthStencilState", mshim_nvnCommandBufferBindDepthStencilState},
+    {"nvnCommandBufferBindPolygonState", mshim_nvnCommandBufferBindPolygonState},
+    {"nvnCommandBufferBindMultisampleState", mshim_nvnCommandBufferBindMultisampleState},
+    {"nvnCommandBufferBindProgram", mshim_nvnCommandBufferBindProgram},
+    {"nvnCommandBufferBindUniformBuffer", mshim_nvnCommandBufferBindUniformBuffer},
+    {"nvnCommandBufferBindStorageBuffer", mshim_nvnCommandBufferBindStorageBuffer},
+    {"nvnCommandBufferBindTexture", mshim_nvnCommandBufferBindTexture},
+    {"nvnCommandBufferBindTexturesDeferred", mshim_nvnCommandBufferBindTexturesDeferred},
+    {"nvnCommandBufferBindVertexBuffer", mshim_nvnCommandBufferBindVertexBuffer},
+    {"nvnCommandBufferBindVertexAttribState", mshim_nvnCommandBufferBindVertexAttribState},
+    {"nvnCommandBufferBindVertexStreamState", mshim_nvnCommandBufferBindVertexStreamState},
+    {"nvnCommandBufferSetRenderTargets", mshim_nvnCommandBufferSetRenderTargets},
+    {"nvnCommandBufferSetViewport", mshim_nvnCommandBufferSetViewport},
+    {"nvnCommandBufferSetScissor", mshim_nvnCommandBufferSetScissor},
+    {"nvnCommandBufferSetDepthRange", mshim_nvnCommandBufferSetDepthRange},
+    {"nvnCommandBufferSetDepthBounds", mshim_nvnCommandBufferSetDepthBounds},
+    {"nvnCommandBufferSetBlendColor", mshim_nvnCommandBufferSetBlendColor},
+    {"nvnCommandBufferSetStencilRef", mshim_nvnCommandBufferSetStencilRef},
+    {"nvnCommandBufferSetStencilMask", mshim_nvnCommandBufferSetStencilMask},
+    {"nvnCommandBufferSetStencilValueMask", mshim_nvnCommandBufferSetStencilValueMask},
+    {"nvnCommandBufferSetDepthClamp", mshim_nvnCommandBufferSetDepthClamp},
+    {"nvnCommandBufferSetRasterizerDiscard", mshim_nvnCommandBufferSetRasterizerDiscard},
+    {"nvnCommandBufferSetPolygonOffsetClamp", mshim_nvnCommandBufferSetPolygonOffsetClamp},
+    {"nvnCommandBufferSetLineWidth", mshim_nvnCommandBufferSetLineWidth},
+    {"nvnCommandBufferSetPointSize", mshim_nvnCommandBufferSetPointSize},
+    {"nvnCommandBufferSetTexturePool", mshim_nvnCommandBufferSetTexturePool},
+    {"nvnCommandBufferSetSamplerPool", mshim_nvnCommandBufferSetSamplerPool},
+    {"nvnCommandBufferSetShaderScratchMemory", mshim_nvnCommandBufferSetShaderScratchMemory},
+    {"nvnCommandBufferSetTiledCacheAction", mshim_nvnCommandBufferSetTiledCacheAction},
+    {"nvnCommandBufferSetTiledCacheTileSize", mshim_nvnCommandBufferSetTiledCacheTileSize},
+    {"nvnCommandBufferReportCounter", mshim_nvnCommandBufferReportCounter},
+    {"nvnCommandBufferResetCounter", mshim_nvnCommandBufferResetCounter},
+    {"nvnCommandBufferUpdateUniformBuffer", mshim_nvnCommandBufferUpdateUniformBuffer},
+    {"nvnCommandBufferBarrier", mshim_nvnCommandBufferBarrier},
+    {"nvnCommandBufferClearColor", mshim_nvnCommandBufferClearColor},
+    {"nvnCommandBufferClearDepthStencil", mshim_nvnCommandBufferClearDepthStencil},
+    {"nvnCommandBufferClearTexture", mshim_nvnCommandBufferClearTexture},
+    {"nvnCommandBufferDispatchCompute", mshim_nvnCommandBufferDispatchCompute},
+    {"nvnCommandBufferDrawArraysInstanced", mshim_nvnCommandBufferDrawArraysInstanced},
+    {"nvnCommandBufferDrawElements", mshim_nvnCommandBufferDrawElements},
+    {"nvnCommandBufferDrawElementsBaseVertex", mshim_nvnCommandBufferDrawElementsBaseVertex},
+    {"nvnCommandBufferDrawElementsInstanced", mshim_nvnCommandBufferDrawElementsInstanced},
+    // device (3)
+    {"nvnDeviceGetTextureHandle", mshim_nvnDeviceGetTextureHandle},
+    {"nvnDeviceGetProcAddress", mshim_nvnDeviceGetProcAddress},
+};
+
+int mln_shim_more_count(void) { return (int)(sizeof kShimsMore / sizeof kShimsMore[0]); }
+
+HostFn mln_shim_more_lookup(const char *name) {
+    if (!name) return NULL;
+    for (size_t i = 0; i < sizeof kShimsMore / sizeof kShimsMore[0]; i++)
+        if (strcmp(kShimsMore[i].name, name) == 0) return kShimsMore[i].fn;
+    return NULL;
+}
+// exported query for the emission layer (mln_vk.c): guest texture handle -> MLN texture (NULL if not an MLN texture)
+MlnTexture *mlnShimTextureOf(uint64_t guest) { return tex_of(guest); }
+

@@ -1,0 +1,8 @@
+{
+  "modelVersion": "26.0.0",
+  "name": "botwrecomp",
+  "version": "0.2.0",
+  "description": "NX2Harmony botwrecomp backend (Zelda: Breath of the Wild 1.9.0 on HarmonyOS)",
+  "dependencies": {},
+  "devDependencies": {}
+}

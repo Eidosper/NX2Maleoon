@@ -1,0 +1,27 @@
+# 这个目录只放源码、脚本和文档；下面这些本地产物一律不进 Git / 不进完整包
+
+# 上游 BOTWRecompAndroid 的检出（upstream.py 拉到这里，pin 见 UPSTREAM_PIN）
+/upstream/
+
+# 构建中间产物（约定走仓库根 prepared/、work/ 的同样忽略；这里兜底）
+/prepared/
+/artifacts/
+/work/
+/inputs/
+/ohos/
+*.hap
+*.app
+*.zip
+*.so
+*.a
+*.o
+*.log
+*.sav
+*.env
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# 玩家游戏里的影片自测素材，只留在本机，不进仓库
+/entry/src/main/resources/rawfile/movie_test.webm

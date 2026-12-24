@@ -1,0 +1,12 @@
+{
+  "name": "entry",
+  "version": "0.2.0",
+  "description": "botwrecomp backend for NX2Harmony: launcher, settings, game page with touch and physical controllers.",
+  "main": "",
+  "author": "",
+  "license": "",
+  "dependencies": {
+    "libbotwrecomp.so": "file:./src/main/cpp/types/libbotwrecomp",
+    "libSDL3.so": "file:./src/main/cpp/types/libSDL3"
+  }
+}

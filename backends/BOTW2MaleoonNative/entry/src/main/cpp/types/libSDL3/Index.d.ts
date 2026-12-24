@@ -1,0 +1,1 @@
+export const provideArkTSObjects: (ability: Object, atManager: Object, locale: Object, pointerVisible: Object, imeController: Object) => void;

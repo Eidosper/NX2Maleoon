@@ -1,0 +1,36 @@
+# 只在本机生效、不进 Git 的东西
+
+# 本地资源位置清单与签名指南（记录本机路径；签名材料位置只在本机）
+doc/本地资源位置.md
+doc/签名指南.md
+
+# 本地产物 / 依赖 / 临时复用（均可重建或只在本机）
+/work/
+/prepared/
+/temp/
+/backends/BOTW2MaleoonNative/upstream/
+/backends/BOTW2MaleoonNative/artifacts/
+/backends/BOTW2MaleoonNative/entry/build/
+/backends/BOTW2MaleoonNative/entry/libs/
+/backends/BOTW2MaleoonNative/entry/.cxx/
+/backends/BOTW2MaleoonNative/.hvigor/
+/backends/BOTW2MaleoonNative/build-profile.json5
+/backends/BOTW2MaleoonNative/oh_modules/
+/backends/BOTW2MaleoonNative/node_modules/
+/backends/BOTW2MaleoonNative/local.properties
+
+# 测试日志 / 证据目录（截图、切段日志、trace；原 doc/MLN 的证据都在这）
+/log/
+
+# 本机配置与签名/补丁产物
+nx2m.local.json
+*.hqf
+*.hap
+*.p12
+*.p7b
+*.cer
+*.csr
+
+
+__pycache__/
+*.pyc
