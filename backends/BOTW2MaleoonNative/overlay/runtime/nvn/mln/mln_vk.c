@@ -134,7 +134,44 @@ static void dlog_format(char *o, size_t n, uint32_t idx, const MlnLowerDraw *d, 
             (int)mt->width, (int)mt->height, (int)mt->levels);
     }
 }
+// b120: LARECOMP_MLN_DLOGALL=<min>-<max>:<submits>[:<maxdraws>]
+//   For submissions whose draw count lies in [min,max] (e.g. 200-230 = the save screen's 211), log every draw (up to
+//   <maxdraws>, default 256) for up to <submits> such submissions.  The seq-based paths above never fire on the MLN
+//   path (submit_seq only advances in legacy exec.c), so this one filters by draw count instead.
+static char g_la_buf[160 * 1024];
+static size_t g_la_len;
+static uint32_t g_la_draws;
+static int g_la_min = -2, g_la_max, g_la_left, g_la_maxd;
+static void la_init(void) {
+    g_la_min = -1; g_la_max = 0; g_la_left = 0; g_la_maxd = 256;
+    const char *e = getenv("LARECOMP_MLN_DLOGALL");
+    if (!e || !*e) return;
+    int mn = 0, mx = 0, lf = 1, md = 256;
+    if (sscanf(e, "%d-%d:%d:%d", &mn, &mx, &lf, &md) < 2) return;
+    g_la_min = mn; g_la_max = mx; g_la_left = lf; g_la_maxd = md;
+}
+static void la_submit_begin(void) { if (g_la_min == -2) la_init(); g_la_len = 0; g_la_draws = 0; }
+static void la_submit_end(void) {
+    if (g_la_min < 0 || g_la_left <= 0) return;
+    if ((int)g_la_draws >= g_la_min && (int)g_la_draws <= g_la_max) {
+        g_la_left--;
+        LOG("[mln] dllall draws=%u\n%s", g_la_draws, g_la_buf);
+        g_la_len = 0;
+    }
+}
 static void draw_log_hook(const MlnLowerDraw *d, const MlnLowerState *st) {
+    if (g_la_min == -2) la_init();
+    if (g_la_min >= 0 && g_la_left > 0 && d && d->key && st) {
+        uint32_t i = g_la_draws;
+        if (i < (uint32_t)g_la_maxd) {
+            char b[768];
+            dlog_format(b, sizeof b, i, d, st);
+            size_t l = strlen(b);
+            if (g_la_len + l + 48 < sizeof g_la_buf)
+                g_la_len += (size_t)snprintf(g_la_buf + g_la_len, sizeof g_la_buf - g_la_len, "  [%u] %s\n", i, b);
+        }
+    }
+    g_la_draws++;
     if (g_dlog == -2) { const char *e = getenv("LARECOMP_MLN_DRAWLOG"); g_dlog = e && *e ? atoi(e) : 0; }
     if (g_dlog <= 0) return;
     uint64_t seq = vk_pending_seq();
@@ -2312,7 +2349,9 @@ uint32_t mlnVkLower(MlnCmdBuffer *cb) {
         return 0;
     }
     vk_tex_refresh_dyn();  // b96: re-upload CPU-rewritten (linear) textures whose guest bytes changed
+    la_submit_begin();     // b120: LARECOMP_MLN_DLOGALL per-submission draw log
     uint32_t r = mlnLowerSubmit(&g_low, cb);
+    la_submit_end();
     VDBG("lower done r=%u\n", r);
     return r;
 }

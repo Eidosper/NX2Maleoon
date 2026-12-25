@@ -251,12 +251,32 @@ MSHIM(nvnTextureGetFlags) {
 
 MSHIM(nvnTextureGetZCullStorageSize) { SH_RET(0); }
 
-MSHIM(nvnTextureFlushTexels) { (void)c; }
+// b121: LARECOMP_MLN_TEXLOG=1 — log CPU -> texture writes (nvnTextureWriteTexels / FlushTexels): the save screen's
+// blurred backdrop (320x180 0x3d) is never a draw target, so this is the candidate writer.
+static int mln_texlog(void) {
+    static int v = -1;
+    if (v < 0) v = getenv("LARECOMP_MLN_TEXLOG") ? 1 : 0;
+    return v;
+}
+MSHIM(nvnTextureFlushTexels) {
+    if (mln_texlog()) {
+        MlnTexture *t = tex_of(SH_A(0));
+        if (t) LOG("[mln] FlushTexels tex=%p id=%u fmt=0x%x %dx%d flags=0x%x storage=%#llx\n", (void *)t, t->debug_id, t->format,
+                   t->width, t->height, t->flags, (unsigned long long)t->storage_addr);
+    }
+    (void)c;
+}
 
 MSHIM(nvnTextureWriteTexels) {
     MlnTexture *t = tex_of(SH_A(0));
     const int32_t *r = (const int32_t *)SH_AP(2);
     if (!t || !r || !t->storage_addr) return;
+    {   static int nlog;
+        if (mln_texlog() && nlog++ < 300)
+            LOG("[mln] WriteTexels #%d tex=%p id=%u fmt=0x%x %dx%d lv=%d flags=0x%x region=%d,%d,%d %dx%dx%d data=%p storage=%#llx\n",
+                nlog, (void *)t, t->debug_id, t->format, t->width, t->height, t->levels, t->flags, r[0], r[1], r[2], r[3],
+                r[4], r[5], SH_AP(3), (unsigned long long)t->storage_addr);
+    }
     TexLayout l; tex_layout_of(t, &l);
     LevelLayout ll = tegra_level(&l, 0);
     if (r[0] == 0 && r[1] == 0 && (uint32_t)r[3] == (uint32_t)t->width && (uint32_t)r[4] == (uint32_t)t->height) {
