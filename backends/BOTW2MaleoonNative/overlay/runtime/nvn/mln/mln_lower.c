@@ -440,9 +440,14 @@ static void apply_op(MlnLowerer *L, const MlnCmdBuffer *cb, const MlnOp *op) {
             if (L->hooks.update_uniform) L->hooks.update_uniform(L->hooks.user, op->update_uniform.dst_addr, op->update_uniform.size, usrc);
             break;
         }
-        case MLN_OP_REPORT_COUNTER: case MLN_OP_RESET_COUNTER:
+        case MLN_OP_REPORT_COUNTER:
+            // b115: the counter TYPE lives in op->counter.slot (mlnCmdReportCounterAt: slot = nvnCounterType);
+            // op->counter.mode is only set by the (unused) slot-based setter, so the type used to reach the hook as 0.
             L->stats.counter_ops++;
-            if (L->hooks.report_counter) L->hooks.report_counter(L->hooks.user, op->counter.mode, op->counter.addr);
+            if (L->hooks.report_counter) L->hooks.report_counter(L->hooks.user, op->counter.slot, op->counter.addr);
+            break;
+        case MLN_OP_RESET_COUNTER:
+            L->stats.counter_ops++;
             break;
         case MLN_OP_BARRIER:
             if (L->hooks.barrier) L->hooks.barrier(L->hooks.user, &op->barrier);

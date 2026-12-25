@@ -26,6 +26,7 @@ extern uint32_t mlnShimWindowOrigin(void);            // (mln_shim.c: nvnDeviceS
 extern uint32_t mlnShimDepthMode(void);               // (mln_shim.c: nvnDeviceSetDepthMode value)
 
 #include <math.h>
+#include <time.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -2250,11 +2251,27 @@ static void vk_update_uniform(void *u, uint64_t dst_addr, uint32_t size, const v
     span_invalidate(dst_addr, size);                 // earlier snapshots of this range stay valid for earlier draws
 }
 
+// b115: NVN ReportCounter parity (exec.c CMD_REPORT_COUNTER): out[0] = counter value, out[1] = GPU timestamp
+// (ns * 384/625 ticks). The old stub wrote out[0] = 0 for every type: type 1 is SAMPLES_PASSED, the game's occlusion
+// test - a zero told it everything it tested was hidden, and what it thinks hidden it stops animating; the timestamp
+// word was never written. Frozen: one value per presented frame (the game's dynamic resolution stays put, as NVN).
 static void vk_report_counter(void *u, uint32_t type, uint64_t addr) {
-    (void)u; (void)type;
+    (void)u;
     g_hook_counter++;
     if (!vk_on() || !addr) return;
-    *(volatile uint64_t *)(uintptr_t)addr = 0;  // (no GPU timestamps yet; the game's dynamic resolution reads 0)
+    uint64_t *out = (uint64_t *)(uintptr_t)addr;
+    extern uint64_t renderer_present_count(void);
+    static uint64_t frame_seen = ~0ull, frame_ts, samples_n;
+    uint64_t frame = renderer_present_count();
+    if (frame != frame_seen) {
+        frame_seen = frame;
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        uint64_t ns = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+        frame_ts = (uint64_t)((unsigned __int128)ns * 384 / 625);
+    }
+    out[0] = type == 1 ? (samples_n += 1u << 20) : 0;
+    out[1] = frame_ts;
 }
 
 static void vk_barrier(void *u, const MlnOpBarrier *b) {
