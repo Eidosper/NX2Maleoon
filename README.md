@@ -10,7 +10,7 @@
 游戏代码 → MLN API / 预编码命令缓冲 → Vulkan（Maleoon 驱动）→ GPU 命令处理器
 ```
 
-游戏只看得见 MLN，全程没有 NVIDIA 的 API，也不做 NVN 翻译。华为那个低层的 Mln 跟这个 MLN 不是一回事，别混。
+游戏只看得见 MLN，全程没有 NVIDIA 的 API，也不做 NVN 翻译。MLN 是 Vulkan 语义的自研图形层，向下调的还是华为的 Vulkan/Maleoon 驱动——**没有跳过 Vulkan**；华为那个低层的 Mln 跟这个 MLN 不是一回事，别混。
 
 ## 大肥鱼的欢迎辞！
 
@@ -34,9 +34,11 @@
 |---|---|---|---|
 | **① 模拟器模式** | 跑一个 Switch 模拟器：CPU 指令翻译（JIT）+ 系统服务模拟 + Maxwell/NVN → Vulkan 翻译，整台 Switch 都在软件里模拟 | 最慢：指令翻译、系统模拟、GPU 翻译层层叠加，还不用改游戏（别的游戏也能跑） | 不走这条 |
 | **② 原生编译 + 图形拦截（NVN 模式）** | CPU 代码静态重编译成宿主的 C/ARM 原生代码直接跑；但游戏里照样调 NVN，需要拦下 `nvn*` 调用再翻译成 Vulkan（NVN→Vulkan 翻译层）+ HLE 系统服务 | 比模拟器明显快一档：CPU 不再是模拟执行，主要开销剩 NVN→Vulkan 的中间翻译层；目前能正常玩 | 本项目 `LARECOMP_BACKEND=nvn`，留作对照基准（默认） |
-| **③ 原生编译 + 自研图形层直接接管（MLN 模式，本项目）** | CPU 同样原生重编译；图形不翻译 NVN 了：自研 MLN 图形层把 `nvn*` 调用直接录成预编码命令缓冲，lowering 后交给自己的 Vulkan 发射层 | 理论上限最高：省掉 NVN→Vulkan 逐条翻译/映射的中间层开销；但工程量最大，目前极早期，还没到测帧率的阶段 | `LARECOMP_BACKEND=mln`，正在开发 |
+| **③ 原生编译 + 自研 MLN 图形层直接接管（本项目）** | CPU 同样原生重编译；图形不翻译 NVN 了：自研 MLN 图形层（Vulkan 语义）把 `nvn*` 调用直接录成预编码命令缓冲，lowering 后由自己的发射层直接调 Vulkan（华为 Maleoon 驱动） | 理论上限最高：省掉 NVN→Vulkan 逐条翻译/映射的中间层开销；但工程量最大，目前极早期，还没到测帧率的阶段 | `LARECOMP_BACKEND=mln`，正在开发 |
 
-一句话：① 是「全模拟」，② 是「原生 CPU + NVN 翻译」，③ 是「原生 CPU + 自研图形层直连」。本鱼从 ② 出发，目标是 ③——绕开中间层，能不能比 ② 快、快多少，等能跑起来拿实测说话，不先吹。
+一句话：① 是「全模拟」，② 是「原生 CPU + NVN 翻译」，③ 是「原生 CPU + 自研 MLN 图形层直连 Vulkan 驱动」。本鱼从 ② 出发，目标是 ③——绕开 NVN→Vulkan 中间层，能不能比 ② 快、快多少，等能跑起来拿实测说话，不先吹。
+
+**别理解岔了**：③ 没有跳过 Vulkan，也不是华为那个底层 `Mln` 接口。MLN 只是把原来的 NVN→Vulkan 翻译层换成自己的「预编码命令缓冲 + 发射层」，最后仍然走 `vkCmd*` / `vkQueueSubmit` 到华为自带的 Vulkan/Maleoon 生产驱动上（HDR Vivid、XEG、LSFG、帧率 pacing 这些系统效果链也照旧保留）——省掉的是中间翻译层，不是驱动。
 
 ## 自己的东西是哪些
 
