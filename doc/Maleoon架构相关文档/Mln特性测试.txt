@@ -1,0 +1,104 @@
+RzdNX native gate self-test (C11 + AArch64 asm)
+register=0 rc=0 calls=1 svc=0x7f args=0x1111,0x2222,0x3333
+RESULT: PASS
+NSO rewrite+loader+gate chain: nrc=0 mrc=0 gates=8 rc=0 calls=1 timer=2/1 tpidr=0x1234
+CHAIN RESULT: PASS
+NSO relayed chain at window+0x100000000: mrc=0 rc=0
+RELAY RESULT: PASS
+kernel memory: SetHeapSize=handled base=0x6030000000 heap=0x6030000000/0x200000 QueryMemory=PASS MapMemory=PASS (map=0 unmap=0)
+MEM RESULT: PASS
+kernel IPC (ConnectToNamedPort/SendSyncRequest/TIPC/CMIF): connect=PASS handle=0x101 send=PASS cmd=0x77 cmif=PASS
+IPC RESULT: PASS
+kernel HLE time:u -> ISystemClock::GetCurrentTime: now=1798190641 ok=PASS
+HLE RESULT: PASS
+kernel thread (CreateThread/StartThread/guest stack/TLS/Wait): PASS
+THREAD RESULT: PASS
+kernel HLE acc:u0 GetUserCount=PASS set GetLanguageCode=PASS
+HLE2 RESULT: PASS
+kernel HLE hid -> IAppletResource -> shared memory MapSharedMemory: PASS
+HID RESULT: PASS
+kernel HLE appletOE -> focus/IsVrMode/GetDisplayVersion/health-warning: version=1.9.0 ok=FAIL
+AM RESULT: FAIL
+kernel profile am/set override (1.8.2/ja/handheld/1280x720): PASS
+PROFILE RESULT: PASS
+kernel NVN bootstrap -> nvnDeviceGetInteger(0)=55
+NVN RESULT: PASS
+kernel high-level VI/HID/motion/audio/fs: vi=1 hid=1 motion=1 audio=1 fs=1
+VI/HID/AUDIO/FS RESULT: PASS
+kernel sync: pid=1 info=1 tmem=1 waitaddr=1
+KERNEL SYNC RESULT: PASS
+kernel in-memory exefs launch: rc=-1 marks=0 version=190 err=game launch: cannot map guest stack
+GAME LAUNCH RESULT: FAIL
+shared font BFTTF: PASS (loadstate=1 size=342084 marker=0x18029a7f source=/system/fonts/HarmonyOS_Sans.ttf)
+kernel HLE pctl restriction=PASS aoc CountAddOnContent=PASS
+HLE3 RESULT: PASS
+NVN shader cache (hit/miss): PASS
+NVN shader runtime (Maxwell->GLSL->SPIR-V): PASS
+NVN program shader stages+metadata (Maxwell->SPIR-V): PASS
+NVN command buffer record (bind/viewport/clear/draw): PASS
+NVN queue submit/present/fence record: PASS
+NVN texture/sampler pools: PASS
+kernel main-thread TLS/TLR attach: PASS
+MAIN RESULT: PASS
+
+
+RzdNX Mln device self-test (C11)
+driver=0xb910b669 unified_type=0 heap=11244 MB
+features: multiDrawIndirect=1 BC=0 ETC2=1 ASTC=1 int64=0 float64=0 aniso=1
+dynIdx: sampled=1 ssbo=1 simg=1 ubo=1 maxDrawIndirect=4294967295
+4KB buffer: rc=0 cpu=0x70dff59000 gpu=0x70dff59000 match=YES
+zero-copy compute (1024 uint32 +1): rc=0
+BC7 decode -> RGBA8 optimal image (transfer upload) -> sample: rc=0
+graphics 64x64 clear+triangle: rc=0
+BC1 native image (block + transfer upload) sample: rc=0
+NVN BC4 2-level texture upload: rc=0
+runtime Maxwell SPIR-V -> Mln graphics pipeline: rc=0
+NVN -> Mln binding layout mapping: rc=0
+GLSL UBO shaders -> Mln pipeline (2 binding sets): rc=0
+GLSL UBO draw -> Mln 64x64 readback: rc=0
+NVN test program (GLSL) -> Mln UBO draw: rc=0
+NVN command buffer UBO draw -> Mln readback: rc=0
+NVN queue submit UBO draw -> Mln readback: rc=0
+NVN channel mask state -> Mln pipeline: rc=0
+NVN blend state -> Mln pipeline: rc=0
+NVN polygon cull state -> Mln pipeline: rc=0
+NVN depth state + D32 attachment -> Mln pipeline: rc=0
+NVN viewport state -> Mln pipeline: rc=0
+NVN scissor state -> Mln pipeline: rc=0
+NVN texture object -> Mln upload: rc=0
+GLSL vertex buffer+UBO+texture -> Mln 64x64 readback: rc=0
+NVN command buffer indexed vertex+texture+sampler draw -> Mln readback: rc=0
+RESULT: PASS
+
+
+RzdNX Mln swapchain present test (XComponent window)
+acquire/clear/present: ok
+RESULT: PASS
+
+
+RzdNX Mln swapchain triangle draw+present test (XComponent window)
+draw triangle + present: ok
+RESULT: PASS
+
+
+RzdNX Mln swapchain textured present test (XComponent window)
+sample 4x4 texture -> swapchain + present: ok
+RESULT: PASS
+
+
+RzdNX NVN window present -> XComponent
+nvnQueuePresentTexture -> HAP callback -> Mln texture upload -> swapchain present: ok
+RESULT: PASS
+
+
+RzdNX OHAudio tone test (0.5s 440Hz stereo F32)
+tone written and queue drained
+RESULT: PASS
+
+
+game: idle
+extract: idle
+nsp: /data/storage/el2/base/haps/entry/files/game.nsp
+update: 
+keys: /data/storage/el2/base/haps/entry/files/prod.keys
+inspect: idle
