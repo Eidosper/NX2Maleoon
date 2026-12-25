@@ -75,6 +75,8 @@
 - MLN f2087：**115 passes**（57-pass 序列完整重复两次 + p114 合成 pass）；f2142/f2187 都是 58 passes → 状态相关的整段重复，不是系统性双提交，原因待查（与「闪烁/横跳」可能相关）。
 - `vk_clear_texture`（`mln_vk.c`）目前是只 `g_missing++` 的桩；`mlnCmdUpdateUniform` 只记 src 指针、lowering 时才 memcpy（有重放缺陷风险）—— 两条都未改码验证。
 - `g_missing` 约 20+/帧（标题页 present 行 miss≈38590 @帧1905），具体来源待拆。
+- **整屏闪烁 / 横向条纹（约几个像素宽）**：标题页/读档/选择框/HUD/地图页（`-` 键）都出现；截图抓不到（截图会改变渲染管线），有焦点时更明显、失焦后减轻（仅剩正中 1px 竖线）；用户慢动作录像 `D:\Huawei Share\Huawei Share\screenshot_20261225_125320_com.lemon.lvpro.jpg`、`…131050_com_huawei_hmos_camera.jpg`；b122 之后仍存在（用户 2026-12-25 晚：地图页也有同样条纹）。**假设之一：动画按锁定 30fps 设计，MLN 帧节奏/时间步与 NVN 不一致**（NVN 基线节奏由第二期 S6 统计）。排查时先看 `f2087` 的 115 passes 重复（上一条）和 present 帧节奏。
+- **地图页（`MINUS`）**：MLN b122 画面正常（见 0093）；NVN 地图页 passdump / fs 清点由第二期 S5 补。
 
 ## 5. 历史
 
