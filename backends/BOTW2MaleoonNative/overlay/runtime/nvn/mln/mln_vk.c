@@ -1933,13 +1933,16 @@ static VkSpan vb_span_for(const MlnPipeKey *k, const MlnLowerDraw *d, const MlnL
 }
 
 // b85: LARECOMP_MLN_DUMPFS=<first-8-hex of fs key> dumps the draw state + input bytes of that program's draws (6 times)
+// b127: LARECOMP_MLN_DF_FULL=<bytes> raises the per-hex-dump cap from 1024 (default) so the dump also carries the full
+//       index buffer, all vertex streams (vb0..3 = their whole bound size) and the full uniform blocks (e.g. 64 KB cap).
 static int g_df_on = -1;
 static uint64_t g_df_key;
 static int g_df_n;
+static uint32_t g_df_cap = 1024;
 static void df_hex(const char *tag, uint64_t addr, uint32_t n) {
     const uint8_t *p = (const uint8_t *)(uintptr_t)addr;
     char b[3 * 64 + 4];
-    uint32_t lim = n < 1024 ? n : 1024;
+    uint32_t lim = n < g_df_cap ? n : g_df_cap;
     for (uint32_t base = 0; base < lim; base += 64) {
         int o = 0;
         for (uint32_t i = 0; base + i < lim && i < 64; i++) o += snprintf(b + o, sizeof b - (size_t)o, "%02x", p[base + i]);
@@ -1953,6 +1956,10 @@ static void draw_dump_state(const MlnLowerDraw *d, const MlnLowerState *st, cons
         const char *e = getenv("LARECOMP_MLN_DUMPFS");
         g_df_on = (e && *e) ? 1 : 0;
         if (g_df_on) g_df_key = strtoull(e, NULL, 16);
+        const char *ce = getenv("LARECOMP_MLN_DF_FULL");  // b127
+        if (ce && *ce) g_df_cap = (uint32_t)strtoul(ce, NULL, 0);
+        if (g_df_cap < 1024) g_df_cap = 1024;
+        if (g_df_cap > (64u << 20)) g_df_cap = 64u << 20;
     }
     {   // b89: LARECOMP_MLN_DUMPFS_FROM=<g_frames>: only dump from that rendered frame on (skip the boot/warm-up hits)
         const char *fe = getenv("LARECOMP_MLN_DUMPFS_FROM");
@@ -2000,7 +2007,9 @@ static void draw_dump_state(const MlnLowerDraw *d, const MlnLowerState *st, cons
         if (!st->vb[s].bound || !st->vb[s].addr) continue;
         char tg[16];
         snprintf(tg, sizeof tg, "vb%d", s);
-        df_hex(tg, st->vb[s].addr, 128);
+        // b127: with LARECOMP_MLN_DF_FULL the whole bound stream is dumped (was: 128 B = first 16 vertices of stride 8)
+        uint32_t vbwd = g_df_cap > 1024 ? (st->vb[s].size ? st->vb[s].size : 128) : 128;
+        df_hex(tg, st->vb[s].addr, vbwd);
     }
     if (st->uni[0][3].valid && st->uni[0][3].addr) {  // b125: cb6 = the skinning bone matrices (48 bytes per bone)
         uint32_t n = st->uni[0][3].size;
@@ -2027,6 +2036,11 @@ static void draw_dump_state(const MlnLowerDraw *d, const MlnLowerState *st, cons
     if (st->uni[1][0].valid && st->uni[1][0].addr) df_hex("uni1_0(cb3)", st->uni[1][0].addr, st->uni[1][0].size);
     if (st->uni[0][10].valid && st->uni[0][10].addr) df_hex("uni0_10(cb13)", st->uni[0][10].addr, 32);
     if (st->uni[1][1].valid && st->uni[1][1].addr) df_hex("uni1_1(cb4)", st->uni[1][1].addr, 16);
+    // b127: remaining uniform blocks of both stages (VS cb5; FS cb5 / cb6 / cb7 - cb7 are 1ad85f81's material params)
+    if (st->uni[0][2].valid && st->uni[0][2].addr) df_hex("uni0_2(cb5)", st->uni[0][2].addr, st->uni[0][2].size);
+    if (st->uni[1][2].valid && st->uni[1][2].addr) df_hex("uni1_2(cb5)", st->uni[1][2].addr, st->uni[1][2].size);
+    if (st->uni[1][3].valid && st->uni[1][3].addr) df_hex("uni1_3(cb6)", st->uni[1][3].addr, st->uni[1][3].size);
+    if (st->uni[1][4].valid && st->uni[1][4].addr) df_hex("uni1_4(cb7)", st->uni[1][4].addr, st->uni[1][4].size);
     const MlnLowerTexBind *tb = &st->tex[1][0];
     if (tb->valid && tb->texture) {
         const MlnTexture *mt = tb->texture;
