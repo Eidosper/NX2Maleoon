@@ -752,7 +752,13 @@ static void mln_tex_dump_bin(const uint8_t *dst, uint32_t w, uint32_t h, uint32_
     s->n++;
 }
 
-// Upload level 0 of a guest texture (all layers) into the VkImage.  Called outside any render pass.
+// Upload a guest texture into its VkImage: every level, every layer.  Called outside any render pass.
+// b148: before this only level 0 was uploaded (since b72/b107 reshaped the function around it), while the image is
+// created with the guest's level count (BOTW textures carry 9-11 levels): levels 1.. stayed undefined image memory.
+// A mip-mapped sampler (the outdoor terrain, grass, far mountains) therefore sampled garbage - the Great Plateau
+// terrain came out as yellow-green blocks while the close-up Link (level 0) was fine.  The legacy path (NVN path,
+// upstream textures.c upload loop) uploads every level of every layer; this does the same (BC sources are decoded to
+// their plain format per level, as level 0 already was).
 static void vk_tex_upload_now(MlnVkTex *e) {
     MlnTexture *t = e->src;
     if (e->depth || !t->storage_addr || !t->storage_size) return;
@@ -767,89 +773,125 @@ static void vk_tex_upload_now(MlnVkTex *e) {
     uint32_t bw = fi->bw ? fi->bw : 1, bh = fi->bh ? fi->bh : 1;
     uint32_t wb = (w + bw - 1) / bw, hb = (h + bh - 1) / bh;
     uint32_t layers = e->layers ? e->layers : 1;
-    if (layers > 1 && (((t->flags & 0x10) != 0) || t->target == 10)) { g_tex_skip_fmt++; return; }  // linear arrays: not handled
+    uint32_t levels = e->levels ? e->levels : 1;
+    if (layers > 1 && (((t->flags & 0x50) != 0) || t->target == 10)) { g_tex_skip_fmt++; return; }  // linear arrays: not handled
     uint64_t row = (uint64_t)wb * bpb;
     uint64_t layer_bytes = row * hb;
     if (layer_bytes * layers > (256ull << 20)) { g_tex_skip_size++; return; }
     VkCommandBuffer cb = vk_cmd();
-    int linear = ((t->flags & 0x10) != 0) || t->target == 10;
-    VDBG("tex upload fmt=0x%x %ux%u bpb=%u layers=%u linear=%d stride=%u\n", t->format, w, h, bpb, layers, linear, t->stride);
-    VkSpan st = vk_transient(layer_bytes * layers, 256);
-    if (!st.buf || !st.ptr) { g_tex_upload_fail++; return; }
-    uint8_t *dst = (uint8_t *)st.ptr;
-    uint32_t up_pitch = 0;
-    if (linear) {
-        uint32_t pitch = t->stride ? t->stride : (uint32_t)row;
+    // b148: flag 0x40 too - BOTW's terrain height tiles (256x256 R16, rows packed at their width; the stride field does
+    // not fit their storage), as the legacy uploader treats them (upstream textures.c: linear = flags & 0x50).
+    int linear = ((t->flags & 0x50) != 0) || t->target == 10;
+    VDBG("tex upload fmt=0x%x %ux%u bpb=%u layers=%u levels=%u linear=%d stride=%u\n", t->format, w, h, bpb, layers, levels,
+         linear, t->stride);
+    if (linear) {  // CPU-written rows (flag 0x10, target 10): level 0 only, as before
+        VkSpan st = vk_transient(layer_bytes * layers, 256);
+        if (!st.buf || !st.ptr) { g_tex_upload_fail++; return; }
+        uint8_t *dst = (uint8_t *)st.ptr;
+        uint32_t pitch = ((t->flags & 0x10) && t->stride) ? t->stride : (uint32_t)row;
         if (pitch < row) pitch = (uint32_t)row;
-        up_pitch = pitch;
+        uint32_t up_pitch = pitch;
         const uint8_t *src = (const uint8_t *)(uintptr_t)t->storage_addr;
-        if (pitch == row) memcpy(dst, src, (size_t)layer_bytes);
+        if (pitch == row) memcpy(dst, src, (size_t)(layer_bytes * layers));
         else for (uint32_t y = 0; y < hb; y++) memcpy(dst + (uint64_t)y * row, src + (uint64_t)y * pitch, (size_t)row);
-    } else {
-        TexLayout tl;
-        memset(&tl, 0, sizeof tl);
-        tl.width = w; tl.height = h; tl.depth = (uint32_t)(t->depth > 0 ? t->depth : 1);
-        tl.layers = layers; tl.levels = (uint32_t)(t->levels > 0 ? t->levels : 1);
-        tl.fmt = fi;
-        tegra_layout_init(&tl);
-        if (t->block_height_log2) tl.block_height_log2 = t->block_height_log2;
-        if (t->block_depth_log2) tl.block_depth_log2 = t->block_depth_log2;
-        LevelLayout ll = tegra_level(&tl, 0);
-        uint64_t lsize = tegra_layer_size(&tl);
-        if (!lsize) { g_tex_skip_size++; return; }
-        uint32_t use_layers = layers;
-        if ((uint64_t)use_layers * lsize > t->storage_size) {
-            use_layers = (uint32_t)(t->storage_size / lsize);
-            if (!use_layers) { g_tex_skip_size++; return; }
+        mln_tex_dump_bin(dst, w, h, t->format, layer_bytes, layers);  // b105: LARECOMP_MLN_TEXDUMP
+        e->linear_up = 1;
+        e->up_row = (uint32_t)row; e->up_pitch = up_pitch; e->up_hb = hb; e->up_layers = layers;
+        e->upload_bytes = (uint64_t)layer_bytes * layers;
+        e->data_hash = mln_fnv(1469598103934665603ull, dst, (size_t)e->upload_bytes);
+        {   // page-tracking baseline for the dynamic refresh (b96)
+            uint32_t now = 0;
+            e->wgen = vk_pages_changed(t->storage_addr, e->upload_bytes, 0xFFFFFFFFu, &now) >= 0 ? now : 0;
         }
-        if ((uint64_t)ll.wb * ll.hb * bpb > layer_bytes) { g_tex_skip_size++; return; }
+        vk_image_init_layout(cb, e->img, VK_IMAGE_ASPECT_COLOR_BIT);  // UNDEFINED -> GENERAL
+        VkBufferImageCopy reg;
+        memset(&reg, 0, sizeof reg);
+        reg.bufferOffset = st.off;
+        reg.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        reg.imageSubresource.mipLevel = 0;
+        reg.imageSubresource.baseArrayLayer = 0;
+        reg.imageSubresource.layerCount = layers;
+        reg.imageExtent.width = w; reg.imageExtent.height = h; reg.imageExtent.depth = 1;
+        if (bw > 1 || bh > 1) { reg.bufferRowLength = wb * bw; reg.bufferImageHeight = hb * bh; }
+        vkCmdCopyBufferToImage(cb, st.buf, e->img, VK_IMAGE_LAYOUT_GENERAL, 1, &reg);
+        vk_full_barrier(cb);
+        e->has_content = 1;
+        g_tex_uploads++;
+        return;
+    }
+    TexLayout tl;
+    memset(&tl, 0, sizeof tl);
+    tl.width = w; tl.height = h; tl.depth = (uint32_t)(t->depth > 0 ? t->depth : 1);
+    tl.layers = layers; tl.levels = levels; tl.fmt = fi;
+    tegra_layout_init(&tl);
+    if (t->block_height_log2) tl.block_height_log2 = t->block_height_log2;
+    if (t->block_depth_log2) tl.block_depth_log2 = t->block_depth_log2;
+    uint64_t lsize = tegra_layer_size(&tl);
+    if (!lsize) { g_tex_skip_size++; return; }
+    uint32_t use_layers = layers;
+    if ((uint64_t)use_layers * lsize > t->storage_size) {
+        use_layers = (uint32_t)(t->storage_size / lsize);
+        if (!use_layers) { g_tex_skip_size++; return; }
+    }
+    e->linear_up = 0;
+    e->up_row = (uint32_t)row; e->up_pitch = 0; e->up_hb = hb; e->up_layers = layers;
+    e->upload_bytes = layer_bytes * layers;
+    vk_image_init_layout(cb, e->img, VK_IMAGE_ASPECT_COLOR_BIT);  // UNDEFINED -> GENERAL
+    uint32_t lv_done = 0;
+    for (uint32_t lv = 0; lv < levels; lv++) {
+        LevelLayout ll = tegra_level(&tl, lv);
+        uint64_t lbytes = (uint64_t)ll.wb * bpb * ll.hb;
+        if (!ll.wb || !ll.hb || !lbytes || ll.offset >= lsize || lbytes > lsize - ll.offset) break;
+        uint32_t dw = ll.wb * 4, dh = ll.hb * 4;
+        uint64_t plain_layer = e->bc_bpp ? (uint64_t)dw * dh * e->bc_bpp : lbytes;
+        VkSpan st = vk_transient(plain_layer * use_layers, 256);
+        if (!st.buf || !st.ptr) { g_tex_upload_fail++; return; }
+        uint8_t *blocks = e->bc_bpp ? (uint8_t *)malloc((size_t)lbytes) : NULL;
+        if (e->bc_bpp && !blocks) { g_tex_upload_fail++; return; }
         for (uint32_t l = 0; l < use_layers; l++) {
             const uint8_t *src = (const uint8_t *)(uintptr_t)t->storage_addr + (uint64_t)l * lsize + ll.offset;
-            uint8_t *d = dst + (uint64_t)l * layer_bytes;
-            tegra_deswizzle(src, d, ll.wb, ll.hb, 1, bpb, tl.block_height_log2, tl.block_depth_log2);
+            if (!blocks) {
+                tegra_deswizzle(src, (uint8_t *)st.ptr + (uint64_t)l * lbytes, ll.wb, ll.hb, 1, bpb, ll.block_height_log2,
+                                ll.block_depth_log2);
+                continue;
+            }
+            tegra_deswizzle(src, blocks, ll.wb, ll.hb, 1, bpb, ll.block_height_log2, ll.block_depth_log2);
+            mln_bc_decode(e->src_fmt, blocks, ll.wb, ll.hb, bpb, (uint8_t *)st.ptr + (uint64_t)l * plain_layer, e->bc_bpp);
         }
+        if (lv == 0) {
+            mln_tex_dump_bin(blocks ? blocks : (const uint8_t *)st.ptr, w, h, t->format, layer_bytes, use_layers);
+            e->data_hash = mln_fnv(1469598103934665603ull, (const uint8_t *)st.ptr, (size_t)(plain_layer * use_layers));
+            {   // page-tracking baseline for the dynamic refresh (b96)
+                uint32_t now = 0;
+                e->wgen = vk_pages_changed(t->storage_addr, e->upload_bytes, 0xFFFFFFFFu, &now) >= 0 ? now : 0;
+            }
+            if (e->bc_bpp && g_bcdecodes++ == 0)
+                LOG("[mln] BC CPU decode: fmt=0x%x vf=%d -> vf=%d bpp=%u %ux%u (tex #%u)\n", t->format, (int)e->src_fmt,
+                    (int)e->fmt, e->bc_bpp, dw, dh, g_tex_bc);
+        }
+        VkBufferImageCopy reg;
+        memset(&reg, 0, sizeof reg);
+        reg.bufferOffset = st.off;
+        reg.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        reg.imageSubresource.mipLevel = lv;
+        reg.imageSubresource.baseArrayLayer = 0;
+        reg.imageSubresource.layerCount = use_layers;
+        reg.imageExtent.width = ll.w; reg.imageExtent.height = ll.h; reg.imageExtent.depth = 1;
+        if (e->bc_bpp) { reg.bufferRowLength = dw; reg.bufferImageHeight = dh; }
+        else if (bw > 1 || bh > 1) { reg.bufferRowLength = ll.wb * bw; reg.bufferImageHeight = ll.hb * bh; }
+        vkCmdCopyBufferToImage(cb, st.buf, e->img, VK_IMAGE_LAYOUT_GENERAL, 1, &reg);
+        free(blocks);
+        lv_done++;
     }
-    mln_tex_dump_bin(dst, w, h, t->format, layer_bytes, layers);  // b105: LARECOMP_MLN_TEXDUMP
-    e->linear_up = (uint8_t)linear;
-    e->up_row = (uint32_t)row; e->up_pitch = up_pitch; e->up_hb = hb; e->up_layers = layers;
-    e->upload_bytes = (uint64_t)layer_bytes * layers;
-    e->data_hash = mln_fnv(1469598103934665603ull, dst, (size_t)e->upload_bytes);
-    {   // page-tracking baseline for the dynamic refresh (b96)
-        uint32_t now = 0;
-        e->wgen = vk_pages_changed(t->storage_addr, e->upload_bytes, 0xFFFFFFFFu, &now) >= 0 ? now : 0;
-    }
-    vk_image_init_layout(cb, e->img, VK_IMAGE_ASPECT_COLOR_BIT);  // UNDEFINED -> GENERAL
-    VkBufferImageCopy reg;
-    memset(&reg, 0, sizeof reg);
-    VkBuffer copy_buf = st.buf;
-    uint64_t copy_off = st.off;
-    uint32_t copy_rowlen = 0, copy_imgh = 0;
-    if (e->bc_bpp) {  // b107: BC blocks -> plain texels (CPU decode); upload the decoded wb*4 x hb*4 grid
-        uint32_t dw = wb * 4, dh = hb * 4;
-        uint64_t plain_layer = (uint64_t)dw * dh * e->bc_bpp;
-        VkSpan ps = vk_transient(plain_layer * layers, 256);
-        if (!ps.buf || !ps.ptr) { g_tex_upload_fail++; return; }
-        for (uint32_t l = 0; l < layers; l++)
-            mln_bc_decode(e->src_fmt, dst + (uint64_t)l * layer_bytes, wb, hb, bpb,
-                          (uint8_t *)ps.ptr + (uint64_t)l * plain_layer, e->bc_bpp);
-        copy_buf = ps.buf; copy_off = ps.off;
-        copy_rowlen = dw; copy_imgh = dh;
-        if (g_bcdecodes++ == 0)
-            LOG("[mln] BC CPU decode: fmt=0x%x vf=%d -> vf=%d bpp=%u %ux%u (tex #%u)\n", t->format, (int)e->src_fmt,
-                (int)e->fmt, e->bc_bpp, dw, dh, g_tex_bc);
-    }
-    reg.bufferOffset = copy_off;
-    reg.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    reg.imageSubresource.mipLevel = 0;
-    reg.imageSubresource.baseArrayLayer = 0;
-    reg.imageSubresource.layerCount = layers;
-    reg.imageExtent.width = w; reg.imageExtent.height = h; reg.imageExtent.depth = 1;
-    if (copy_rowlen) { reg.bufferRowLength = copy_rowlen; reg.bufferImageHeight = copy_imgh; }
-    else if (bw > 1 || bh > 1) { reg.bufferRowLength = wb * bw; reg.bufferImageHeight = hb * bh; }  // (units of texels, block multiples)
-    vkCmdCopyBufferToImage(cb, copy_buf, e->img, VK_IMAGE_LAYOUT_GENERAL, 1, &reg);
     vk_full_barrier(cb);
     e->has_content = 1;
     g_tex_uploads++;
+    {
+        static uint32_t nmip;
+        if (nmip++ < 24)
+            LOG("[mln] tex upload fmt=#%x %ux%u levels=%u/%u layers=%u/%u bc=%u\n", t->format, w, h, lv_done, levels,
+                use_layers, layers, e->bc_bpp);
+    }
 }
 
 static void vk_tex_upload(MlnVkTex *e) {
@@ -880,7 +922,7 @@ static void vk_tex_refresh_dyn(void) {
         MlnVkTex *e = &g_tex[i];
         MlnTexture *t = e->src;
         if (!t || e->depth || !e->upload_tried || !e->has_content || !e->upload_bytes || !t->storage_addr) continue;
-        if (!(t->flags & 0x10) || !e->linear_up) continue;
+        if (!(t->flags & 0x50) || !e->linear_up) continue;  // b148: 0x40 (terrain height tiles) are CPU-filled too
         if (dumptex && !dumped && e->w == 2048 && e->h == 4096 && renderer_present_count() >= 2700) {
             dumped = 1;
             const FormatInfo *fi = nvn_format_info(t->format);
