@@ -2042,6 +2042,17 @@ static void draw_dump_state(const MlnLowerDraw *d, const MlnLowerState *st, cons
                 tb->has_view ? tb->view.swizzle[3] : 0, mt->swizzle[0], mt->swizzle[1], mt->swizzle[2], mt->swizzle[3]);
         }
     }
+    // b126: every FS texture unit binding (t0..t5 of 1ad85f81 are 6 samplers) + the translator's unit table
+    for (int tq = 0; tq < 8; tq++) {
+        const MlnLowerTexBind *tbb = &st->tex[1][tq];
+        if (!tbb->valid || !tbb->texture) continue;
+        const MlnTexture *mt2 = tbb->texture;
+        LOG("[mln] dfsk fstex[%d] handle=%x fmt=%x %dx%d L%d has_view=%u\n", tq, tbb->handle, mt2->format,
+            (int)mt2->width, (int)mt2->height, (int)mt2->levels, tbb->has_view);
+    }
+    for (uint32_t tq = 0; tq < sp->fs_ntex && tq < 8; tq++)
+        LOG("[mln] dfsk fstexsrc[%u] slot=%u bindless=%u type=%u cbuf=%u off=%x\n", tq, (unsigned)sp->fs_tex[tq].slot,
+            (unsigned)sp->fs_tex[tq].bindless, (unsigned)sp->fs_tex[tq].type, (unsigned)sp->fs_tex[tq].cbuf, sp->fs_tex[tq].off);
 }
 
 static void vk_draw(void *u, const MlnLowerDraw *d, const MlnLowerState *st) {
