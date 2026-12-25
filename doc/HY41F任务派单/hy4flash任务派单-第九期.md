@@ -1,69 +1,68 @@
-# hy4flash 任务派单 · 第九期：新存档位置 → 补记没记录过的 shader 效果 + 实体 shader 逐层对比
+# hy4flash 任务派单 · 第九期（v2）：新位置遗留定点 —— 树杈 `fb806e57`、正面脸 `a9d55e44` + 新 key 效果补录 + 逐层对比
 
 > 交单格式：回单写 `doc\HY41任务回单\HY41F-第九期结果回单.md`；证据放 `log\HY41F-evidence-20261226-<编号>-<代号>\`；文件名一律 `HY41F-` 前缀。
-> 前置：读 `doc\HY41任务回单\HY41F-第八期结果回单.md`（8-1 林克部位↔fs 表、8-3 draw 清单）与 `doc\实验记录.md` 0130–0133、`doc\成功经验.md` S-023。
-> 基线：设备当前 **b147（patch 3000072）**。**用户已把存档换了个位置** → 进游戏后是新场景，会出现以前（洞内 HUD 帧 f13307）没见过的 shader / 物体 / 效果。
-> 背景：b147 把 MLN 译文换成 NVN 同款翻译开关（structured 等）后，洞内 HUD 的 fan 和黄绿噪声消失、林克躯干/手臂/头发正常。本轮用户要求：**让 hy4f 去记录以前没记录到的 shader 的效果；对实体 shader 可以逐层对比。**
-> 纪律照旧：`onlyfs` 仍不可用，只用 `skipfs`；`skipfs` 上限 64 键；调试中不退出 app（除切换后端）；收尾 `skipfs ""` → `nx2m.ps1 stop`，**绝不锁屏**。**不要改 C 代码**（C 代码归主 agent）。
+> 前置：读 `doc\HY41任务回单\HY41F-第八期结果回单.md`、`doc\pass与shader功能记录.md` **§24（新增：用户手测的 pass / 林克 fs 表）**、`doc\实验记录.md` 0133–0134、`doc\成功经验.md` S-023。
+> 基线：设备当前 **b147（patch 3000072）**，**存档已换到新位置**（洞外：阳光/草地/树/石山；林克背着树杈武器）。
+> **v2 相对初版**：用户 2026-12-26 早上自己开着 NVN 会话把新位置的 pass 和主几何 pass 里 11 个林克 fs 都逐个关了（表已落 §24.1/§24.2）。所以初版的「新场景 (vs,fs) 全量清单 / 新 key 逐 key 效果」降级为 9-3【P2 补缺】；新增两个 P0 定点：**9-1 树杈**、**9-2 正面脸**；9-4 逐层对比保留。
+> 纪律照旧：`onlyfs` 不可用，只用 `skipfs`（≤64 键）；调试中不退出 app（除切后端）；收尾 `skipfs ""` → `nx2m.ps1 stop`，**绝不锁屏**。**不要改 C 代码**。
 
-## 0. 两条注意（b147 后新增）
+## 0. 已知输入（用户手测，NVN，新位置，2026-12-26）
 
-- **加载变慢了**：b147 结构化翻译后，进 HUD 需要更久（上一次 77 s 还在黑屏加载，约 105 s 才出画面）。抓图前先 `nx2m.ps1 status` 看 `frames`（> ~2200 再抓），或 `shot` 看到黑屏就等 15 s 重拍。
-- **存档位置换了**：标准流程照旧（`run -Backend nvn|mln` → `input "A:24"` → 4 s → `input "A:10"` → 3 s → `input "A:10"` → 等 ~45–60 s → `shot`），进游戏后看到的是新位置。若流程对不上（读档列表/确认框变了），如实记下并和主 agent 说。
+- 用户的 pass 号 = NVN dump **f2200**（134 passes / 4702 draws；本地 `work\cli\p-index-now\f2200_index.txt`）。**pass 数逐帧漂移**（另一帧 f10736 只有 119 passes，主几何 = p32）——回单里写清「帧号 + pass 号 + fs key 前 8 位」，认 shader 以 **fs key** 为准。
+- pass 效果要点：p7 天空 / **p22 主几何（2805 draws，含林克全部）** / p32 树影+小灌木 / p35 石头阴影 / p58 物体表面光照（石头树 林克）/ p64 除天空外全黑遮罩 / p85、p86 光照柔光 / p93 林克躯干亮度 / p117 全屏黑只剩 HUD / p119、p121、p127、p132 HUD（全表 §24.1）。
+- **p22 里林克/随身件 fs**：`1ad85f81` 躯干+胳膊、`03a88d65` 耳朵、**`a9d55e44` 脸**、`f8c41dd8` 跨带、`87956ce5` 腰布、`cdcdd945` 眼睛、`b00ed895` 石板亮灯、`72d279c0` 后腰装饰、`2bae8504` 希卡石板、`9d7eb31a` 头发、`defbf88b` 短裤；**`fb806e57` = 树杈（武器）**（f10736 5 笔：ba59e0d6×4 n=396/1584×3 + 0beaa31d×1 n=768；f2200 4 笔：1584×3+768）；`af04e183`（68a3fa64×2，144+576）看不出来，可能当前没装备。
+- NVN 金样 GLSL 已有：`log\HY41F-evidence-20261226-0131-nvn-glsl\nvn-glsl\`（含 `fb806e57_fs.glsl`、`a9d55e44_fs.glsl`、`f65d0f66_vs.glsl`、`ba59e0d6_vs.glsl`、`0beaa31d_vs.glsl`）。
+
+## 两条注意
+
+- b147 加载慢（上次 ~77 s 仍黑屏、~105 s 才出画面）：`shot` 前先 `nx2m.ps1 status` 看 frames，黑屏就等 15 s 重拍；确认进 HUD 可看 index 的 p22 里有没有 `1ad85f81`。
+- 画面可能随游戏内时间/光照变化：每次 `shot` 前等 3–5 s，同组对比图尽量连拍。
 
 ---
 
-## HY41F-9-1【P0】新存档位置：NVN 金样 + MLN(b147) 双后端基线
+## HY41F-9-1【P0】树杈 `fb806e57`：MLN(b147) 上断在哪一步
 
-- `nx2m.ps1 stop` → `run -Backend nvn` → 标准流程到 HUD → `shot`（`HY41F-9-1-nvn-newpos.jpeg`）→ `status` → `stop`；
-- `run -Backend mln` → 同流程（多等一会儿）→ `shot`（`HY41F-9-1-mln-newpos.jpeg`）→ `status`（**留着 app 别 stop**，后面接着用）。
-- 回单写：
-  1. 新位置是什么场景（洞内/洞外、白天/黑夜、能看到的物体、林克是不是带武器/盾）；
-  2. 两张图整窗 diff（mad / >20 占比）+ 差异区坐标（分块或连通域）；
-  3. 肉眼差异清单（按严重度排序，带局部紧裁图）：哪个物体缺、哪个花、哪个颜色不对。
-- **如果 MLN 上画面是纯黑/卡加载**：`status` 看 stage/frames，等 20 s 再 shot；仍是黑的就记下 log 尾 30 行，交主 agent。
+背景：用户确认 b147 后林克躯干/胳膊/头发/短裤/腿全对，但**树杈（武器）还没画**；NVN 上它就是 `fb806e57`。
 
-## HY41F-9-2【P0】NVN 新场景 (vs,fs) 全量清单 + 和旧台账比「哪些 key 是新的」
+1. **NVN 对照**：默认视角 `skipfs fb806e57` → 等 4 s → `shot` → `skipfs ""`。给树杈所在区域的紧裁框（坐标）+ before/after 紧裁对图（用户已口述它是树杈，补图作证）。
+2. **MLN b147 dlog**：`nx2m.ps1 run -Backend mln -EnvExtra "LARECOMP_MLN_DLOGALL=1800-3200:2:4000"`（主几何提交 draw 数 ~2081–2805 落在此区间；第 2 个参数=最多记几次提交；可选 `LARECOMP_MLN_DLOGVK=<vk8>` 按 vs key 过滤）按标准流程到 HUD → `nx2m.ps1 log <file>` → grep `fk=fb806e57`：
+   - **有**：把含 `fk=fb806e57` 的行全贴出来（应有 4–5 行，含 `vk=`、`n=`、`cb6=` 等）；
+   - **没有**：贴 `dll` 行里 `fk=` 的去重计数，确认 `dllall draws=` 是 ~2000+ 的主几何提交；并查日志有没有 `fb806e57` 的编译/翻译报错。
+3. **MLN GLSL**：`run -Backend mln -EnvExtra "LARECOMP_MLN_SAVE_GLSL=1"`（可与第 2 步合并，写成 `"LARECOMP_MLN_DLOGALL=1800-3200:2:4000 LARECOMP_MLN_SAVE_GLSL=1"`）→ 把设备 `files/build/glsl/` 里的 `fb806e57_fs.glsl`、`ba59e0d6_vs.glsl`、`0beaa31d_vs.glsl` 拉到证据目录。
+   - 与 NVN 金样（`log\HY41F-evidence-20261226-0131-nvn-glsl\nvn-glsl\` 同名文件）对比：字节数、`switch(` 次数、有无 `#define fmin` 等（structured 与否），写差异摘要。
+4. **若 dlog 有、GLSL 也编过**：对比该 draw 两侧的 blend / colour mask / count（NVN 从 index.txt 取，MLN 从 dlog 的 `be=` `wm=` 取）是否一致。
+5. 回单结论：「断在哪一步」= ① draw 没发 ② shader 没编过 ③ 编过但输出空/被剔 ④ 画了但看不到（深度/blend/cb 错）。
 
-- 在 NVN 新位置帧上做 `passdbg_cli.py req_next` → `pull <outdir>` 拿 `f<N>_index.txt`（同 7-2 的方法）。统计：pass 数 / draw 数 / 不同 fs key 数 / 不同 vs key 数。
-- 与 **7-2 的旧表**（`log\HY41F-7-2-pairs.txt`，204 个 fs key；或第七期回单 7-2 附表）对照：
-  - 列「**新增 fs key**」表：`fs key | 配的 vs | draw 数 | pass 号范围 | n 分布 | 旧表有没有`（按 draw 数降序）；
-  - 列「旧表有、新场景没出现」的数量即可（不用全列）；
-  - 关联 GLSL：新 fs 的 GLSL 可以用设备 `files/build/glsl/` 里 MLN 的 8-hex dump（b147 跑过 MLN，有 key 名）帮忙看它是谁（颜色/采样/常数）。
-- 可以顺手把新场景的 pass 结构（各 pass 的分辨率/附件数/角色，如 p08 主几何 MRT6、G5 合成…）简述一下，和旧 f13307 的 pass 布局对照差异。
+## HY41F-9-2【P0】正面脸 `a9d55e44`：MLN 上差在哪、坏在哪一层
 
-## HY41F-9-3【P0】新 key 的「效果」记录（NVN 逐 key skipfs，补台账）
+背景：用户「转过去看林克的正面还不正常，脸的 shader 估计是之前没弄」；NVN 上 `a9d55e44` = 脸（vs f65d0f66, n=3696, 1 draw）。
 
-- 对 9-2 的**新增 fs key**（若 >64 个，按 draws 降序分批，每批 ≤64 键）在 NVN 新位置单会话逐 key/逐批 `skipfs` → 等 4–5 s → `shot` → `skipfs ""` → 等 3 s → 下一个。
-- 每个 key 回单一行：`fs key | 停后画面缺了什么 / 变成什么（哪个物体、哪片特效、有没有颜色/阴影变化）| 有没有可见变化`。
-- 没可见变化的写「无可见变化」，但**别省略**（以后有用）。
-- 把「有可见变化」的做成局部紧裁对比图（base | skip | diff），名字 `HY41F-9-3-<fs8>.png`；全量统计表 `HY41F-9-3-skip-stats.txt`（含每键 mad / >20 占比，可用整窗或紧裁窗）。
-- 有特别清楚的功能对应（如"这是树的叶子""这是水面""这是某某光照"）就记到 `doc\pass与shader功能记录.md` 的台账（追加式）。
+1. **转到正面**：用 `nx2m.ps1 input` 转镜头/走位，让林克正面朝镜头（小步多次试，拍图确认）。
+2. 同角度 **NVN** 与 **MLN(b147)** 各 `shot`；给林克头部紧裁框坐标 + 两张紧裁对图；描述差在哪（全黑 / 没纹理 / 错色 / 错位 / 透明…）。
+3. 该帧两边 `req_next` + `pull` 拿 index：确认 a9d55e44（f65d0f66, 3696）在 MLN dlog 里有（`LARECOMP_MLN_DLOGALL=1800-3200:2:4000`，grep `fk=a9d55e44`）。
+4. MLN dump `a9d55e44_fs.glsl`、`f65d0f66_vs.glsl`（`LARECOMP_MLN_SAVE_GLSL=1`），与 NVN 金样对比（字节数 / switch / structured）。
+5. **层定位**：MLN 用 `passdbg_cli.py req_next` + `pullpng` 拿该帧主几何 pass 的 per-pass PNG（`passdump/f<N>/p<id>.png`，pass id 看该帧 index），看 G-buffer 层脸这块是否已不对；NVN 侧用 skipfs 隔离或整图紧裁对照。结论写：**G-buffer 层就错** 还是 **后面 p58 光照/合成层才错**。
 
-## HY41F-9-4【P1】实体 shader 逐层对比（NVN vs MLN，同一帧）
+## HY41F-9-3【P2】新位置 vs 7-2 旧表的「新增 fs key」+ 逐 key 效果（补缺，低优先）
 
-用户原话：「对于实体 shader 可以逐层对比」。把「层」理解为下面两条，能做到哪条做哪条，做不了写清原因：
+- `req_next` → `pull` 拿新位置 index（NVN），与 `log\HY41F-7-2-pairs.txt`（204 fs key）对照：列新增 fs key 表（vs、draw 数、pass 号、n 分布）。
+- 对新增 key 里**不是** p22 林克那 11 个的，在 NVN 上 `skipfs`（≤64 键/批）记效果，有可见变化的做紧裁对比图；无变化也照写。用户已做 pass 级表（§24.1），不用重复。
 
-**(a) pass 层 / 图像层**
-- MLN 有 per-pass PNG：`passdbg_cli.py req_next` + `pullpng`（或 `pull` 后看 `passdump/f<N>/p<id>.png`，pass id 和 index.txt 一致）。
-- NVN 侧没有现成的 per-pass PNG：可用 **skipfs 隔离法**（停掉后面的层，只看某一层的贡献）或直接拿 7-2 的 pass 定义对。
-- 目标：找出「**第一个不一致的层**」——例如 p08 G-buffer（实体着色）就不同，还是 p08 一致、G5 光照合成层才不同。给出对应层的两张图（NVN 金样对应层 / MLN p<id>.png）与 diff。
+## HY41F-9-4【P1】实体逐层对比（pass 层 + draw 层）
 
-**(b) 实体 draw 层（S_geom / p08 G-buffer 的 MRT）**
-- 从新场景 index 里取 p08 的实体 draw（vs,fs,n,pass）和 MLN dlog（`LARECOMP_MLN_DLOGVK=1` 之类，若能用）对照：**同一实体 draw 两侧的 vs/fs key、n、属性、cb 是否一致**；
-- 若 MLN 的 per-pass PNG 能拿到 p08 的 p<id>.png，可与 NVN 的 p08 层图像做对比（若 NVN 没图则说明用 skipfs 替代的结果）。
-- 回单给一张「层 → NVN vs MLN 一致/不一致」的表 + 第一个不一致点的判断。
+- **(a) pass 层**：MLN per-pass PNG（`req_next` + `pullpng` / `passdump/f<N>/p<id>.png`）逐层 vs NVN（skipfs 隔离法），找「第一个不一致的层」。
+- **(b) draw 层**：同帧取 p22（主几何）的实体 draw，比两侧的 vs/fs key、n、属性、cb 是否一致（NVN index.txt vs MLN dlog `dll` 行）。
+- 回单给「层 → NVN vs MLN 一致/不一致」表 + 第一个不一致点判断。
 
-## HY41F-9-5【P1·可选】两个遗留（新位置能看到就采）
+## HY41F-9-5【P2】`af04e183`（vs 68a3fa64×2, 144+576）是什么
 
-- **树杈（武器）**：NVN 上属 fs `fb806e57`（4 笔蒙皮 draw：`ba59e0d6`×3 n=1584 + `0beaa31d`×1 n=768，p08 #405–408）。新位置如果林克背着武器/盾：拍 MLN 与 NVN 同角度紧裁，看 MLN 缺不缺；并用 skipfs `fb806e57`（NVN）确认它在新场景是不是还是那个东西。
-- **正面脸**：转视角对着林克正面（或新位置林克本身面向镜头），拍 NVN vs MLN 紧裁对比，记下差在哪（脸黑/纹理错/眼睛…），作为下一轮定位脸的 shader 的线索。
+用户当前看不出效果（怀疑没装备）。若换装备/切视角能触发再说，否则记「当前场景不可见」。
 
 ---
 
 ## 交付
 
-- 回单 `doc\HY41任务回单\HY41F-第九期结果回单.md`：9-1 基线+差异清单、9-2 新增 key 表、9-3 每 key 效果表、9-4 逐层对比表、9-5（做了的话）。
+- 回单 `doc\HY41任务回单\HY41F-第九期结果回单.md`：9-1（dlog / GLSL / 结论）、9-2（紧裁图 / 层定位）、9-3/9-4/9-5（做了的）。
 - 证据目录 `log\HY41F-evidence-20261226-<编号>-<代号>\`（`HY41F-` 前缀）。
-- 收尾：`skipfs ""` 清干净 → `nx2m.ps1 stop`（**不要锁屏**，设备保持解锁）。
-- 9-1 和 9-2 有结论就可以先回中间结论。
+- 收尾：`skipfs ""` → `nx2m.ps1 stop`（**不锁屏**）。
+- 9-1 / 9-2 任一有结论就先回中间结论。
