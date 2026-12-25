@@ -118,6 +118,21 @@ static void dlog_format(char *o, size_t n, uint32_t idx, const MlnLowerDraw *d, 
     for (uint32_t i = 0; i < k->attrib_count && i < 8 && (size_t)w < n; i++)
         w += snprintf(o + w, n - (size_t)w, "%s%x@%d", i ? "," : "", k->attrib_format[i], k->attrib_offset[i]);
     if (w < 0 || (size_t)w >= n) return;
+    {   // b129: vs/fs key8 (same FNV as LARECOMP_MLN_GLSLDBG / DUMPFS) + the draw's cb6 bind (addr/size)
+        uint32_t vk8 = 0, fk8 = 0;
+        const MlnProgram *pr = st->program;
+        if (pr) {
+            for (int i = 0; i < MLN_MAX_SHADER_STAGES; i++) {
+                if (!(pr->stage_mask & (1u << i)) || !pr->stages[i].code_addr) continue;
+                if (pr->stages[i].stage == 0) vk8 = (uint32_t)(passdbg_key(pr->stages[i].code_addr) >> 32);
+                else if (pr->stages[i].stage == 1) fk8 = (uint32_t)(passdbg_key(pr->stages[i].code_addr) >> 32);
+            }
+        }
+        const MlnLowerBufBind *b6 = &st->uni[0][3];
+        w += snprintf(o + w, n - (size_t)w, " vk=%08x fk=%08x cb6=%llx/%u", vk8, fk8, (unsigned long long)(b6->valid ? b6->addr : 0),
+                      b6->valid ? b6->size : 0);
+    }
+    if (w < 0 || (size_t)w >= n) return;
     w += snprintf(o + w, n - (size_t)w, " vb0=%llx/%u/%u vp=%d,%d,%d,%d sc=%d,%d,%d,%d P=%ux%u cm=%x",
         (unsigned long long)st->vb[0].addr, st->vb[0].size, st->vb[0].stride,
         (int)st->vp_x, (int)st->vp_y, (int)st->vp_w, (int)st->vp_h, st->sc_x, st->sc_y, st->sc_w, st->sc_h,
@@ -139,24 +154,36 @@ static void dlog_format(char *o, size_t n, uint32_t idx, const MlnLowerDraw *d, 
 //   For submissions whose draw count lies in [min,max] (e.g. 200-230 = the save screen's 211), log every draw (up to
 //   <maxdraws>, default 256) for up to <submits> such submissions.  The seq-based paths above never fire on the MLN
 //   path (submit_seq only advances in legacy exec.c), so this one filters by draw count instead.
-static char g_la_buf[160 * 1024];
+static char g_la_buf[4096 * 1024];
 static size_t g_la_len;
 static uint32_t g_la_draws;
 static int g_la_min = -2, g_la_max, g_la_left, g_la_maxd;
+static char g_la_vk[32];  // b130: LARECOMP_MLN_DLOGVK=<vk8>: only dump submissions whose buffered draws contain "vk=<vk8>"
 static void la_init(void) {
     g_la_min = -1; g_la_max = 0; g_la_left = 0; g_la_maxd = 256;
+    g_la_vk[0] = 0;
     const char *e = getenv("LARECOMP_MLN_DLOGALL");
     if (!e || !*e) return;
     int mn = 0, mx = 0, lf = 1, md = 256;
     if (sscanf(e, "%d-%d:%d:%d", &mn, &mx, &lf, &md) < 2) return;
     g_la_min = mn; g_la_max = mx; g_la_left = lf; g_la_maxd = md;
+    const char *vk = getenv("LARECOMP_MLN_DLOGVK");
+    if (vk && *vk) snprintf(g_la_vk, sizeof g_la_vk, "vk=%s", vk);
 }
 static void la_submit_begin(void) { if (g_la_min == -2) la_init(); g_la_len = 0; g_la_draws = 0; }
 static void la_submit_end(void) {
     if (g_la_min < 0 || g_la_left <= 0) return;
-    if ((int)g_la_draws >= g_la_min && (int)g_la_draws <= g_la_max) {
+    if ((int)g_la_draws >= g_la_min && (int)g_la_draws <= g_la_max && (!g_la_vk[0] || (g_la_len && strstr(g_la_buf, g_la_vk)))) {
         g_la_left--;
-        LOG("[mln] dllall draws=%u\n%s", g_la_draws, g_la_buf);
+        LOG("[mln] dllall draws=%u len=%u\n", g_la_draws, (unsigned)g_la_len);
+        char *p = g_la_buf, *end = g_la_buf + g_la_len;
+        while (p < end) {
+            char *nl = memchr(p, '\n', (size_t)(end - p));
+            if (!nl) break;
+            *nl = 0;
+            LOG("[mln] dll %s\n", p);
+            p = nl + 1;
+        }
         g_la_len = 0;
     }
 }
@@ -297,11 +324,14 @@ static void span_invalidate(uint64_t dst, uint32_t size) {
     }
 }
 
+static int g_span_nocache = -1;  // b131: LARECOMP_MLN_NOSPAN=1 -> never reuse a snapshot (fresh copy every call)
 static VkSpan span_copy(uint64_t addr, uint32_t size, uint32_t align) {
     if (!addr) return (VkSpan){0};
     if (!size) size = 16;
     if (size > (48u << 20)) size = 48u << 20;
     span_sync_seq();
+    if (g_span_nocache < 0) { const char *e = getenv("LARECOMP_MLN_NOSPAN"); g_span_nocache = e && *e && atoi(e) != 0; }
+    if (g_span_nocache) { g_span_new++; return vk_transient_copy((const void *)(uintptr_t)addr, size, align); }
     uint32_t h = (uint32_t)(((addr >> 4) ^ ((uint64_t)size * 2654435761u)) * 2654435761u) & (SPAN_SLOTS - 1);
     for (uint32_t i = 0; i < 24; i++) {
         MlnSpanEnt *e = &g_span[(h + i) & (SPAN_SLOTS - 1)];

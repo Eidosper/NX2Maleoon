@@ -66,6 +66,9 @@ static struct {
     int nskip;
     uint64_t skip_val[PD_MAX_SKIP];
     uint8_t skip_len[PD_MAX_SKIP];
+    int nonly;                     // b133: <base>/onlyfs - keep-list: when set, skip every fs NOT matching an entry
+    uint64_t only_val[PD_MAX_SKIP];
+    uint8_t only_len[PD_MAX_SKIP];
     int natt;
     uint64_t att_val[PD_MAX_ATTCTL];
     uint8_t att_len[PD_MAX_ATTCTL];
@@ -161,6 +164,16 @@ static void pd_reload_lists(void) {
         g.nskip = pd_parse_prefixes(buf, g.skip_val, g.skip_len, PD_MAX_SKIP);
     }
 
+    snprintf(path, sizeof path, "%s/onlyfs", base);  // b133: keep-list (draw only fs keys matching an entry)
+    g.nonly = 0;
+    f = fopen(path, "rb");
+    if (f) {
+        size_t n = fread(buf, 1, sizeof buf - 1, f);
+        fclose(f);
+        buf[n] = 0;
+        g.nonly = pd_parse_prefixes(buf, g.only_val, g.only_len, PD_MAX_SKIP);
+    }
+
     snprintf(path, sizeof path, "%s/attctl", base);
     g.natt = 0;
     f = fopen(path, "rb");
@@ -204,7 +217,7 @@ static void pd_reload_lists(void) {
 
 bool passdbg_watch(void) {
     pd_reload_lists();
-    return g.armed_for != 0 || g.nskip > 0 || g.natt > 0;
+    return g.armed_for != 0 || g.nskip > 0 || g.nonly > 0 || g.natt > 0;
 }
 
 bool passdbg_armed(void) { return g.armed_for != 0; }
@@ -215,6 +228,11 @@ bool passdbg_skip_fs(uint64_t fs_key) {
     pd_reload_lists();
     for (int i = 0; i < g.nskip; i++)
         if (pd_prefix_match(g.skip_val[i], g.skip_len[i], fs_key)) return true;
+    if (g.nonly) {  // b133 onlyfs: keep-list -> anything not listed is skipped
+        for (int i = 0; i < g.nonly; i++)
+            if (pd_prefix_match(g.only_val[i], g.only_len[i], fs_key)) return false;
+        return true;
+    }
     return false;
 }
 

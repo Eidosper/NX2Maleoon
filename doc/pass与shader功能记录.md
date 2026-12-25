@@ -423,4 +423,58 @@ dump `f7809` = **165 passes / 339 draws / 21 个 fs key**（对比 HUD `f13307` 
 - 0109：MLN passdump **p022 的 c0 已含 fan 平色扇面** → fan 在 p22 内产生（几何覆盖面）。
 - 0108/0110：NVN 与 MLN 状态/RT/VP/SC/blend 一致；cb3 前 16B 逐位一致；cb6 672B 内容不同（NVN 14 骨互异 vs MLN 14 骨几乎同一；687 的 112 骨两侧正常）。
 - MLN 诊断入口：`LARECOMP_MLN_DUMPFS=1ad85f81` + `_FROM=<frame>` dump 状态；`LARECOMP_MLN_GLSLDBG=stage:key8:mode[,…]` 改 GLSL；`LARECOMP_MLN_DLOGALL=<min>-<max>:<n>:<maxdraws>` 全 draw 状态日志。
+- `skipfs`/`attctl` 热生效，调试二分时**不要退出 app**（单会话切换 + 等 5 s 稳定再截图，详见 `doc\调试指南.md` §5「skipfs/attctl 调试纪律」）；0112 的细束定位即按此执行。
 证据：`log\HY41F-evidence-20261225-0106..0109-*`、`log\HY41F-5-3-nvn.txt`、`log\_b125_df3_blocks.txt`、`log\b125_glsl\`。
+
+## 20. 第六期 b127 全量 dump / 细束定位 / NVN cb6·cb5 对照（实验 0111–0113）
+
+- **0111（6-1）**：b127 `LARECOMP_MLN_DF_FULL=65536` 生效，HUD 帧 `dfsk #` 6 次命中（3×2016 / 3×8850），全量 IB（4048B）、vb0/1/2（3680/5520/3680B）、cb6（672/5328B）、cb7 624B 与 5 个新块（`uni1_4(cb7)`、`uni0_2(cb5)`、`uni1_2(cb5)`、`uni1_3(cb6)`、`uni0_0(cb3)`）齐全无截断 → 供 CPU 按 `0beaa31d` VS 语义重算 2016 顶点。
+- **0112（6-2）**：跳 `1ad85f81` 后残留的右上细束为**多笔叠加**，不是单一 fs；A1 十键（含同 VS `0beaa31d` 的 #691 `f8c41dd8` ic=1812、#710 `fb806e57` ic=768）去掉黄棕主体；最后必要单笔 **draw #689（p22 local#358, vs `f65d0f66`, fs `a9d55e44`, ic=3696）**，与 `1ad85f81`+A1 共 16 key 构成最小闭合停绘集合。
+- **0113（6-3/6-4）**：NVN cb6 672B 帧内 13 块互异、1800→1805 162/162 全变（max_diff=1833）→ 排除「时刻差」，MLN「14 骨全同」为实锤数据差异；NVN `PROBE=1` dispatch 14–16/帧与 MLN 同量级。NVN cb5 256B 与 MLN `uni0_2(cb5)` 624B 的前 256B 数值完全一致 → 同一常量 bank、绑定长度差，非编号映射差。
+- 证据：`log\HY41F-evidence-20261225-0111-mln-6-1-dffull\`、`…-0112-mln-6-2-beam\`、`…-0113-nvn-6-3-cb6\`；回单 `doc\HY41任务回单\HY41F-第六期结果回单.md`。
+
+## 21. G-buffer 槽位语义（旧项目紫毫 / NVN 侧资料，2026-12-26 查阅）
+
+> 来源：`D:\NX2Harmony\doc-botw\BOTWRecomp鸿蒙G-buffer优化资料整理-2026-12-22.md`、`…\doc-botw\紫毫后端\旷野之息第二后端-紫毫后端-G-buffer分析与优化方案-2026-12-22.md`、`…\紫毫后端\G-buffer热点Shader离线归因-2026-12-23.md`、`…\紫毫后端\旷野之息第二后端-紫毫后端-Step1真实帧分析-2026-12-22.md`、`…\基于totk的botw移植\光照研究\01~06`、`…\基于totk的botw移植\BOTW架构学习\08-着色器与BOTW渲染管线案例.md`。
+> ⚠ 这些全部是**旧项目紫毫后端（NVN→Vulkan，旧 NX2Harmony）的 NVN 侧实测/dump**；hash 是 gpuprof 16-hex 体系，与 passdbg FNV 8-hex key 对不上属正常（两边哈希的采样起点偏移/长度不一样，同一个 shader 也算出不同 hash）→ **不能靠 key 去旧 dump 里找对应 shader，要按内容/指令特征匹配**。旧 47 个 GLSL 样本里按内容搜 `0x3d50d0d1` 也未命中，但那只是 top-N 抽样，不能据此断言旧项目没有对应 shader。**只能当 BOTW 的 G-buffer 语义参考，不是 MLN 行为的证据。**
+
+### 槽位与格式（6 色主批次；gpuprof 标 1600×900 是 guest 逻辑尺寸，1080p 档实渲 1920×1080）
+
+| 槽 | 格式 | 内容 |
+|---|---|---|
+| color0 | RGBA8_UNORM（fmt 37） | 材质 ID / 材质分类：**R 通道 = material ID**（`t_mat.r*255`）；已证实水面=22 |
+| color1 | RGBA8_SRGB（fmt 43） | albedo |
+| color3 | RGBA8_UNORM（fmt 37） | 世界空间法线 `n*2−1` |
+| color5 | B10G11R11_UFLOAT（fmt 122） | HDR 附加材质通道（语义待细查） |
+| depth | D32F（fmt 126） | 深度 |
+| 槽 2 / 4 | NO VIEW | 槽 1 / 3 的别名槽（同一图像两槽；NVN 路 `exec.c` 的 `pass_dup_null` 置空） |
+
+- 8 色 pass（242 draws）：写 c0,c1,c3 + c7（fs `fd051f…`）或 c5（`50fc37…`），含 R32_FLOAT(100)；半分辨率 6 色 800×450；另有 64×64 / depth-only 等小类。
+- 对齐：旧 1080p 6 色主批次 **2049 draws / 25 pass**（帧 3400）↔ 我们 MLN HUD 世界帧 dlog 的 `nc=6 dw=1` 桶 **2026 笔**（前 2600 笔统计）→ 同一套结构。
+- 光照是**采样纹理读 G-buffer**（Step1 §4.3：29 组 input-attachment 全 none，不是 subpassLoad）；`p090`（HDR）才是延迟光照/大气合成（9 全屏 draw、EQUAL）。
+- G-buffer 被 `split_long_pass` 切片：同套目标被十几个 pass 反复绘制（地形/植被/角色/decal 分批），每切片 store+reload 整套（1080p 一套 41.47 MB）。
+
+### 对上我们的 shader
+
+- **fs `1ad85f81`（draw 686/687）写 c0/c1/c3 = 标准 6 色 G-buffer 材质 shader**（「只画图」，不是光照）。
+- `c0 = (0x3d50d0d1 = 0.05098, cb7[35][2], 0, 0)` → 0.05098×255 = **13.0** → **686 的 material ID = 13**（旧资料只证实水面=22，其余枚举未整理）。
+- `c3` = 法线编码、`c1` = albedo/粗糙度等 → 与旧资料「c1 albedo / c3 法线」一致。
+
+### 旧项目在 G-buffer 上踩过的坑（→ MLN 侧待对照项，均未验证 MLN）
+
+| 坑 | 旧项目结论 | MLN 侧状态（2026-12-26 仅代码搜过） |
+|---|---|---|
+| 重复 MRT 槽（c1==c2、c3==c4，同图两槽） | BOTWRecompAndroid「林克剪影、只剩雾」；NVN 路 `exec.c` `pass_dup_null` 按 draw 写掩码保留槽 | `mln_vk.c` 没搜到对应逻辑 → 待查 MLN 遇到同图双槽怎么绑/怎么写回 |
+| G-buffer feedback loop（decal 读自己正在写的 G-buffer） | feedback snapshot 12 次/帧、`LARECOMP_FEEDBACK_INPLACE` | mln 里没搜到 feedback/snapshot 处理 → 待查 |
+| 材质 ID UNORM8 `trunc` 偏 1 | BOTWRecompAndroid 修复项 | 待查 |
+| 1×1 小目标 GPU→CPU 回读 stale | 水黑 / 腿陷地（MacNativeGames #239） | 与 fan 无关，备查 |
+| G-buffer 切片 store+reload | 性能账（1080p 9 片 ≈663 MB/帧） | 性能，不影响对错 |
+
+## 22. 第七期「最小正确绘制」A/B 与 G5 合成链定位（实验 0122–0125）
+
+- **onlyfs 阻断（0122）**：b133 `onlyfs` 白名单在 **NVN 与 MLN 两侧均不生效**（NVN `onlyfs 1ad85f81` 前后 mad=2.19，仅 fan 噪声），需主 agent b134 插桩修复；7-3 跳过，其余改用 `skipfs`。
+- **NVN (vs,fs) 全量分类（0123）**：`f13307_index.txt` 97p/4821d/**204 fs** → S_geom 105 keys/4139d（p08/10 主几何 + p12–16 阴影）、S_fx 84/602（细分 `fx_g5a` p37–55 = 35/535、`fx_g5b` p56–59 = 16/67、`fx_g4` p17–36 = 11/33、`S_fx_blur` p00–07+p60–81 = 22/67）、S_2d 14/77、未知 3/7。**`1ad85f81` 属 S_geom（p08 写 G-buffer 的物体着色，非光照 pass）**；全表见回单 7-2 附表与 `log\HY41F-7-2-pairs.txt`。
+- **NVN 最小可读金样（0123）**：`MIN = skipfs(fx_g4 ∪ fx_g5b ∪ fx_blur ∪ S_2d)` = 63 键，保留 S_geom + `fx_g5a` 必要光照合成；停 `S_fx_light` 或 `fx_g5a` 则 3D 全黑只剩洞口剪影；停 `S_geom_shadow` 上半屏灰白噪点（阴影 depth 依赖）。
+- **MLN A/B 与首个不一致组（0124–0125）**：同参数 `MIN` 下 NVN/MLN **mad=85.04 / 92.98% >20**（MLN 满屏黄绿噪点 + 大 fan）；停整组 `S_fx_light` 62 键后两侧收敛到 **mad=5.24 / 8.34%**；继续二分定位 `fx_g5a`（p37–55, 35 键）为首个不一致组，其 18 键子集 `halfA` 停绘即令 MLN 消噪收敛（mean 106.5→8.9）；单 key 影响最大为 **`0f68c27d`**（p43 800x450 6-MRT, 3 draws）与 **`966dae9a`**（p52 1600x900, 3 draws）。另注 b133 MLN 基线存在间歇性黄噪点（0124 mean 106.5 vs 0125 mean 46.5）。
+- 结论：用户「fan 像光照」的观感对应 **G5 合成链处理 686 的 G-buffer 时放大/误读**，而非 686 本身是光照 pass；主 agent 优先沿「686 G-buffer → p43/p52 合成」核对 MLN 的 RT/blend/纹理采样。
+- 证据：`log\HY41F-evidence-20261226-0122..0125-*`；回单 `doc\HY41任务回单\HY41F-第七期结果回单.md`。

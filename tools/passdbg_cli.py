@@ -10,6 +10,7 @@
   req_next              写 passdump_req=next：下一帧 dump（= GUI「抓一帧 dump (下一帧)」）
   req <frame>           写 passdump_req=<N>：在指定帧 dump
   skipfs <csv>|""       写 skipfs：命中的 fs key 前缀的 draw 直接停绘（"" 清除）
+  onlyfs <csv>|""       写 onlyfs：白名单——只画命中的 fs key 前缀，其余全部停绘（"" 清除）
   attctl <csv>|""       写 attctl：prefix:mask（bit0=c0…）该 fs 管线 colorWriteMask 清零（"" 清除）
   status                读 botw-native.log 里的 passdump 行
   pull <outdir>         拉 botw-native.log 里最新一次 passdump 的 f<N>/index.txt → <outdir>/f<N>_index.txt
@@ -178,6 +179,9 @@ def main():
     elif cmd == "skipfs":
         data = ",".join(x for x in (args[0] if args else "").split(",") if x).encode("ascii")
         print("skipfs", repr(data), h.send_bytes(data, "skipfs")[0])
+    elif cmd == "onlyfs":  # b133: keep-list - draw only these fs key prefixes, skip everything else ("" clears)
+        data = ",".join(x for x in (args[0] if args else "").split(",") if x).encode("ascii")
+        print("onlyfs", repr(data), h.send_bytes(data, "onlyfs")[0])
     elif cmd == "attctl":
         data = ",".join(x for x in (args[0] if args else "").split(",") if x).encode("ascii")
         print("attctl", repr(data), h.send_bytes(data, "attctl")[0])
