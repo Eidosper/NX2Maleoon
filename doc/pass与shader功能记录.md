@@ -233,3 +233,22 @@ dump `f17672` = **78 passes / 786 draws / 52 个 fs key**（相对标题页 8 ke
 4. `90b79e85`：**画面冻结在上一帧**（mad=0.83，仅计数变化）→ 最终合成 blit。
 5. `6ab0603d`：柔化叠加减弱（mad=1.09），精确图形待复测。
 6. 8 个菜单新 key（`7dec6d7d / b38c69ee / 95c8f6c3 / 690951bd / bbada1e2 / 02d13d37 / 9b989759 / c9463038`）单独 skipfs 的 mad=0.7–1.6，肉眼无稳定可辨变化 → 装饰微层，具体作用**待复测**；证据 `HY41F-pause-<key>-before/after.jpeg`、`HY41F-T4-pause-compare-a/b.png`。
+
+## 14. present 阶段（最后一个 2D pass 之后）与「整帧偏暗偏灰」根因（实验 0089–0092，b122）
+
+**pass 序号之外的阶段**：`p96 / p86 → 最终合成（fs 90b79e85）写 1920x1080 显示纹理 → mlnVkPresent → vk_mln_present_image → vk_frame_end → 交换链`。这一段不在 passdump 里（pass 调试工具只能看到 `90b79e85` 为止）。
+
+| 步骤 | 谁做 | 做了什么 | 备注 |
+|---|---|---|---|
+| 1 | `vk_mln_present_image`（device.c） | `vk_frame_begin(black)` → letterbox viewport → 把 1920x1080 显示纹理画进 2560x1517 的窗口中间图 → `vk_frame_end(NULL)` | MLN 专用路径 |
+| 2 | `vk_frame_end` prerot 分支（device.c） | 开 HDR compose（HDR Vivid，`[hdr] compose pass enabled`）时把窗口中间图 `vk_present_rotate(mode=0)` **编码成 BT.2020+PQ** 写交换链 | legacy NVN 路径也只在此处编码一次 |
+| 3 | `vk_present_rotate` / `vk_present_draw`（exec.c） | fs 是 stage 后的 `present.frag`：`pv[2] > 0.5` 时 `srgb_to_lin → BT.2020 → PQ`，`pv[2] = 0` 时只做 blit | `vk_present_draw`（legacy）= 纯拷贝；`vk_present_rotate` 在 `ohos_hdr_should_encode()` 时填 `pv[2]=1` |
+
+**b122 之前的 bug**：`vk_mln_present_image` 在步骤 1 里调的是 `vk_present_rotate`（`pv[2]=1`，已经编码过一次 PQ），步骤 2 的 `vk_frame_end` 又把 PQ 码值当 sRGB 再编码一次 → **MLN 在 HDR Vivid 下整帧两次 PQ 编码**，表现为整个画面偏暗发灰、色彩被压低（标题页/读档/HUD/暂停菜单全部中招，用户从早期就反馈的「偏灰、色彩偏低」就是它）。同时 `vk_present_rotate` 用 `vk_default_sampler(false)`（nearest）放大，legacy `vk_present_draw` 用 `vk_default_sampler(true)`（bilinear），放大后的边缘也不同。
+
+**证据**：同一帧 `f10272` 的 p125/p131 逐 pass PNG 里 HUD 图标是饱和亮色（红心 `(255,0,0)`、图标 `(255,254,228)`），但同刻屏幕截图整个游戏窗口最大亮度只有 ~130/255；NVN 基准窗口最大 ~236。日志 `[hdr] swapchain ... active=VIVID white=203`、`[hdr] compose pass enabled (identity, no rotation)` 证明 HDR Vivid 开着。修复后（`vk_present_image_copy`，`pv[2]=0`、bilinear、同 letterbox viewport，HDR 转换只留给 `vk_frame_end` 做一次）窗口亮度最大 249 / p99 229，与 NVN（247 / 229）一致。
+
+**MLN 逐 pass 对照结论（用于排查其它 2D 问题）**：
+- 游戏内 HUD：MLN `f2413` 2D 尾段 p116–p131 与 NVN `f13307` p82–p96 的 fs 序列 / draws 数一致；`f10272` 亦然。HUD 2D 层在 MLN 上**画得对**。
+- 暂停菜单：MLN `f3077`（87 passes / 786 draws）vs NVN `f17672`（78 passes / 786 draws）：draws 总数与 fs 序列完全一致（MLN 只是把 NVN 同一 pass 里不同附件组的 draw 拆成多个 pass，多出 9 个 0-draw/拆分 pass，属记录粒度差异）。`28d0b545` 文字、`10e88719` 图标、`d4fa32da` 压暗遮罩等在 MLN 逐 pass PNG 里都可见。
+- 暂停菜单背景：NVN 的「模糊场景」来自 p10–p26 降采样/升采样链（`134b2ad2 / adf7acdf / 11eb9273 / 17bf3bff / 76d0ca92 / c602d85d`，960x540→480x272→240x136→120x68→60x34→30x17→回采样），MLN 有同样的链和同样的 fs；它的输入是 3D 场景输出（ser3 vk122，nvnfmt 0x3f）。MLN 当前 3D 画面本身是花屏垃圾，所以模糊链输出/背景也是垃圾——**属 3D 渲染工程，不是 2D 层丢失**。

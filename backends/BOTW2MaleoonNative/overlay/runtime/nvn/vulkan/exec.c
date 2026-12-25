@@ -14883,6 +14883,29 @@ void vk_present_draw(VkCommandBuffer cb, TexBackend *b, float vx, float vy, floa
     vkCmdSetViewport(cb, 0, 1, &full);
 }
 
+// MLN present (device.c vk_mln_present_image): the game image into the window image (the viewport is set by the
+// caller: the aspect-fitted, centred box), a plain SDR copy like vk_present_draw with pv[2] = 0.
+// b122: NOT vk_present_rotate - with the HDR compose pass on (HDR Vivid), vk_frame_end's pre-rotation pass
+// (vk_present_rotate, below) converts the whole window image once (sRGB/BT.709 -> BT.2020 + PQ), as in the legacy
+// path. Converting here too PQ-encoded the PQ values again: the whole MLN frame came out dark and grey.
+void vk_present_image_copy(VkCommandBuffer cb, VkImageView src) {
+    VkPipeline p = present_pipeline_fs(g_vk.sc_format, "present.frag");
+    if (!p || !vk_rendering_active()) return;
+    VkDescriptorSet ds = vk_alloc_set(present_set_layout);
+    VkDescriptorImageInfo ii = {vk_default_sampler(true), src, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkWriteDescriptorSet w = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = 0, .descriptorCount = 1,
+                              .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii};
+    vkUpdateDescriptorSets(g_vk.dev, 1, &w, 0, NULL);
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, present_layout, 0, 1, &ds, 0, NULL);
+    float pv[12] = {0, 0, 0, 0, 0, 0, 1, 1, 0, 1, 1, 0.60f};
+    vkCmdPushConstants(cb, present_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 48, pv);
+    ss_forget();
+    vkCmdDraw(cb, 3, 1, 0, 0);
+    VkViewport full = {0, 0, (float)g_vk.sc_extent.width, (float)g_vk.sc_extent.height, 0, 1};
+    vkCmdSetViewport(cb, 0, 1, &full);
+}
+
 // Pre-rotation (device.c vk_frame_end): the landscape window image src into the portrait window image whose rendering
 // is begun, turned a quarter (mode 1 / 2, present.vert), texel for texel.
 void vk_present_rotate(VkCommandBuffer cb, VkImageView src, int mode) {

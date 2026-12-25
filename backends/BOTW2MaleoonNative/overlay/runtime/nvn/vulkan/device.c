@@ -3500,8 +3500,9 @@ bool vk_mln_present_image(VkImage img, VkImageView view, int old_layout, int src
         VkViewport vp = {(float)((ew - vw) * 0.5), (float)((eh - vh) * 0.5), vw, vh, 0.0f, 1.0f};
         vkCmdSetViewport(cb, 0, 1, &vp);
     }
-    extern void vk_present_rotate(VkCommandBuffer cb, VkImageView src, int mode);
-    vk_present_rotate(cb, view, 0);
+    extern void vk_present_image_copy(VkCommandBuffer cb, VkImageView src);
+    // b122: plain SDR copy into the window image; the HDR conversion (compose pass) is done once by vk_frame_end.
+    vk_present_image_copy(cb, view);
     vk_frame_end(NULL);
     // MLN presents skip vk_present_now: count the frame here so renderer_present_count() (boot status on the loading
     // overlay, framepace, input, overlay FPS) advances just like a legacy present.
