@@ -2337,7 +2337,7 @@ void mlnVkPresent(uint64_t guest_tex_handle) {
         return;
     }
     // all MLN images live in GENERAL; device.c's vk_mln_present_image barriers GENERAL -> SHADER_READ_ONLY and blits
-    if (vk_mln_present_image(vt->img, vt->view, (int)VK_IMAGE_LAYOUT_GENERAL)) {
+    if (vk_mln_present_image(vt->img, vt->view, (int)VK_IMAGE_LAYOUT_GENERAL, (int)vt->w, (int)vt->h)) {
         g_presents++;
         ring_push(7, vt->w, vt->h, (uint64_t)g_frames, 0);
         extern uint64_t renderer_present_count(void);

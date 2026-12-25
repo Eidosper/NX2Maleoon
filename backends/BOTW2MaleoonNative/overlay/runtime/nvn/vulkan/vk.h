@@ -117,7 +117,7 @@ void vk_full_barrier(VkCommandBuffer cb);
 void vk_end_pass(void);
 void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra);  // submit + one more cb (present)
 // MLN present: compose one image (colour attachment layout on entry) into the swapchain image through the present shader
-bool vk_mln_present_image(VkImage img, VkImageView view, int old_layout);
+bool vk_mln_present_image(VkImage img, VkImageView view, int old_layout, int src_w, int src_h);
 
 // Transient GPU-visible memory that lives until the submission it was allocated for completes.
 typedef struct { VkBuffer buf; uint64_t off; void *ptr; } VkSpan;

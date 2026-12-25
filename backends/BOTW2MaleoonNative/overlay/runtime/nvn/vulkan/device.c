@@ -3485,12 +3485,21 @@ void vk_mln_count_frame(void) {
     if (vk_async_on()) __atomic_add_fetch(&g_game_frames, 1, __ATOMIC_RELAXED);
 #endif
 }
-bool vk_mln_present_image(VkImage img, VkImageView view, int old_layout) {
+bool vk_mln_present_image(VkImage img, VkImageView view, int old_layout, int src_w, int src_h) {
     if (!g_vk.dev || !g_vk.swapchain || !img || !view) return false;
     static const float black[4] = {0, 0, 0, 1};
     if (!vk_frame_begin(black)) return false;
     VkCommandBuffer cb = vk_cmd();
     image_barrier(cb, img, (VkImageLayout)old_layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    // b114: keep the image's aspect in the window: a fitted, centred rectangle with black bars (the legacy present's
+    // output_scale box). The old full-window triangle stretched 1920x1080 over e.g. 2560x1517 (0.94x vertical stretch).
+    if (src_w > 0 && src_h > 0) {
+        double ew = g_vk.sc_extent.width, eh = g_vk.sc_extent.height;
+        double fit = ew / src_w < eh / src_h ? ew / src_w : eh / src_h;
+        float vw = (float)(src_w * fit), vh = (float)(src_h * fit);
+        VkViewport vp = {(float)((ew - vw) * 0.5), (float)((eh - vh) * 0.5), vw, vh, 0.0f, 1.0f};
+        vkCmdSetViewport(cb, 0, 1, &vp);
+    }
     extern void vk_present_rotate(VkCommandBuffer cb, VkImageView src, int mode);
     vk_present_rotate(cb, view, 0);
     vk_frame_end(NULL);
@@ -3499,6 +3508,10 @@ bool vk_mln_present_image(VkImage img, VkImageView view, int old_layout) {
     __atomic_add_fetch(&total_frames, 1, __ATOMIC_RELAXED);
 #if defined(__ANDROID__) || defined(__OHOS__)
     if (vk_async_on()) __atomic_add_fetch(&g_game_frames, 1, __ATOMIC_RELAXED);
+    // b112: MLN presents skipped vk_present_now / backend_present's game half - input_frame (SDL gamepad/keyboard and
+    // LARECOMP_INPUT), vk_pace_frame and botw_ohos_tick never ran, so a real controller and the scripted input were both
+    // dead in MLN mode. (Called unconditionally: with vk_async_on() the legacy path calls it in backend_present.)
+    present_game_half();
 #endif
     return true;
 }
