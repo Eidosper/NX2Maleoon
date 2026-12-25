@@ -9,6 +9,7 @@
 #include "mln_shim.h"
 #include "../tegra.h"
 
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -30,6 +31,13 @@ static uint32_t g32(const uint8_t *p, int off) { uint32_t v; memcpy(&v, p + off,
 static int vblog_on(void) {  // b90: LARECOMP_MLN_VBLOG=1 — log every distinct vertex attrib/stream state the guest binds
     static int v = -1;
     if (v < 0) v = getenv("LARECOMP_MLN_VBLOG") ? 1 : 0;
+    return v;
+}
+// b116 (0069): LARECOMP_MLN_CMDLOG=1 — per-frame record/submit structure (which lists get called into which cb, with what
+// op counts) to tell a game-side double call from a shim snapshot duplication
+static int mln_cmdlog(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("LARECOMP_MLN_CMDLOG"); v = e && *e && strcmp(e, "0") != 0; }
     return v;
 }
 static uint64_t g64(const uint8_t *p, int off) { uint64_t v; memcpy(&v, p + off, 8); return v; }
@@ -590,8 +598,65 @@ static bool cb_registered(const MlnCmdBuffer *p) {
     }
     return false;
 }
+// b119: the game calls NVN from several threads — a recording thread keeps calling Begin/EndRecording while the
+// submit thread is inside nvnQueueSubmitCommands -> mlnVkLower.  Without a lock the recording thread evicted (and
+// freed) the very frozen list the submit thread was walking (SIGSEGV inside apply_op, mln_lower.c:331).
+// One recursive mutex serialises the command-buffer entry points (Begin/End/Call/Submit); recursive so a hook that
+// ever re-enters the shim on the same thread cannot deadlock.
+static pthread_mutex_t g_cmd_mu;
+static void cmd_mu_init(void) {
+    pthread_mutexattr_t a;
+    pthread_mutexattr_init(&a);
+    pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(&g_cmd_mu, &a);
+    pthread_mutexattr_destroy(&a);
+}
+void mlnShimCmdLock(void) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, cmd_mu_init);
+    pthread_mutex_lock(&g_cmd_mu);
+}
+void mlnShimCmdUnlock(void) { pthread_mutex_unlock(&g_cmd_mu); }
+
+// b117/b119 (0069): a list handle is per *recording*, not per command-buffer object.  BOTW re-records the same few
+// NVNcommandBuffer objects dozens of times per frame (Begin..End in a loop) and keeps every handle EndRecording
+// returned: with the handle being the object's MlnCmdBuffer*, an old handle resolved to whatever had last been
+// recorded into that object.  Observed in clog: a state-only list's handle had become the 80-draw scene list, so
+// frames drew the scene twice (and stale state everywhere else).
+// Each EndRecording now freezes the list into its own immutable copy; the ring bounds memory.  Measured handle
+// lifetime in b118 clog: p50 15 / p90 21 / p99 93 / max 286 EndRecording events -> 512 slots covers it.
+#define MLN_FROZEN_N 512
+static MlnCmdBuffer *g_frozen_holder[MLN_FROZEN_N], *g_frozen_list[MLN_FROZEN_N];
+static uint32_t g_frozen_next;
+static MlnCmdBuffer *frozen_owned(const MlnCmdBuffer *p) {
+    if (!p) return NULL;
+    for (uint32_t i = 0; i < MLN_FROZEN_N; i++)
+        if (g_frozen_list[i] == p || g_frozen_holder[i] == p) return (MlnCmdBuffer *)p;
+    return NULL;
+}
+static MlnCmdBuffer *frozen_add(MlnCmdBuffer *cb) {
+    MlnCmdBuffer *holder = mlnCmdBufferFreeze(cb);
+    if (!holder) return NULL;
+    uint32_t i = g_frozen_next++ % MLN_FROZEN_N;
+    if (g_frozen_holder[i]) {  // frees the whole clone tree (incl. nested CALLs)
+        if (mln_cmdlog())
+            LOG("[mln] clog frozen evict slot=%u hold=%p list=%p ops=%u\n", (unsigned)i, (void *)g_frozen_holder[i],
+                (void *)g_frozen_list[i], (unsigned)g_frozen_list[i]->op_count);
+        mlnCmdBufferDestroy(g_frozen_holder[i]);
+    }
+    g_frozen_holder[i] = holder;
+    g_frozen_list[i] = holder->sub_clones ? holder->sub_clones : holder;
+    if (mln_cmdlog())
+        LOG("[mln] clog frozen slot=%u hold=%p list=%p ops=%u clone=%u\n", (unsigned)i, (void *)holder,
+            (void *)g_frozen_list[i], (unsigned)g_frozen_list[i]->op_count, holder->sub_clones ? 1u : 0u);
+    return g_frozen_list[i];
+}
 MlnCmdBuffer *mlnShimResolveCmd(uint64_t h) {
     if (!h) return NULL;
+    {   // handle from EndRecording: a frozen list (per-recording content)
+        MlnCmdBuffer *fz = frozen_owned((const MlnCmdBuffer *)(uintptr_t)h);
+        if (fz) { g_cb_resolved++; return fz; }
+    }
     if (cb_registered((MlnCmdBuffer *)(uintptr_t)h)) { g_cb_resolved++; return (MlnCmdBuffer *)(uintptr_t)h; }
     // guest command-buffer object pointer route: only accept a cb that is one of ours (a garbage MshCmd* crashed here)
     if (h >= 0x10000 && h < 0x800000000ull) {
@@ -605,7 +670,7 @@ MlnCmdBuffer *mlnShimResolveCmd(uint64_t h) {
     return NULL;
 }
 
-bool mlnShimCmdRegistered(const MlnCmdBuffer *cb) { return cb_registered(cb); }
+bool mlnShimCmdRegistered(const MlnCmdBuffer *cb) { return cb_registered(cb) || frozen_owned(cb) != NULL; }
 
 MSHIM(nvnCommandBufferInitialize) {
     uint64_t g = SH_A(0);
@@ -650,15 +715,23 @@ MSHIM(nvnCommandBufferAddControlMemory) {
 }
 
 MSHIM(nvnCommandBufferBeginRecording) {
+    mlnShimCmdLock();
     MshCmd *m = sh_cmd(SH_A(0));
-    if (m) mlnCmdBufferBegin(m->cb);
+    if (m) { if (mln_cmdlog()) LOG("[mln] clog begin cb=%p\n", (void *)m->cb); mlnCmdBufferBegin(m->cb); }
+    mlnShimCmdUnlock();
 }
 
 MSHIM(nvnCommandBufferEndRecording) {
+    mlnShimCmdLock();
     MshCmd *m = sh_cmd(SH_A(0));
-    if (!m) { SH_RET(0); return; }
+    if (!m) { SH_RET(0); mlnShimCmdUnlock(); return; }
     mlnCmdBufferEnd(m->cb);
-    SH_RET((uint64_t)(uintptr_t)m->cb);  // opaque list handle (what CallCommands / QueueSubmitCommands receive)
+    MlnCmdBuffer *fz = frozen_add(m->cb);  // b117: seal the list (handle is per recording, not per cb object)
+    if (mln_cmdlog())
+        LOG("[mln] clog end cb=%p ops=%u draws=%u h=%p\n", (void *)m->cb, (unsigned)m->cb->op_count,
+            (unsigned)m->cb->draw_count, (void *)(fz ? fz : m->cb));
+    SH_RET((uint64_t)(uintptr_t)(fz ? fz : m->cb));  // opaque list handle (what CallCommands / QueueSubmitCommands receive)
+    mlnShimCmdUnlock();
 }
 
 // Report usage the way NVN does (and the legacy HLE does): when control memory is attached the recorded commands
@@ -687,17 +760,25 @@ MSHIM(nvnCommandBufferSetMemoryCallback) { MshCmd *m = sh_cmd(SH_A(0)); if (m) m
 MSHIM(nvnCommandBufferSetMemoryCallbackData) { MshCmd *m = sh_cmd(SH_A(0)); if (m) m->callback_data = SH_A(1); }
 
 MSHIM(nvnCommandBufferCallCommands) {
+    mlnShimCmdLock();
     MshCmd *m = sh_cmd(SH_A(0));
-    if (!m || !m->cb) return;
+    if (!m || !m->cb) { mlnShimCmdUnlock(); return; }
     uint32_t n = (uint32_t)SH_A(1);
     const uint64_t *h = (const uint64_t *)SH_AP(2);
-    if (!h) return;
+    if (!h) { mlnShimCmdUnlock(); return; }
+    if (mln_cmdlog())
+        LOG("[mln] clog call cb=%p n=%u h0=0x%llx%s\n", (void *)m->cb, (unsigned)n, (unsigned long long)(n ? h[0] : 0),
+            n > 1 ? " ..." : "");
     for (uint32_t i = 0; i < n; i++) {
         MlnCmdBuffer *sub = mlnShimResolveCmd(h[i]);
+        if (mln_cmdlog())
+            LOG("[mln] clog   call[%u] sub=%p ops=%u draws=%u\n", (unsigned)i, (void *)sub,
+                sub ? (unsigned)sub->op_count : 0u, sub ? (unsigned)sub->draw_count : 0u);
         if (!sub || sub == m->cb) continue;
         MlnCmdBuffer *snap = mlnCmdBufferTakeSnapshot(m->cb, sub);  // legacy copies the sub-list content at call time
         if (snap) mlnCmdCall(m->cb, snap);
     }
+    mlnShimCmdUnlock();
 }
 
 // ---- state binds (guest packed bytes -> MLN value blocks; the enum numbers are the same in NVN and Vulkan:

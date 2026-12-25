@@ -695,6 +695,15 @@ static MlnCmdBuffer *snap_clone(MlnCmdBuffer *owner, const MlnCmdBuffer *src, in
 
 MlnCmdBuffer *mlnCmdBufferTakeSnapshot(MlnCmdBuffer *owner, const MlnCmdBuffer *src) { return snap_clone(owner, src, 0); }
 
+// b116 (0069): freeze a recorded list at EndRecording.  Returns a fresh holder whose sub_clones is the clone tree of
+// `src` (walk with the first entry, destroy the holder with mlnCmdBufferDestroy: the whole tree hangs off it).
+MlnCmdBuffer *mlnCmdBufferFreeze(const MlnCmdBuffer *src) {
+    MlnCmdBuffer *holder = mlnCmdBufferCreate();
+    if (!holder) return NULL;
+    if (src && src->op_count && !snap_clone(holder, src, 0)) { mlnCmdBufferDestroy(holder); return NULL; }
+    return holder;
+}
+
 // Recording -> Finalize bake check without a GPU (LARECOMP_MLN_SELFTEST=1 at startup).
 int mlnCmdSelftest(void) {
     unsigned fail = 0;

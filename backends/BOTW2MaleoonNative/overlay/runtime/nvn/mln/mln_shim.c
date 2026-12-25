@@ -7,6 +7,8 @@
 #include <unistd.h>
 #include "mln_vk.h"
 MlnCmdBuffer *mlnShimResolveCmd(uint64_t h);  // (mln_shim_more.c)
+void mlnShimCmdLock(void);                     // (mln_shim_more.c, b119)
+void mlnShimCmdUnlock(void);
 uint64_t mlnShimWindowTexture(uint64_t win_guest, int idx);  // (defined below)
 
 #include <stdlib.h>
@@ -228,14 +230,27 @@ MSHIM(nvnQueueSubmitCommands) {
     const char *vke = getenv("LARECOMP_MLN_VK");
     if (!vke || !*vke || strcmp(vke, "0") == 0) return;
     if (mln_nolower()) return;
+    mlnShimCmdLock();  // b119: hold off the recording threads while the frozen lists are walked (they evict ring slots)
     uint32_t n = (uint32_t)SH_A(1);
     const uint64_t *h = (const uint64_t *)SH_AP(2);
-    if (!h) return;
+    if (!h) { mlnShimCmdUnlock(); return; }
+    {
+        static int clog = -1;
+        if (clog < 0) { const char *e = getenv("LARECOMP_MLN_CMDLOG"); clog = e && *e && strcmp(e, "0") != 0; }
+        if (clog) {
+            for (uint32_t i = 0; i < n; i++) {
+                MlnCmdBuffer *cb = mlnShimResolveCmd(h[i]);
+                LOG("[mln] clog qsub n=%u [%u] h=0x%llx cb=%p ops=%u draws=%u\n", (unsigned)n, (unsigned)i,
+                    (unsigned long long)h[i], (void *)cb, cb ? (unsigned)cb->op_count : 0u, cb ? (unsigned)cb->draw_count : 0u);
+            }
+        }
+    }
     for (uint32_t i = 0; i < n; i++) {
         MlnCmdBuffer *cb = mlnShimResolveCmd(h[i]);
         if (cb) mlnVkLower(cb);
     }
     mlnVkSubmitFrame();
+    mlnShimCmdUnlock();
 }
 MSHIM(nvnQueueFlush) { (void)c; }
 static uint64_t g_mln_sync_seq;

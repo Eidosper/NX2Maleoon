@@ -356,6 +356,9 @@ void mlnCmdClearTexture(MlnCmdBuffer *cb, MlnTexture *texture, const MlnTextureV
 // Snapshot a nested pre-encoded list for CallCommands (legacy copies the sub-list's contents at call time: BOTW
 // re-records sub-lists before the parent is submitted).  The clone is owned by `owner` and freed on reset/destroy.
 MlnCmdBuffer *mlnCmdBufferTakeSnapshot(MlnCmdBuffer *owner, const MlnCmdBuffer *src);
+// b117: immutable copy of a recorded list (EndRecording handle).  Returns a holder whose sub_clones is the clone tree;
+// destroy the holder with mlnCmdBufferDestroy.
+MlnCmdBuffer *mlnCmdBufferFreeze(const MlnCmdBuffer *src);
 
 void mln_trace_note(const char *name, Cpu *c);
 void mln_trace_dump_tail(int n);  // (mln_abi.c: crash-time dump of the MLN call ring)
