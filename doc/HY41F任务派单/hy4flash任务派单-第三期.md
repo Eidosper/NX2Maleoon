@@ -15,9 +15,9 @@
 
 | # | 任务 | 状态 | 结论落点 | 结果一行 |
 |---|---|---|---|---|
-| S1 | NVN `LARECOMP_PROBE=1` 探针基线（title → tips → HUD） | □ | `doc\HY41任务回单\HY41F-第三期结果回单.md` + 证据 `log\HY41F-evidence-20261225-0099-nvn-probe\` | |
-| S2 | 10 个「MLN 缺失 fs」NVN skipfs 实测 | □ | `doc\pass与shader功能记录.md` §15 补 + 实验记录新一条 | |
-| S3 | NVN 加载 → HUD 的 64×64 加载 pass 时间线（可选，时间够再做） | □ | `HY41F-第三期结果回单.md` + 证据 `…-0100-…\` | |
+| S1 | NVN `LARECOMP_PROBE=1` 探针基线（title → tips → HUD） | ■ | `doc\HY41任务回单\HY41F-第三期结果回单.md` + 证据 `log\HY41F-evidence-20261225-0099-nvn-probe\` | 2026-12-25 14 个 rc 槽、0/14 次游戏消费 counter、HUD dispatch 750–860/2s（默认路径）、fencesync_cmd 0；落 `HY41F-第三期结果回单.md` §1 + 0099 |
+| S2 | 10 个「MLN 缺失 fs」NVN skipfs 实测 | ■ | `doc\pass与shader功能记录.md` §15 补 + 实验记录新一条 | 2026-12-25 10 个 key 全部 0.65×–1.03× 噪声、无显著变化；落 §15 补 + 0100 |
+| S3 | NVN 加载 → HUD 的 64×64 加载 pass 时间线（可选，时间够再做） | ■ | `HY41F-第三期结果回单.md` + 证据 `…-0100-…\` | 2026-12-25 5 时刻 dump 确认 64x64 带 depth pass 只在加载/过渡期时有时无、进 HUD 即稳定消失；落 `HY41F-第三期结果回单.md` §3 + 0101 |
 
 ## 1. 红线 / 速查（前两期同款）
 

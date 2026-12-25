@@ -13,13 +13,13 @@
 
 | # | 任务 | 状态 | 结论落点 | 结果一行 |
 |---|---|---|---|---|
-| S1 | 游戏内 3D 段 pass 总览表（NVN `f13307` 离线） | □ | `doc\HY41任务回单\HY41F-3D场景pass统计-nvn.md` + `doc\pass与shader功能记录.md` §15 | |
-| S2 | 3D 段 fs key 排行榜 + 按 pass 归类 | □ | 同上（`HY41F-3D场景pass统计-nvn.md`） | |
-| S3 | 3D 段 Top fs skipfs 实测（NVN 游戏内） | □ | `doc\pass与shader功能记录.md` §15 + 证据 | |
-| S4 | 3D 段渲染目标 / 分辨率清单 | □ | `HY41F-3D场景pass统计-nvn.md` | |
-| S5 | 地图页（`MINUS`）NVN 基线：截图 + passdump + fs 清点 | □ | `doc\pass与shader功能记录.md` §16 + 证据 | |
-| S6 | NVN 帧率 / 动画节奏统计（验证「锁 30fps」假设） | □ | `HY41F-3D场景pass统计-nvn.md` 末节 + 证据 | |
-| S7 | 加载 tips 页 2D fs 路径复测（第一期遗留） | □ | `doc\pass与shader功能记录.md` §11 修正 | |
+| S1 | 游戏内 3D 段 pass 总览表（NVN `f13307` 离线） | ■ | `doc\HY41任务回单\HY41F-3D场景pass统计-nvn.md` + `doc\pass与shader功能记录.md` §15 | 2026-12-25 82 pass 分 7 阶段全表 + 边界依据（4744 draws/190 fs）；落 `HY41F-3D场景pass统计-nvn.md` §1 + `doc\实验记录.md` 0094 |
+| S2 | 3D 段 fs key 排行榜 + 按 pass 归类 | ■ | 同上（`HY41F-3D场景pass统计-nvn.md`） | 2026-12-25 190 fs 全为 3D 专属（与 2D 零交集），draws≥50 的 25 个入正文、其余 165 个附录；落 `HY41F-3D场景pass统计-nvn.md` §2 |
+| S3 | 3D 段 Top fs skipfs 实测（NVN 游戏内） | ■ | `doc\pass与shader功能记录.md` §15 + 证据 | 2026-12-25 13 个 key 实测，4 个显著超噪声（65060efc/9f7e15ce/3c36bf2a/1f8a373b）；落 `doc\pass与shader功能记录.md` §15 附 + 0094 |
+| S4 | 3D 段渲染目标 / 分辨率清单 | ■ | `HY41F-3D场景pass统计-nvn.md` | 2026-12-25 全量附件清单 + 格式解读（1600x900 主、800x450 半、896x896 阴影、无 2048）；落 `HY41F-3D场景pass统计-nvn.md` §4 |
+| S5 | 地图页（`MINUS`）NVN 基线：截图 + passdump + fs 清点 | ■ | `doc\pass与shader功能记录.md` §16 + 证据 | 2026-12-25 f7809 165p/339d，新增 10 fs（6 地图专属），28d0b545 停后文字消失；落 §16 + 0095 |
+| S6 | NVN 帧率 / 动画节奏统计（验证「锁 30fps」假设） | ■ | `HY41F-3D场景pass统计-nvn.md` 末节 + 证据 | 2026-12-25 确认锁 30fps（33.33ms 极均匀），游戏内 26fps 均匀掉帧；落 `HY41F-3D场景pass统计-nvn.md` §5 + 0096 |
+| S7 | 加载 tips 页 2D fs 路径复测（第一期遗留） | ■ | `doc\pass与shader功能记录.md` §11 修正 | 2026-12-25 提前写 skipfs 证实 28d0b545 画「准星的操作」标题，纠正 0088 时机偏差；落 §11 末尾 + 0097 |
 
 ## 1. 红线 / 速查（第一期同款，照抄）
 

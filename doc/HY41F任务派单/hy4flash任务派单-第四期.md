@@ -14,9 +14,9 @@
 
 | # | 任务 | 状态 | 结论落点 | 结果一行 |
 |---|---|---|---|---|
-| S1 | MLN HUD：花屏「fan」的 skipfs 二分定位 | 待做 | `doc\HY41任务回单\HY41F-第四期结果回单.md` + 证据 `log\HY41F-evidence-20261225-0103-mln-fan-skipfs\` | |
-| S2 | MLN b124 HUD passdump 复测（加载 pass / 主几何 vs 0089 `f2413`） | 待做 | 回单 + 证据 `log\HY41F-evidence-20261225-0104-mln-hud-passdump\` | |
-| S3（可选，时间够再做） | 若 S1 定不到单个 key：MLN 按 draw 序号区间（`LARECOMP_MLN_DRAWMIN/DRAWMAX`）复测 | 待做 | 回单 | |
+| S1 | MLN HUD：花屏「fan」的 skipfs 二分定位 | ■ | `doc\HY41任务回单\HY41F-第四期结果回单.md` + 证据 `log\HY41F-evidence-20261225-0103-mln-fan-skipfs\` | 2026-12-25 定位主因 `fs 1ad85f817de34f81`（2 draws，单停主体恢复、独留即复现），落 `HY41F-第四期结果回单.md` §1 + §17 + 0103 |
+| S2 | MLN b124 HUD passdump 复测（加载 pass / 主几何 vs 0089 `f2413`） | ■ | 回单 + 证据 `log\HY41F-evidence-20261225-0104-mln-hud-passdump\` | 2026-12-25 f2313 133p/4716d，主几何 p22 2804d/81fs 与加载 pass p7 302d 均未变；落回单 §2 + 0104 |
+| S3（可选，时间够再做） | 若 S1 定不到单个 key：MLN 按 draw 序号区间（`LARECOMP_MLN_DRAWMIN/DRAWMAX`）复测 | —（跳过） | 回单 | 2026-12-25 S1 已定位单个 key，按派单约定跳过 |
 
 ## 1. 红线 / 速查
 

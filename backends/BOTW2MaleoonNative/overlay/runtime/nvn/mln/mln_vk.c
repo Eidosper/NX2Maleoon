@@ -1967,15 +1967,17 @@ static void draw_dump_state(const MlnLowerDraw *d, const MlnLowerState *st, cons
         sp->fs_gmemf, sp->vs_cbuf_size[0], sp->fs_cbuf_size[0], sp->vs_cbuf_size[1], sp->fs_cbuf_size[1],
         (unsigned long long)sp->vs_const_addr, sp->vs_const_size, (unsigned long long)sp->fs_const_addr, sp->fs_const_size,
         (unsigned long long)st->vb[0].addr, st->vb[0].size, st->vb[0].stride, k ? k->stream_stride[0] : 0);
-    if (k) {  // b89: the whole vertex input state the pipeline is built from (attrib fmt@off/stream, stream stride/divisor)
-        char ab[160];
+    if (k) {  // b125: all attribs + all streams (was: first 4 only - attrs 4..8 are the bone idx/uv of skinned meshes)
+        char ab[256];
         int aw = 0;
         ab[0] = 0;
-        for (uint32_t i = 0; i < k->attrib_count && i < 4 && aw < (int)sizeof ab - 32; i++)
-            aw += snprintf(ab + aw, sizeof ab - (size_t)aw, "%s%x@%d/s%u", i ? "," : "", k->attrib_format[i],
+        for (uint32_t i = 0; i < k->attrib_count && i < MLN_MAX_VERTEX_ATTRIBS && aw < (int)sizeof ab - 24; i++)
+            aw += snprintf(ab + aw, sizeof ab - (size_t)aw, "%s%u:%x@%d/s%u", i ? "," : "", i, k->attrib_format[i],
                            k->attrib_offset[i], k->attrib_stream[i]);
-        LOG("[mln] dfsk attrs na=%u ns=%u %s | s0=%u/%u s1=%u/%u\n", k->attrib_count, k->stream_count, ab,
-            k->stream_stride[0], k->stream_divisor[0], k->stream_stride[1], k->stream_divisor[1]);
+        LOG("[mln] dfsk attrs na=%u ns=%u mode=%u topo=%u %s\n", k->attrib_count, k->stream_count, d->mode, k->topology, ab);
+        for (uint32_t s = 0; s < MLN_MAX_VERTEX_STREAMS && (s < k->stream_count || st->vb[s].bound); s++)
+            LOG("[mln] dfsk strm%u stride=%u div=%u bound=%u addr=%llx size=%u\n", s, k->stream_stride[s],
+                k->stream_divisor[s], st->vb[s].bound, (unsigned long long)st->vb[s].addr, st->vb[s].size);
     }
     for (int s = 0; s < 2; s++) {
         for (int i = 0; i < 4; i++)
@@ -1994,7 +1996,20 @@ static void draw_dump_state(const MlnLowerDraw *d, const MlnLowerState *st, cons
         uint64_t off = (st->ssbo[0][0].addr - HEAP_BASE) - (uint64_t)g_gmap_tab[0];
         if (off + 64 <= g_gfast_bytes) df_hex("gfast@ssbo0", (uint64_t)(uintptr_t)g_gfast.ptr + off, g_gfast_bytes - (uint32_t)off < 512 ? g_gfast_bytes - (uint32_t)off : 512);
     }
-    if (st->vb[0].addr) df_hex("vb0", st->vb[0].addr, 112);
+    for (int s = 0; s < MLN_MAX_VERTEX_STREAMS && s < 4; s++) {
+        if (!st->vb[s].bound || !st->vb[s].addr) continue;
+        char tg[16];
+        snprintf(tg, sizeof tg, "vb%d", s);
+        df_hex(tg, st->vb[s].addr, 128);
+    }
+    if (st->uni[0][3].valid && st->uni[0][3].addr) {  // b125: cb6 = the skinning bone matrices (48 bytes per bone)
+        uint32_t n = st->uni[0][3].size;
+        for (uint32_t o = 0; o < n && o < 6144; o += 512) {
+            char tg[32];
+            snprintf(tg, sizeof tg, "cb6+%x", o);
+            df_hex(tg, st->uni[0][3].addr + o, n - o < 512 ? n - o : 512);
+        }
+    }
     if (d->indexed && d->index_addr) {
         uint32_t isz = d->index_type == 0 ? 1 : d->index_type == 1 ? 2 : 4;
         LOG("[mln] dfsk ib addr=%llx type=%u isz=%u fi=%u ic=%u vo=%d\n", (unsigned long long)d->index_addr, d->index_type, isz,
