@@ -407,6 +407,20 @@ dump `f7809` = **165 passes / 339 draws / 21 个 fs key**（对比 HUD `f13307` 
 | fs `1ad85f81` | 延迟渲染 **G-buffer 材质 FS**（世界空间 MRT 写 c0/c1/c3，无 c2） | 6 张采样器 t0..t5（binding32..37）+ `Tint`(b19) + CB1(inline 常量) + CB7(b7,48 vec4)；用 v0 uv、v1/v2 法向切向、v3 做 normal/tangent 计算；c0 写 (常数, cb7[35][2], 0, 0) 等 |
 
 **cb3（相机块 2336B）布局**（b125 实测解出）：`[0..2]` = V（视图矩阵 3 行含平移）；`[3..6]` = P·V；`[7..10]` = P。
-**cb6**：骨骼仿射矩阵数组（每骨 48B=12 float）；Link 站立态 111 根骨骼矩阵几乎全同（T=(−1063.1,249.2,1832.4) = 相机前 6 m）。
+**cb6**：骨骼仿射矩阵数组（每骨 48B=12 float）。b125 dump（帧 2313）重解：draw 687 的 112 根（5328B）矩阵正常变化；**draw 686 的 14 根（672B）几乎全同（yaw≈141°，T≈(-1063.1,249.2,1832.4)）**，而 NVN f1800 同笔 672B 的 14 根互不相同（实验 0108/0110）——待核实是否与 MLN `vk_dispatch` 空操作有关。
 **MLN 侧现状**：两笔 `1ad85f81` draw 的 attr/stream/ib/cb3/cb6 全部自洽并落在屏幕底部中间（Link）→ 数据不是 fan 的直接原因；查 FS 侧（采样器/cb7/varying、MRT 写出）。
 证据：`log\b125_glsl\{0beaa31d_vs,7324d87d_vs,1ad85f81_fs}.glsl`、`log\_b125_df3_blocks.txt`。
+
+## 19. fan 主因 draw 686 的 GLSL 语义细化 + 第五期 5-2~5-4（实验 0107–0110）
+
+| shader | 事实 |
+|---|---|
+| fs `1ad85f81`（686/687 共用） | **c0 = (0x3d50d0d1≈0.051, cb7[35][2], 0, 0) 几乎常数**（末尾 `ltint[0].w>0` 走 Tint 调色，MLN 侧 Tint 绑零 → 不走）；**c1 = (r4,r5,r6,r7) 材质色/粗糙度等（t3/t4 采样混合）**；**c3 = (r8,r9,r10,r11) 法线编码 n*0.5+0.5 + 掩码**；采样 uv = v0.xy，法线切线基用 v1/v2/v3。→ `GLSLDBG fs:*:magenta|mask|uv` 只改 c0，对判断 fan 来源**无鉴别力**（0107 magenta 下 fan 仍在）。 |
+| vs `0beaa31d`（draw 686，ic=2016，460 顶点，672 tri） | 3 骨蒙皮（`a4` 权重、`a6` 骨索引，实测只用骨 6/7，权重和=1，索引 0..135）；`a0`=half4 位置（局部 ±0.05），`a1`=A2B10G10R10_SNORM，`a2`=RGBA8_SNORM，`a8`=R32_SINT（UV 位模式，GLSL `in vec4 a8` 用 as_u 位转）。 |
+| vs `7324d87d`（draw 687，ic=8850，112 骨 cb6 5328B） | 同族；5-1 证明**对 fan 无贡献**。 |
+
+- 0106：单笔跳 draw → **686 是大面积 fan 唯一主因**；跳它后洞窟正常，残一条右上细束（另源 draw，待找）。
+- 0109：MLN passdump **p022 的 c0 已含 fan 平色扇面** → fan 在 p22 内产生（几何覆盖面）。
+- 0108/0110：NVN 与 MLN 状态/RT/VP/SC/blend 一致；cb3 前 16B 逐位一致；cb6 672B 内容不同（NVN 14 骨互异 vs MLN 14 骨几乎同一；687 的 112 骨两侧正常）。
+- MLN 诊断入口：`LARECOMP_MLN_DUMPFS=1ad85f81` + `_FROM=<frame>` dump 状态；`LARECOMP_MLN_GLSLDBG=stage:key8:mode[,…]` 改 GLSL；`LARECOMP_MLN_DLOGALL=<min>-<max>:<n>:<maxdraws>` 全 draw 状态日志。
+证据：`log\HY41F-evidence-20261225-0106..0109-*`、`log\HY41F-5-3-nvn.txt`、`log\_b125_df3_blocks.txt`、`log\b125_glsl\`。
