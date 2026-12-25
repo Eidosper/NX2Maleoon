@@ -899,7 +899,11 @@ MSHIM(nvnCommandBufferSetRenderTargets) {
     if (!m) return;
     uint32_t n = (uint32_t)SH_A(1);
     const uint64_t *colors = (const uint64_t *)SH_AP(2);
-    const uint8_t *views = (const uint8_t *)SH_AP(3);
+    // b111: NVN's ABI (upstream cmdbuf.c:437): colors[] and views[] are arrays of POINTERS (const NVNtexture* const*,
+    // const NVNtextureView* const*), depth is a pointer, depthView a pointer.  This shim read views as a flat array of
+    // 16-byte structs, so every render-target view decoded as all-zero (setmask 0: no format / swizzle override) -
+    // the display target's sRGB view (nvn 0x37 over the 0x25 image, legacy vk43) was lost: the whole title darker.
+    const uint64_t *views = (const uint64_t *)SH_AP(3);
     uint64_t depth = SH_A(4);
     const uint8_t *dview = (const uint8_t *)SH_AP(5);
     MlnRenderTargets rt;
@@ -908,8 +912,8 @@ MSHIM(nvnCommandBufferSetRenderTargets) {
     rt.color_count = n;
     for (uint32_t i = 0; i < n; i++) {
         if (colors) rt.color[i] = tex_of(colors[i]);
-        if (views && rt.color[i]) {
-            mlnTextureViewFromGuest(&rt.color_view[i], views + i * 16);
+        if (views && views[i] && rt.color[i]) {  // (a null view entry = default view: has_view stays 0)
+            mlnTextureViewFromGuest(&rt.color_view[i], (const uint8_t *)(uintptr_t)views[i]);
             rt.color_has_view[i] = 1;
         }
     }

@@ -31,6 +31,16 @@ extern uint32_t mlnShimDepthMode(void);               // (mln_shim.c: nvnDeviceS
 #include <string.h>
 #include <unistd.h>
 
+// b107: BC textures on a GPU without BC (this Maleoon: [vk-cap] ... BC 0 ASTC 1 - textureCompressionBC is false).
+// b72 uploaded the BC blocks as-is into a BC-format image ("the device samples BC natively"); that was wrong here:
+// BC4 blocks came out as noise (the title's 512x512 BC4 swirl and 8x8 BC4 masks were the whole "花屏": grey stair
+// blocks + speckled bands).  Now decoded on the CPU at upload with the same bcdec legacy's textures.c uses:
+// BC4 -> R8, BC5 -> RG8, BC1/2/3/7 -> RGBA8, BC6H -> RGBA16F.
+#define BCDEC_STATIC
+#define BCDEC_IMPLEMENTATION
+#define BCDEC_BC4BC5_PRECISE
+#include "bcdec.h"
+
 // b71: the process's resident set, MB (present log line): one number to follow the loading phase's memory growth from
 // the log (the MLN path keeps every VkImage it made, so a growing rss through a load is expected; a runaway one says
 // where to look).
@@ -68,6 +78,9 @@ static VkFormat g_pd_fmt;
 static uint32_t g_pd_w, g_pd_h;
 static int g_pd_id = -1;
 static uint32_t g_tex_new, g_tex_uploads, g_tex_skip_comp, g_tex_skip_fmt, g_tex_skip_size, g_tex_upload_fail;
+static uint32_t g_tex_bc;  // b107: BC textures created (CPU-decoded at upload)
+static uint32_t g_bcdecodes;
+static int g_rtv_probe;    // b108: temporary diagnostic (first 40 passes' color0 view: has_view / setmask / format)
 static uint32_t g_vb_copies, g_ib_copies, g_ib_u8, g_span_new, g_span_hit;
 static uint32_t g_partial_clears, g_gmem_pairs, g_pipe_fail_logged, g_shader_missing;
 static uint32_t g_clr_sub;  // b73: clears that did not cover the whole target (scissor-limited), i.e. clears the guest scissor restricts
@@ -301,6 +314,9 @@ typedef struct MlnVkTex {
     VkImageView view;
     uint32_t w, h, layers, levels;
     VkFormat fmt;
+    // b107: source was a BC format (fmt is the decoded plain format, bc_bpp bytes per texel); src_fmt = the BC format
+    VkFormat src_fmt;
+    uint32_t bc_bpp;
     uint8_t depth, stencil;
     uint8_t has_content;    // uploaded from guest memory or rendered into
     uint8_t upload_tried, upload_pending;
@@ -314,6 +330,11 @@ typedef struct MlnVkTex {
     VkImageView view_arr;
     uint32_t view_arr_sig;
     uint8_t has_view_arr;
+    // b108: render-target format override (MlnRenderTargets.color_view, setmask & 4): NVN's "sRGB twin" - the display
+    // target (p57, nvn 0x25) is drawn through its R8G8B8A8_SRGB view (legacy vk43), the game's alpha-blended layers end
+    // up gamma-encoded. MLN drew into the plain UNORM view (vk37): the whole title screen came out visibly darker.
+    VkImageView view_alt_fmt;
+    VkFormat alt_fmt;
     // b96: dynamic texture refresh (guest-memory textures the CPU rewrites after the first upload, e.g. the font's
     // glyph cache R8 2048x4096 flags 0x14): the uploaded geometry, the hash of the uploaded bytes, and the OS page
     // write-tracking generation at the last upload/check (0 = no tracking: hash every 8th frame instead)
@@ -370,6 +391,62 @@ static VkComponentMapping mln_swz_map(const MlnTexture *t, const MlnTextureView 
 }
 static uint32_t g_swz_views;
 
+// ---- b107: BC -> plain format (CPU decode at upload, device has no BC sampling) ----
+static int vf_is_bc(VkFormat f) { return f >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && f <= VK_FORMAT_BC7_SRGB_BLOCK; }
+static int mln_bc_plain(VkFormat bc, VkFormat *out, uint32_t *bpp) {
+    switch (bc) {
+    case VK_FORMAT_BC1_RGB_UNORM_BLOCK: case VK_FORMAT_BC1_RGBA_UNORM_BLOCK: *out = VK_FORMAT_R8G8B8A8_UNORM; *bpp = 4; return 1;
+    case VK_FORMAT_BC1_RGB_SRGB_BLOCK: case VK_FORMAT_BC1_RGBA_SRGB_BLOCK: *out = VK_FORMAT_R8G8B8A8_SRGB; *bpp = 4; return 1;
+    case VK_FORMAT_BC2_UNORM_BLOCK: *out = VK_FORMAT_R8G8B8A8_UNORM; *bpp = 4; return 1;
+    case VK_FORMAT_BC2_SRGB_BLOCK: *out = VK_FORMAT_R8G8B8A8_SRGB; *bpp = 4; return 1;
+    case VK_FORMAT_BC3_UNORM_BLOCK: *out = VK_FORMAT_R8G8B8A8_UNORM; *bpp = 4; return 1;
+    case VK_FORMAT_BC3_SRGB_BLOCK: *out = VK_FORMAT_R8G8B8A8_SRGB; *bpp = 4; return 1;
+    case VK_FORMAT_BC4_UNORM_BLOCK: *out = VK_FORMAT_R8_UNORM; *bpp = 1; return 1;
+    case VK_FORMAT_BC4_SNORM_BLOCK: *out = VK_FORMAT_R8_SNORM; *bpp = 1; return 1;
+    case VK_FORMAT_BC5_UNORM_BLOCK: *out = VK_FORMAT_R8G8_UNORM; *bpp = 2; return 1;
+    case VK_FORMAT_BC5_SNORM_BLOCK: *out = VK_FORMAT_R8G8_SNORM; *bpp = 2; return 1;
+    case VK_FORMAT_BC6H_UFLOAT_BLOCK: case VK_FORMAT_BC6H_SFLOAT_BLOCK: *out = VK_FORMAT_R16G16B16A16_SFLOAT; *bpp = 8; return 1;
+    case VK_FORMAT_BC7_UNORM_BLOCK: *out = VK_FORMAT_R8G8B8A8_UNORM; *bpp = 4; return 1;
+    case VK_FORMAT_BC7_SRGB_BLOCK: *out = VK_FORMAT_R8G8B8A8_SRGB; *bpp = 4; return 1;
+    default: return 0;
+    }
+}
+// wb x hb blocks (bsize bytes each) -> texel rows of wb*4 texels of bpp bytes (the block grid may exceed w x h).
+static void mln_bc_decode(VkFormat bc, const uint8_t *blocks, uint32_t wb, uint32_t hb, uint32_t bsize, uint8_t *out,
+                          uint32_t bpp) {
+    int pitch = (int)((uint64_t)wb * 4 * bpp);
+    for (uint32_t y = 0; y < hb; y++)
+        for (uint32_t x = 0; x < wb; x++) {
+            const uint8_t *b = blocks + ((uint64_t)y * wb + x) * bsize;
+            uint8_t *o = out + (uint64_t)y * 4 * (uint64_t)pitch + (uint64_t)x * 4 * bpp;
+            switch (bc) {
+            case VK_FORMAT_BC1_RGB_UNORM_BLOCK: case VK_FORMAT_BC1_RGB_SRGB_BLOCK:
+            case VK_FORMAT_BC1_RGBA_UNORM_BLOCK: case VK_FORMAT_BC1_RGBA_SRGB_BLOCK: bcdec_bc1(b, o, pitch); break;
+            case VK_FORMAT_BC2_UNORM_BLOCK: case VK_FORMAT_BC2_SRGB_BLOCK: bcdec_bc2(b, o, pitch); break;
+            case VK_FORMAT_BC3_UNORM_BLOCK: case VK_FORMAT_BC3_SRGB_BLOCK: bcdec_bc3(b, o, pitch); break;
+            case VK_FORMAT_BC4_UNORM_BLOCK: bcdec_bc4(b, o, pitch, 0); break;
+            case VK_FORMAT_BC4_SNORM_BLOCK: bcdec_bc4(b, o, pitch, 1); break;
+            case VK_FORMAT_BC5_UNORM_BLOCK: bcdec_bc5(b, o, pitch, 0); break;
+            case VK_FORMAT_BC5_SNORM_BLOCK: bcdec_bc5(b, o, pitch, 1); break;
+            case VK_FORMAT_BC6H_UFLOAT_BLOCK: case VK_FORMAT_BC6H_SFLOAT_BLOCK: {
+                uint16_t rgb[16 * 3];
+                bcdec_bc6h_half(b, rgb, 4 * 3, bc == VK_FORMAT_BC6H_SFLOAT_BLOCK);
+                for (int py = 0; py < 4; py++) {
+                    uint16_t *d = (uint16_t *)(o + (uint64_t)py * (uint64_t)pitch);
+                    for (int px = 0; px < 4; px++) {
+                        d[px * 4 + 0] = rgb[(py * 4 + px) * 3 + 0];
+                        d[px * 4 + 1] = rgb[(py * 4 + px) * 3 + 1];
+                        d[px * 4 + 2] = rgb[(py * 4 + px) * 3 + 2];
+                        d[px * 4 + 3] = 0x3C00;  // (alpha 1.0)
+                    }
+                }
+                break;
+            }
+            default: bcdec_bc7(b, o, pitch); break;
+            }
+        }
+}
+
 static MlnVkTex *vk_tex_get(MlnTexture *t) {
     if (!t || !have_device() || t->width <= 0 || t->height <= 0) return NULL;
     for (uint32_t i = 0; i < g_ntex; i++)
@@ -383,8 +460,12 @@ static MlnVkTex *vk_tex_get(MlnTexture *t) {
         }
     VkFormat vf = vk_format(t->format);
     if (vf == VK_FORMAT_UNDEFINED) { g_texfail++; return NULL; }
-    VDBG("tex create src=%p fmt=0x%x vf=%d %dx%dx%u layers=%u levels=%u target=%u\n", (void *)t, t->format, (int)vf,
-         t->width, t->height, t->depth, t->layers, t->levels, t->target);
+    // b107: BC source -> plain-format image; decoded on the CPU at upload (vk_tex_upload_now). The device says BC 0.
+    VkFormat src_vf = vf;
+    uint32_t bc_bpp = 0, bc_n = 0;
+    if (vf_is_bc(vf) && mln_bc_plain(vf, &vf, &bc_bpp)) { bc_n = 1; g_tex_bc++; }
+    VDBG("tex create src=%p fmt=0x%x vf=%d%s %dx%dx%u layers=%u levels=%u target=%u\n", (void *)t, t->format, (int)vf,
+         bc_n ? " (BC decoded)" : "", t->width, t->height, t->depth, t->layers, t->levels, t->target);
     if (g_ntex == g_ctex) {
         uint32_t cap = g_ctex ? g_ctex * 2 : 64;
         MlnVkTex *n = (MlnVkTex *)realloc(g_tex, (size_t)cap * sizeof(MlnVkTex));
@@ -397,6 +478,8 @@ static MlnVkTex *vk_tex_get(MlnTexture *t) {
     e.layers = t->layers > 0 ? (uint32_t)t->layers : 1;
     e.levels = t->levels > 0 ? (uint32_t)t->levels : 1;
     e.fmt = vf;
+    e.src_fmt = src_vf;
+    e.bc_bpp = bc_bpp;
     VkImageAspectFlags asp = tex_aspect(t);
     e.depth = (uint8_t)vf_is_depth(vf);
     e.stencil = (uint8_t)((asp & VK_IMAGE_ASPECT_STENCIL_BIT) != 0);
@@ -404,6 +487,7 @@ static MlnVkTex *vk_tex_get(MlnTexture *t) {
     memset(&ici, 0, sizeof ici);
     ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
     if (t->target == 8) ici.flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+    if (!vf_is_depth(vf) && vf != VK_FORMAT_S8_UINT) ici.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;  // b108 (sRGB twin views)
     ici.imageType = VK_IMAGE_TYPE_2D;
     ici.format = vf;
     ici.extent.width = e.w; ici.extent.height = e.h; ici.extent.depth = 1;
@@ -484,6 +568,35 @@ static VkImageView vk_tex_swz_view(MlnVkTex *vt, const MlnLowerTexBind *tb) {
     return v;
 }
 
+// b108: the same image viewed as another (compatible) format, for a render-target view that overrides the format
+// (MlnRenderTargets.color_view, setmask & 4) - e.g. the display image as R8G8B8A8_SRGB (NVN's sRGB twin view).
+static VkImageView vk_tex_fmt_view(MlnVkTex *vt, VkFormat want) {
+    if (want == vt->fmt) return vt->view;
+    if (vt->alt_fmt == want && vt->view_alt_fmt) return vt->view_alt_fmt;
+    if (vt->view_alt_fmt) return VK_NULL_HANDLE;  // (one format twin cached; others unsupported here)
+    const MlnTexture *t = vt->src;
+    uint32_t sig = 0;
+    VkComponentMapping m = mln_swz_map(t, NULL, 0, &sig);
+    VkImageViewCreateInfo vci;
+    memset(&vci, 0, sizeof vci);
+    vci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    vci.image = vt->img;
+    vci.viewType = vt->layers > 1 ? (t->target == 8 ? VK_IMAGE_VIEW_TYPE_CUBE : VK_IMAGE_VIEW_TYPE_2D_ARRAY) : VK_IMAGE_VIEW_TYPE_2D;
+    vci.format = want;
+    vci.components = m;
+    vci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    vci.subresourceRange.baseMipLevel = 0;
+    vci.subresourceRange.levelCount = vt->levels;
+    vci.subresourceRange.baseArrayLayer = 0;
+    vci.subresourceRange.layerCount = vt->layers;
+    VkImageView v = VK_NULL_HANDLE;
+    if (vkCreateImageView(g_vk.dev, &vci, NULL, &v) != VK_SUCCESS) return VK_NULL_HANDLE;
+    vt->view_alt_fmt = v; vt->alt_fmt = want;
+    LOG("[mln] rt format view fmt=0x%x %dx%d -> vk %d (image vk %d)\n", t->format, t->width, t->height, (int)want,
+        (int)vt->fmt);
+    return v;
+}
+
 // b98: the view for a texture sampled through an array sampler (sampler2DArray / samplerCubeArray).  A texture with
 static uint32_t g_arr_views;
 // layers > 1 already has an array view as its main view; a layer-1 texture (the UI font atlas: 2048x4096 R8, 1 layer,
@@ -525,6 +638,49 @@ static uint64_t mln_fnv(uint64_t h, const void *p, size_t n) {
     const uint8_t *s = (const uint8_t *)p;
     for (size_t i = 0; i < n; i++) { h ^= s[i]; h *= 0x100000001B3ull; }
     return h;
+}
+
+// b105: LARECOMP_MLN_TEXDUMP=<w>x<h>[,<max>] (0x0 = any shape) - write the first <max> (default 6) matching level-0
+// uploads' deswizzled bytes to <rt_data_root>/android/texdump_<fmt>_<w>x<h>_<k>.bin for offline decode/inspection.
+// Block-compressed formats are raw block rows (wb blocks per row), R8/RGBA8 are plain rows.
+extern const char *rt_data_root(void);
+typedef struct { int w, h, max, n; } MlnTexDumpSel;
+static MlnTexDumpSel g_tdsel[16];
+static int g_tdnsel, g_tdinit;
+static void mln_tex_dump_bin(const uint8_t *dst, uint32_t w, uint32_t h, uint32_t fmt, uint64_t layer_bytes,
+                             uint32_t layers) {
+    if (!g_tdinit) {
+        g_tdinit = 1;
+        const char *e = getenv("LARECOMP_MLN_TEXDUMP");  // "WxH[,max];WxH[,max];..." (0x0 = any shape)
+        while (e && *e && g_tdnsel < 16) {
+            int dw = 0, dh = 0, m = 6, n = 0;
+            if (sscanf(e, "%dx%d%n", &dw, &dh, &n) != 2) break;
+            const char *p = e + n;
+            if (*p == ',') m = atoi(p + 1);
+            g_tdsel[g_tdnsel++] = (MlnTexDumpSel){dw, dh, m, 0};
+            const char *semi = strpbrk(p, ";+");
+            if (!semi) break;
+            e = semi + 1;
+        }
+    }
+    MlnTexDumpSel *s = NULL;
+    for (int i = 0; i < g_tdnsel; i++) {
+        MlnTexDumpSel *c = &g_tdsel[i];
+        if (c->n >= c->max) continue;
+        if (c->w && ((int)w != c->w || (int)h != c->h)) continue;
+        s = c; break;
+    }
+    if (!s) return;
+    const char *root = rt_data_root();
+    if (!root || !*root) return;
+    char path[1300];
+    snprintf(path, sizeof path, "%s/android/texdump_%x_%ux%u_%d.bin", root, fmt, w, h, s->n);
+    FILE *f = fopen(path, "wb");
+    if (!f) return;
+    fwrite(dst, 1, (size_t)(layer_bytes * layers), f);
+    fclose(f);
+    LOG("[mln] texdump %s (%llu bytes, layers=%u)\n", path, (unsigned long long)(layer_bytes * layers), layers);
+    s->n++;
 }
 
 // Upload level 0 of a guest texture (all layers) into the VkImage.  Called outside any render pass.
@@ -584,6 +740,7 @@ static void vk_tex_upload_now(MlnVkTex *e) {
             tegra_deswizzle(src, d, ll.wb, ll.hb, 1, bpb, tl.block_height_log2, tl.block_depth_log2);
         }
     }
+    mln_tex_dump_bin(dst, w, h, t->format, layer_bytes, layers);  // b105: LARECOMP_MLN_TEXDUMP
     e->linear_up = (uint8_t)linear;
     e->up_row = (uint32_t)row; e->up_pitch = up_pitch; e->up_hb = hb; e->up_layers = layers;
     e->upload_bytes = (uint64_t)layer_bytes * layers;
@@ -595,14 +752,32 @@ static void vk_tex_upload_now(MlnVkTex *e) {
     vk_image_init_layout(cb, e->img, VK_IMAGE_ASPECT_COLOR_BIT);  // UNDEFINED -> GENERAL
     VkBufferImageCopy reg;
     memset(&reg, 0, sizeof reg);
-    reg.bufferOffset = st.off;
+    VkBuffer copy_buf = st.buf;
+    uint64_t copy_off = st.off;
+    uint32_t copy_rowlen = 0, copy_imgh = 0;
+    if (e->bc_bpp) {  // b107: BC blocks -> plain texels (CPU decode); upload the decoded wb*4 x hb*4 grid
+        uint32_t dw = wb * 4, dh = hb * 4;
+        uint64_t plain_layer = (uint64_t)dw * dh * e->bc_bpp;
+        VkSpan ps = vk_transient(plain_layer * layers, 256);
+        if (!ps.buf || !ps.ptr) { g_tex_upload_fail++; return; }
+        for (uint32_t l = 0; l < layers; l++)
+            mln_bc_decode(e->src_fmt, dst + (uint64_t)l * layer_bytes, wb, hb, bpb,
+                          (uint8_t *)ps.ptr + (uint64_t)l * plain_layer, e->bc_bpp);
+        copy_buf = ps.buf; copy_off = ps.off;
+        copy_rowlen = dw; copy_imgh = dh;
+        if (g_bcdecodes++ == 0)
+            LOG("[mln] BC CPU decode: fmt=0x%x vf=%d -> vf=%d bpp=%u %ux%u (tex #%u)\n", t->format, (int)e->src_fmt,
+                (int)e->fmt, e->bc_bpp, dw, dh, g_tex_bc);
+    }
+    reg.bufferOffset = copy_off;
     reg.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
     reg.imageSubresource.mipLevel = 0;
     reg.imageSubresource.baseArrayLayer = 0;
     reg.imageSubresource.layerCount = layers;
     reg.imageExtent.width = w; reg.imageExtent.height = h; reg.imageExtent.depth = 1;
-    if (bw > 1 || bh > 1) { reg.bufferRowLength = wb * bw; reg.bufferImageHeight = hb * bh; }  // (units of texels, block multiples)
-    vkCmdCopyBufferToImage(cb, st.buf, e->img, VK_IMAGE_LAYOUT_GENERAL, 1, &reg);
+    if (copy_rowlen) { reg.bufferRowLength = copy_rowlen; reg.bufferImageHeight = copy_imgh; }
+    else if (bw > 1 || bh > 1) { reg.bufferRowLength = wb * bw; reg.bufferImageHeight = hb * bh; }  // (units of texels, block multiples)
+    vkCmdCopyBufferToImage(cb, copy_buf, e->img, VK_IMAGE_LAYOUT_GENERAL, 1, &reg);
     vk_full_barrier(cb);
     e->has_content = 1;
     g_tex_uploads++;
@@ -829,17 +1004,33 @@ static void vk_begin_render(void *u, const MlnRenderTargets *rt, uint32_t scope_
             continue;
         }
         fmts[i] = t->fmt;
+        VkImageView att_view = t->view;
+        uint32_t att_fmt = mt->format;
+        // b108: the render target is bound through a view that overrides the format (NVN's sRGB twin, setmask & 4).
+        if (rt->color_has_view[i] && (rt->color_view[i].setmask & 4) && rt->color_view[i].format) {
+            VkFormat wv = vk_format(rt->color_view[i].format);
+            if (wv != VK_FORMAT_UNDEFINED && wv != t->fmt) {
+                VkImageView tv = vk_tex_fmt_view(t, wv);
+                if (tv) { fmts[i] = wv; att_view = tv; att_fmt = rt->color_view[i].format; }
+            }
+        }
         if (!rw) { rw = t->w; rh = t->h; }
-        if (i == 0 && passdbg_armed()) { g_pd_img = t->img; g_pd_fmt = t->fmt; g_pd_w = t->w; g_pd_h = t->h; }
+        if (i == 0 && g_rtv_probe < 600 && t->w >= 1900 && rt->color_has_view[0] && rt->color_view[0].setmask) {
+            g_rtv_probe++;
+            const MlnTextureView *cv = &rt->color_view[0];
+            LOG("[mln] rtprobe %ux%u hv0=%u sm0=%x vfmt0=%x texfmt0=%x att=%d\n", t->w, t->h, rt->color_has_view[0],
+                cv->setmask, cv->format, mt->format, (int)fmts[i]);
+        }
+        if (i == 0 && passdbg_armed()) { g_pd_img = t->img; g_pd_fmt = fmts[i]; g_pd_w = t->w; g_pd_h = t->h; }
         if (passdbg_armed()) {
             pd_col[i].tex = mt;
             pd_col[i].w = t->w;
             pd_col[i].h = t->h;
-            pd_col[i].fmt = mt->format;
-            pd_col[i].vk = (uint32_t)t->fmt;
+            pd_col[i].fmt = att_fmt;
+            pd_col[i].vk = (uint32_t)fmts[i];
         }
         ca[i].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
-        ca[i].imageView = t->view;
+        ca[i].imageView = att_view;
         ca[i].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
         ca[i].loadOp = t->has_content ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
         ca[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;

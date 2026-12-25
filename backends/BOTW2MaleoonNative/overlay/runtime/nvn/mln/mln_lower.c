@@ -211,7 +211,12 @@ static void build_pipe_key(MlnLowerer *L, MlnPipeKey *k, uint32_t mode) {
     uint32_t samples = 1;
     for (uint32_t t = 0; t < cc; t++) {
         MlnTexture *tex = rt->color[t];
-        k->color_format[t] = tex ? tex->format : 0;
+        uint32_t cf = tex ? tex->format : 0;
+        // b108: a render-target view that overrides the format (setmask & 4) - NVN's sRGB twin view of the display
+        // target (legacy view_format()). The pipeline must be made for that attachment format (vk_begin_render uses it).
+        if (tex && rt->color_has_view[t] && (rt->color_view[t].setmask & 4) && rt->color_view[t].format)
+            cf = rt->color_view[t].format;
+        k->color_format[t] = cf;
         if (tex && tex->samples > samples) samples = (uint32_t)tex->samples;
     }
     if (rt->depth) {
