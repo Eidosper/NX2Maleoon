@@ -67,6 +67,15 @@ static void mln_save_glsl(const char *src, uint64_t addr, const char *suffix) {
 //   vs skin2    -> same with 2 influences (a6[0..1]/a4[0..1]) for 2-bone VS like ba59e0d6/d1a6084b/3697ec06 (b136)
 //   vs skin1    -> 1 influence, weight 1.0, only a6[0] (no a4 input in those VS: 8f413222/68a3fa64/033e5a61) (b136)
 //   vs skin8    -> 8 influences: (a4[0..3],a6[0..3]) + (a5[0..3],a7[0..3]) for 7324d87d/f65d0f66/93704614 (b137; skin4/skin1 以前对这些是错的)
+//   vs nofma    -> #define fma(a,b,c) ((a)*(b)+(c))  (b139: is Maleoon's fma/codegen what breaks the 4-infl loop shaders?)
+//   vs noprecise-> strip invariant/precise on gl_Position (b139)
+//   vs tailfix  -> phase-A result (r21,r20,r17) + straight-line cb3 projection (b139: phase A wrong, or only the tail?)
+//   vs skin4cbr -> skin4 but cb6 read through the cbr() macro like the translated code (b139: cbr indexing form?)
+//   vs pafix    -> overwrite phase-A regs (r21,r20,r17) with probe LBS, keep translated tail (b139: phase A vs tail)
+//   vs nouadd   -> #define uaddCarry(a,b,c) plain add (b139: loop counters)
+//   vs noswitch -> state machine switch(pc) rewritten as if/else-if chain (b141: switch-in-for miscompiled?)
+//   vs vecfix   -> gl_Position[0..3] component writes -> float gpx_..gpw_ + one vec4 assignment (b142: component writes broken?)
+//   vs showpa   -> gl_Position mapped around the clean-LBS world pos (-1063,250.3,1832): shows what phase A produced (b142)
 static char *glsl_dbg_replace(const char *src, const char *from, const char *to) {
     size_t fl = strlen(from), tl = strlen(to);
     size_t n = 0;
@@ -93,6 +102,76 @@ static char *glsl_dbg_chain(char *cur, const char *from, const char *to) {
     char *nx = glsl_dbg_replace(cur, from, to);
     if (nx) { free(cur); return nx; }
     return cur;
+}
+static int glsl_dbg_line_has(const char *L, size_t len, const char *needle) {
+    size_t nl2 = strlen(needle);
+    for (size_t k = 0; k + nl2 <= len; k++) if (!memcmp(L + k, needle, nl2)) return 1;
+    return 0;
+}
+// b141: rewrite the translator's pc state machine
+//   for (guard...) { switch (pc) { case Nu: ... default: exit_now = true; break; } if (exit_now) break; }
+// into an equivalent if/else-if chain (fall-through points get an explicit `pc = next; continue;`).
+// Hypothesis: Maleoon's driver miscompiles the giant switch-in-for (jump table / liveness across cases).
+static char *glsl_dbg_noswitch(const char *src) {
+    const char *sw = strstr(src, "  switch (pc) {\n");
+    if (!sw) return NULL;
+    size_t n = 0;
+    const char *q = src;
+    while ((q = strchr(q, '\n')) != NULL) { n++; q++; }
+    const char **ls = (const char **)malloc(sizeof(char *) * (n + 2));
+    size_t *ll = (size_t *)malloc(sizeof(size_t) * (n + 2));
+    if (!ls || !ll) { free(ls); free(ll); return NULL; }
+    size_t nl = 0;
+    const char *p = src;
+    while (*p) {
+        const char *e = strchr(p, '\n');
+        size_t len = e ? (size_t)(e - p + 1) : strlen(p);
+        ls[nl] = p; ll[nl] = len; nl++;
+        p += len;
+        if (!e) break;
+    }
+    size_t cap = strlen(src) * 2 + 65536;
+    char *out = (char *)malloc(cap);
+    if (!out) { free(ls); free(ll); return NULL; }
+    size_t o = 0;
+    int state = 0, first = 1, skip_close = 0;
+    for (size_t i = 0; i < nl; i++) {
+        const char *L = ls[i]; size_t len = ll[i];
+        if (state == 0) {
+            if (L == sw) { state = 1; continue; }
+            memcpy(out + o, L, len); o += len; continue;
+        }
+        if (state == 2) {
+            if (skip_close) {  // drop the original `  }` that closed the switch
+                skip_close = 0;
+                if (glsl_dbg_line_has(L, len, "}") && !glsl_dbg_line_has(L, len, ";" ) ) continue;
+            }
+            memcpy(out + o, L, len); o += len; continue;
+        }
+        if (len > 9 && !strncmp(L, "  case ", 7) && L[len - 2] == ':') {
+            const char *tok = L + 7; size_t tl = len - 2 - 7;
+            if (!first) {
+                int term = 0;
+                size_t j = i;
+                while (j > 0) { j--; if (ll[j] > 1) { term = glsl_dbg_line_has(ls[j], ll[j], "continue;") || glsl_dbg_line_has(ls[j], ll[j], "break;"); break; } }
+                if (!term) {
+                    o += (size_t)snprintf(out + o, cap - o, "    pc = %.*s; continue;\n", (int)tl, tok);
+                }
+            }
+            o += (size_t)snprintf(out + o, cap - o, "  %sif (pc == %.*s) {\n", first ? "" : "} else ", (int)tl, tok);
+            first = 0;
+            continue;
+        }
+        if (len > 10 && !strncmp(L, "  default:", 10)) {
+            o += (size_t)snprintf(out + o, cap - o, "  } else {\n    exit_now = true;\n  }\n");
+            state = 2; skip_close = 1;
+            continue;
+        }
+        memcpy(out + o, L, len); o += len;
+    }
+    free(ls); free(ll);
+    out[o] = 0;
+    return out;
 }
 static char *glsl_dbg_patch(const char *src, int stage, uint64_t code) {
     const char *e = getenv("LARECOMP_MLN_GLSLDBG");
@@ -184,6 +263,149 @@ static char *glsl_dbg_patch(const char *src, int stage, uint64_t code) {
                                          "uintBitsToFloat(cb3[10][0]) * vx_ + uintBitsToFloat(cb3[10][1]) * vy_ + uintBitsToFloat(cb3[10][2]) * vz_ + uintBitsToFloat(cb3[10][3])); }");
                                 cur = glsl_dbg_chain(cur ? cur : strdup(src),
                                                      "gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5f;", rep);
+                            } else if (!strcmp(mode, "nofma")) {  // b139: fma() -> mul+add macro (does Maleoon fma/codegen break the 4-infl loop shaders?)
+                                cur = glsl_dbg_chain(cur ? cur : strdup(src),
+                                                     "void main() {\n",
+                                                     "#define fma(a,b,c) ((a)*(b)+(c))\nvoid main() {\n");
+                            } else if (!strcmp(mode, "noprecise")) {  // b139: strip invariant/precise on gl_Position
+                                cur = glsl_dbg_chain(cur ? cur : strdup(src), "invariant gl_Position;\n", "");
+                                cur = glsl_dbg_chain(cur, "precise gl_Position;\n", "");
+                            } else if (!strcmp(mode, "tailfix")) {  // b139: translated phase-A registers (r21,r20,r17) + straight-line cb3 projection (phase A wrong or only the tail?)
+                                cur = glsl_dbg_chain(cur ? cur : strdup(src),
+                                                     "  gl_Position = vec4(0, 0, 0, 1);\n",
+                                                     "  gl_Position = vec4(0, 0, 0, 1);\n  vec3 tp_ = vec3(0.0);\n");
+                                cur = glsl_dbg_chain(cur,
+                                                     "    r3 = cb3[1][2];\n    r2 = as_u(a8[1]);",
+                                                     "    tp_ = vec3(uintBitsToFloat(r21), uintBitsToFloat(r20), uintBitsToFloat(r17));\n    r3 = cb3[1][2];\n    r2 = as_u(a8[1]);");
+                                cur = glsl_dbg_chain(cur,
+                                                     "gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5f;",
+                                                     "{ float vx_ = uintBitsToFloat(cb3[0][0]) * tp_.x + uintBitsToFloat(cb3[0][1]) * tp_.y + uintBitsToFloat(cb3[0][2]) * tp_.z + uintBitsToFloat(cb3[0][3]); "
+                                                     "float vy_ = uintBitsToFloat(cb3[1][0]) * tp_.x + uintBitsToFloat(cb3[1][1]) * tp_.y + uintBitsToFloat(cb3[1][2]) * tp_.z + uintBitsToFloat(cb3[1][3]); "
+                                                     "float vz_ = uintBitsToFloat(cb3[2][0]) * tp_.x + uintBitsToFloat(cb3[2][1]) * tp_.y + uintBitsToFloat(cb3[2][2]) * tp_.z + uintBitsToFloat(cb3[2][3]); "
+                                                     "gl_Position = vec4("
+                                                     "uintBitsToFloat(cb3[7][0]) * vx_ + uintBitsToFloat(cb3[7][1]) * vy_ + uintBitsToFloat(cb3[7][2]) * vz_ + uintBitsToFloat(cb3[7][3]), "
+                                                     "uintBitsToFloat(cb3[8][0]) * vx_ + uintBitsToFloat(cb3[8][1]) * vy_ + uintBitsToFloat(cb3[8][2]) * vz_ + uintBitsToFloat(cb3[8][3]), "
+                                                     "uintBitsToFloat(cb3[9][0]) * vx_ + uintBitsToFloat(cb3[9][1]) * vy_ + uintBitsToFloat(cb3[9][2]) * vz_ + uintBitsToFloat(cb3[9][3]), "
+                                                     "uintBitsToFloat(cb3[10][0]) * vx_ + uintBitsToFloat(cb3[10][1]) * vy_ + uintBitsToFloat(cb3[10][2]) * vz_ + uintBitsToFloat(cb3[10][3])); }");
+                            } else if (!strcmp(mode, "showview") || !strcmp(mode, "showw")) {  // b144: tp_ snapshot + view rows mapped to NDC (showview: x=vx*2, y=(vy+0.5)*2) / clip w (showw: x=vx*2, y=(w-6)*2)
+                                cur = glsl_dbg_chain(cur ? cur : strdup(src),
+                                                     "  gl_Position = vec4(0, 0, 0, 1);\n",
+                                                     "  gl_Position = vec4(0, 0, 0, 1);\n  vec3 tp_ = vec3(0.0);\n");
+                                cur = glsl_dbg_chain(cur,
+                                                     "    r3 = cb3[1][2];\n    r2 = as_u(a8[1]);",
+                                                     "    tp_ = vec3(uintBitsToFloat(r21), uintBitsToFloat(r20), uintBitsToFloat(r17));\n    r3 = cb3[1][2];\n    r2 = as_u(a8[1]);");
+                                const char *tail2 = "gl_Position = vec4(vx_ * 2.0, (vy_ + 0.5) * 2.0, 0.0, 1.0); }";
+                                if (!strcmp(mode, "showw")) tail2 = "gl_Position = vec4(vx_ * 2.0, (uintBitsToFloat(cb3[10][0]) * vx_ + uintBitsToFloat(cb3[10][1]) * vy_ + uintBitsToFloat(cb3[10][2]) * vz_ + uintBitsToFloat(cb3[10][3]) - 6.0) * 2.0, 0.0, 1.0); }";
+                                static char repv[2048];
+                                snprintf(repv, sizeof repv,
+                                         "{ float vx_ = uintBitsToFloat(cb3[0][0]) * tp_.x + uintBitsToFloat(cb3[0][1]) * tp_.y + uintBitsToFloat(cb3[0][2]) * tp_.z + uintBitsToFloat(cb3[0][3]); "
+                                         "float vy_ = uintBitsToFloat(cb3[1][0]) * tp_.x + uintBitsToFloat(cb3[1][1]) * tp_.y + uintBitsToFloat(cb3[1][2]) * tp_.z + uintBitsToFloat(cb3[1][3]); "
+                                         "float vz_ = uintBitsToFloat(cb3[2][0]) * tp_.x + uintBitsToFloat(cb3[2][1]) * tp_.y + uintBitsToFloat(cb3[2][2]) * tp_.z + uintBitsToFloat(cb3[2][3]); %s", tail2);
+                                cur = glsl_dbg_chain(cur, "gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5f;", repv);
+                            } else if (!strcmp(mode, "onebone")) {  // b145: rigid transform by bone a6[0] only (weight 1) + cb3 projection: does the dynamic cb6 index work?
+                                static char rep1[3072];
+                                snprintf(rep1, sizeof rep1,
+                                         "{ vec3 sp_ = vec3(a0[0], a0[1], a0[2]); uint b3_ = min(a6[0] * 3u, 4093u); vec3 sa_ = vec3("
+                                         "uintBitsToFloat(cb6[b3_][0]) * sp_.x + uintBitsToFloat(cb6[b3_][1]) * sp_.y + uintBitsToFloat(cb6[b3_][2]) * sp_.z + uintBitsToFloat(cb6[b3_][3]), "
+                                         "uintBitsToFloat(cb6[b3_ + 1u][0]) * sp_.x + uintBitsToFloat(cb6[b3_ + 1u][1]) * sp_.y + uintBitsToFloat(cb6[b3_ + 1u][2]) * sp_.z + uintBitsToFloat(cb6[b3_ + 1u][3]), "
+                                         "uintBitsToFloat(cb6[b3_ + 2u][0]) * sp_.x + uintBitsToFloat(cb6[b3_ + 2u][1]) * sp_.y + uintBitsToFloat(cb6[b3_ + 2u][2]) * sp_.z + uintBitsToFloat(cb6[b3_ + 2u][3])); "
+                                         "float vx_ = uintBitsToFloat(cb3[0][0]) * sa_.x + uintBitsToFloat(cb3[0][1]) * sa_.y + uintBitsToFloat(cb3[0][2]) * sa_.z + uintBitsToFloat(cb3[0][3]); "
+                                         "float vy_ = uintBitsToFloat(cb3[1][0]) * sa_.x + uintBitsToFloat(cb3[1][1]) * sa_.y + uintBitsToFloat(cb3[1][2]) * sa_.z + uintBitsToFloat(cb3[1][3]); "
+                                         "float vz_ = uintBitsToFloat(cb3[2][0]) * sa_.x + uintBitsToFloat(cb3[2][1]) * sa_.y + uintBitsToFloat(cb3[2][2]) * sa_.z + uintBitsToFloat(cb3[2][3]); "
+                                         "gl_Position = vec4("
+                                         "uintBitsToFloat(cb3[7][0]) * vx_ + uintBitsToFloat(cb3[7][1]) * vy_ + uintBitsToFloat(cb3[7][2]) * vz_ + uintBitsToFloat(cb3[7][3]), "
+                                         "uintBitsToFloat(cb3[8][0]) * vx_ + uintBitsToFloat(cb3[8][1]) * vy_ + uintBitsToFloat(cb3[8][2]) * vz_ + uintBitsToFloat(cb3[8][3]), "
+                                         "uintBitsToFloat(cb3[9][0]) * vx_ + uintBitsToFloat(cb3[9][1]) * vy_ + uintBitsToFloat(cb3[9][2]) * vz_ + uintBitsToFloat(cb3[9][3]), "
+                                         "uintBitsToFloat(cb3[10][0]) * vx_ + uintBitsToFloat(cb3[10][1]) * vy_ + uintBitsToFloat(cb3[10][2]) * vz_ + uintBitsToFloat(cb3[10][3])); }");
+                                cur = glsl_dbg_chain(cur ? cur : strdup(src),
+                                                     "gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5f;", rep1);
+                            } else if (!strcmp(mode, "attr")) {  // b146: raw a0 only: is the fp16 position stream read as expected? (a0 x±0.92, y 0.95..1.49, z ±0.1)
+                                cur = glsl_dbg_chain(cur ? cur : strdup(src),
+                                                     "gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5f;",
+                                                     "gl_Position = vec4(a0[0] * 1.0, (a0[1] - 1.2) * 1.6, 0.0, 1.0);");
+                            } else if (!strcmp(mode, "cb3only") || !strcmp(mode, "bone1")) {  // b146: cb3only = fixed world box around (-1063,250,1832) mapped by cb3 view/proj (is cb3 sane on device?) ; bone1 = rigid bone 1 (const index) x a0 + cb3
+                                static char repc[3072];
+                                if (!strcmp(mode, "cb3only"))
+                                    snprintf(repc, sizeof repc,
+                                             "{ vec3 sa_ = vec3(-1063.0 + a0[0] * 0.8, 250.0 + (a0[1] - 1.2) * 0.8, 1832.0 + a0[2] * 0.8); "
+                                             "float vx_ = uintBitsToFloat(cb3[0][0]) * sa_.x + uintBitsToFloat(cb3[0][1]) * sa_.y + uintBitsToFloat(cb3[0][2]) * sa_.z + uintBitsToFloat(cb3[0][3]); "
+                                             "float vy_ = uintBitsToFloat(cb3[1][0]) * sa_.x + uintBitsToFloat(cb3[1][1]) * sa_.y + uintBitsToFloat(cb3[1][2]) * sa_.z + uintBitsToFloat(cb3[1][3]); "
+                                             "float vz_ = uintBitsToFloat(cb3[2][0]) * sa_.x + uintBitsToFloat(cb3[2][1]) * sa_.y + uintBitsToFloat(cb3[2][2]) * sa_.z + uintBitsToFloat(cb3[2][3]); "
+                                             "gl_Position = vec4("
+                                             "uintBitsToFloat(cb3[7][0]) * vx_ + uintBitsToFloat(cb3[7][1]) * vy_ + uintBitsToFloat(cb3[7][2]) * vz_ + uintBitsToFloat(cb3[7][3]), "
+                                             "uintBitsToFloat(cb3[8][0]) * vx_ + uintBitsToFloat(cb3[8][1]) * vy_ + uintBitsToFloat(cb3[8][2]) * vz_ + uintBitsToFloat(cb3[8][3]), "
+                                             "uintBitsToFloat(cb3[9][0]) * vx_ + uintBitsToFloat(cb3[9][1]) * vy_ + uintBitsToFloat(cb3[9][2]) * vz_ + uintBitsToFloat(cb3[9][3]), "
+                                             "uintBitsToFloat(cb3[10][0]) * vx_ + uintBitsToFloat(cb3[10][1]) * vy_ + uintBitsToFloat(cb3[10][2]) * vz_ + uintBitsToFloat(cb3[10][3])); }");
+                                else
+                                    snprintf(repc, sizeof repc,
+                                             "{ vec3 sp_ = vec3(a0[0], a0[1], a0[2]); uint b3_ = 3u; vec3 sa_ = vec3("
+                                             "uintBitsToFloat(cb6[b3_][0]) * sp_.x + uintBitsToFloat(cb6[b3_][1]) * sp_.y + uintBitsToFloat(cb6[b3_][2]) * sp_.z + uintBitsToFloat(cb6[b3_][3]), "
+                                             "uintBitsToFloat(cb6[b3_ + 1u][0]) * sp_.x + uintBitsToFloat(cb6[b3_ + 1u][1]) * sp_.y + uintBitsToFloat(cb6[b3_ + 1u][2]) * sp_.z + uintBitsToFloat(cb6[b3_ + 1u][3]), "
+                                             "uintBitsToFloat(cb6[b3_ + 2u][0]) * sp_.x + uintBitsToFloat(cb6[b3_ + 2u][1]) * sp_.y + uintBitsToFloat(cb6[b3_ + 2u][2]) * sp_.z + uintBitsToFloat(cb6[b3_ + 2u][3])); "
+                                             "float vx_ = uintBitsToFloat(cb3[0][0]) * sa_.x + uintBitsToFloat(cb3[0][1]) * sa_.y + uintBitsToFloat(cb3[0][2]) * sa_.z + uintBitsToFloat(cb3[0][3]); "
+                                             "float vy_ = uintBitsToFloat(cb3[1][0]) * sa_.x + uintBitsToFloat(cb3[1][1]) * sa_.y + uintBitsToFloat(cb3[1][2]) * sa_.z + uintBitsToFloat(cb3[1][3]); "
+                                             "float vz_ = uintBitsToFloat(cb3[2][0]) * sa_.x + uintBitsToFloat(cb3[2][1]) * sa_.y + uintBitsToFloat(cb3[2][2]) * sa_.z + uintBitsToFloat(cb3[2][3]); "
+                                             "gl_Position = vec4("
+                                             "uintBitsToFloat(cb3[7][0]) * vx_ + uintBitsToFloat(cb3[7][1]) * vy_ + uintBitsToFloat(cb3[7][2]) * vz_ + uintBitsToFloat(cb3[7][3]), "
+                                             "uintBitsToFloat(cb3[8][0]) * vx_ + uintBitsToFloat(cb3[8][1]) * vy_ + uintBitsToFloat(cb3[8][2]) * vz_ + uintBitsToFloat(cb3[8][3]), "
+                                             "uintBitsToFloat(cb3[9][0]) * vx_ + uintBitsToFloat(cb3[9][1]) * vy_ + uintBitsToFloat(cb3[9][2]) * vz_ + uintBitsToFloat(cb3[9][3]), "
+                                             "uintBitsToFloat(cb3[10][0]) * vx_ + uintBitsToFloat(cb3[10][1]) * vy_ + uintBitsToFloat(cb3[10][2]) * vz_ + uintBitsToFloat(cb3[10][3])); }");
+                                cur = glsl_dbg_chain(cur ? cur : strdup(src),
+                                                     "gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5f;", repc);
+                            } else if (!strcmp(mode, "skin4cbr")) {  // b139: skin4 but cb6 read through the cbr() macro (the translated indexing form)
+                                static char rep[8192];
+                                int rp = snprintf(rep, sizeof rep, "{ vec3 sp_ = vec3(a0[0], a0[1], a0[2]); vec3 sa_ = vec3(0.0); ");
+                                for (int si = 0; si < 4; si++)
+                                    rp += snprintf(rep + rp, sizeof rep - (size_t)rp,
+                                                   "{ uint bo_ = a6[%d] * 48u; vec3 wp_ = vec3("
+                                                   "uintBitsToFloat(cbr(cb6, bo_ + 0u)) * sp_.x + uintBitsToFloat(cbr(cb6, bo_ + 4u)) * sp_.y + uintBitsToFloat(cbr(cb6, bo_ + 8u)) * sp_.z + uintBitsToFloat(cbr(cb6, bo_ + 12u)), "
+                                                   "uintBitsToFloat(cbr(cb6, bo_ + 16u)) * sp_.x + uintBitsToFloat(cbr(cb6, bo_ + 20u)) * sp_.y + uintBitsToFloat(cbr(cb6, bo_ + 24u)) * sp_.z + uintBitsToFloat(cbr(cb6, bo_ + 28u)), "
+                                                   "uintBitsToFloat(cbr(cb6, bo_ + 32u)) * sp_.x + uintBitsToFloat(cbr(cb6, bo_ + 36u)) * sp_.y + uintBitsToFloat(cbr(cb6, bo_ + 40u)) * sp_.z + uintBitsToFloat(cbr(cb6, bo_ + 44u))); "
+                                                   "sa_ += wp_ * a4[%d]; } ", si, si);
+                                snprintf(rep + rp, sizeof rep - (size_t)rp,
+                                         "float vx_ = uintBitsToFloat(cb3[0][0]) * sa_.x + uintBitsToFloat(cb3[0][1]) * sa_.y + uintBitsToFloat(cb3[0][2]) * sa_.z + uintBitsToFloat(cb3[0][3]); "
+                                         "float vy_ = uintBitsToFloat(cb3[1][0]) * sa_.x + uintBitsToFloat(cb3[1][1]) * sa_.y + uintBitsToFloat(cb3[1][2]) * sa_.z + uintBitsToFloat(cb3[1][3]); "
+                                         "float vz_ = uintBitsToFloat(cb3[2][0]) * sa_.x + uintBitsToFloat(cb3[2][1]) * sa_.y + uintBitsToFloat(cb3[2][2]) * sa_.z + uintBitsToFloat(cb3[2][3]); "
+                                         "gl_Position = vec4("
+                                         "uintBitsToFloat(cb3[7][0]) * vx_ + uintBitsToFloat(cb3[7][1]) * vy_ + uintBitsToFloat(cb3[7][2]) * vz_ + uintBitsToFloat(cb3[7][3]), "
+                                         "uintBitsToFloat(cb3[8][0]) * vx_ + uintBitsToFloat(cb3[8][1]) * vy_ + uintBitsToFloat(cb3[8][2]) * vz_ + uintBitsToFloat(cb3[8][3]), "
+                                         "uintBitsToFloat(cb3[9][0]) * vx_ + uintBitsToFloat(cb3[9][1]) * vy_ + uintBitsToFloat(cb3[9][2]) * vz_ + uintBitsToFloat(cb3[9][3]), "
+                                         "uintBitsToFloat(cb3[10][0]) * vx_ + uintBitsToFloat(cb3[10][1]) * vy_ + uintBitsToFloat(cb3[10][2]) * vz_ + uintBitsToFloat(cb3[10][3])); }");
+                                cur = glsl_dbg_chain(cur ? cur : strdup(src),
+                                                     "gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5f;", rep);
+                            } else if (!strcmp(mode, "pafix")) {  // b139: overwrite phase-A result (r21,r20,r17) with probe LBS, tail stays translated (is phase A or the tail wrong?)
+                                static char rep[8192];
+                                int rp = snprintf(rep, sizeof rep, "    pc = 120u; continue;\n  }\n  { vec3 sp_ = vec3(a0[0], a0[1], a0[2]); vec3 sa_ = vec3(0.0); ");
+                                for (int si = 0; si < 4; si++)
+                                    rp += snprintf(rep + rp, sizeof rep - (size_t)rp,
+                                                   "{ uint b3_ = min(a6[%d] * 3u, 4093u); vec3 wp_ = vec3("
+                                                   "uintBitsToFloat(cb6[b3_][0]) * sp_.x + uintBitsToFloat(cb6[b3_][1]) * sp_.y + uintBitsToFloat(cb6[b3_][2]) * sp_.z + uintBitsToFloat(cb6[b3_][3]), "
+                                                   "uintBitsToFloat(cb6[b3_ + 1u][0]) * sp_.x + uintBitsToFloat(cb6[b3_ + 1u][1]) * sp_.y + uintBitsToFloat(cb6[b3_ + 1u][2]) * sp_.z + uintBitsToFloat(cb6[b3_ + 1u][3]), "
+                                                   "uintBitsToFloat(cb6[b3_ + 2u][0]) * sp_.x + uintBitsToFloat(cb6[b3_ + 2u][1]) * sp_.y + uintBitsToFloat(cb6[b3_ + 2u][2]) * sp_.z + uintBitsToFloat(cb6[b3_ + 2u][3])); "
+                                                   "sa_ += wp_ * a4[%d]; } ", si, si);
+                                snprintf(rep + rp, sizeof rep - (size_t)rp,
+                                         "r21 = floatBitsToUint(sa_.x); r20 = floatBitsToUint(sa_.y); r17 = floatBitsToUint(sa_.z); }\n    r7 = 0x00000004u;\n    r6 = 0u;\n");
+                                cur = glsl_dbg_chain(cur ? cur : strdup(src),
+                                                     "    pc = 120u; continue;\n  }\n    r7 = 0x00000004u;\n    r6 = 0u;\n", rep);
+                            } else if (!strcmp(mode, "nouadd")) {  // b139: uaddCarry -> plain add macro (are the loop counters mis-executed on Maleoon?)
+                                cur = glsl_dbg_chain(cur ? cur : strdup(src),
+                                                     "void main() {\n",
+                                                     "#define uaddCarry(a,b,c) (((c)=0u),((a)+(b)))\nvoid main() {\n");
+                            } else if (!strcmp(mode, "noswitch")) {  // b141: state machine switch(pc) -> if/else-if chain (same semantics)
+                                char *ns = glsl_dbg_noswitch(cur ? cur : src);
+                                if (ns) { free(cur); cur = ns; }
+                            } else if (!strcmp(mode, "vecfix")) {  // b142: gl_Position[k] component writes -> float gpx_..gpw_ (main scope) + one vec4 assignment at the anchor
+                                cur = glsl_dbg_chain(cur ? cur : strdup(src), "  gl_Position = vec4(0, 0, 0, 1);\n",
+                                                     "  gl_Position = vec4(0, 0, 0, 1);\n  float gpx_ = 0.0, gpy_ = 0.0, gpz_ = 0.0, gpw_ = 0.0;\n");
+                                cur = glsl_dbg_chain(cur, "gl_Position[0] = ", "gpx_ = ");
+                                cur = glsl_dbg_chain(cur, "gl_Position[1] = ", "gpy_ = ");
+                                cur = glsl_dbg_chain(cur, "gl_Position[2] = ", "gpz_ = ");
+                                cur = glsl_dbg_chain(cur, "gl_Position[3] = ", "gpw_ = ");
+                                cur = glsl_dbg_chain(cur, "gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5f;",
+                                                     "gl_Position = vec4(gpx_, gpy_, gpz_, gpw_);\n  gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5f;");
+                            } else if (!strcmp(mode, "showpa")) {  // b142: show phase-A output (r21,r20,r17) mapped around clean-LBS world pos (-1063,250.3,1832): blob near centre if phase A is right
+                                cur = glsl_dbg_chain(cur ? cur : strdup(src), "gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5f;",
+                                                     "gl_Position = vec4((uintBitsToFloat(r21) + 1063.0) * 1.5, (uintBitsToFloat(r20) - 250.3) * 4.0, 0.0, 1.0);");
                             } else if (!strcmp(mode, "skinb0")) {  // b132: fixed bone 0 * sum(weights) + cb3 view/proj (no dynamic cb6 index, no a6 read)
                                 static char rep[3072];
                                 snprintf(rep, sizeof rep,
@@ -285,6 +507,24 @@ static int compile_stage(uint64_t code, uint32_t max_size, uint32_t csize, int s
     maxwell_gmem_base = HEAP_BASE;
     maxwell_gmem_size = HEAP_MAX;
     maxwell_gmem_map_all = true;
+    // b147: the rest of the NVN-path translator mode (exec.c translate_program, OHOS). Until now the MLN path translated
+    // with the translate.c defaults (switch(pc) state machine, dynamic stacks, bitwise half, safe minmax); the第八期
+    // 8-2 GLSL dump diff showed the NVN golden shaders are the structured form (if/for, static stacks, native half,
+    // #define fmin min, CBP/cbw6). LARECOMP_MLN_NVTRANS=0 restores the old defaults for A/B.
+    // maxwell_cb_window stays off: MLN has no CBP binding (binding 23) yet.
+    {
+        static int nvtrans = -1;
+        if (nvtrans < 0) { const char *e = getenv("LARECOMP_MLN_NVTRANS"); nvtrans = !(e && *e && atoi(e) == 0); }
+        maxwell_brx_window = nvtrans != 0;
+        maxwell_static_stacks = nvtrans != 0;
+        maxwell_structured = nvtrans != 0;
+        maxwell_struct_skips = nvtrans != 0;
+        maxwell_no_switch = false;
+        maxwell_no_local_struct = false;
+        maxwell_native_half = nvtrans != 0;
+        maxwell_fast_minmax = nvtrans != 0;
+        maxwell_cb_window = false;
+    }
     ShaderInfo *si = maxwell_translate_bounded((const uint8_t *)(uintptr_t)code, max_size, csize, stage, &k);
     if (si && out_gmemf)
         *out_gmemf = (uint8_t)((si->uses_gmem_map ? 1u : 0u) | (si->uses_gmem_store ? 2u : 0u) | (si->uses_gmem ? 4u : 0u));
