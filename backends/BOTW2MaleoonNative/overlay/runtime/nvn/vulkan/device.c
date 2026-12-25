@@ -3487,6 +3487,12 @@ void vk_mln_count_frame(void) {
 }
 bool vk_mln_present_image(VkImage img, VkImageView view, int old_layout, int src_w, int src_h) {
     if (!g_vk.dev || !g_vk.swapchain || !img || !view) return false;
+#if defined(__ANDROID__) || defined(__OHOS__)
+    // b124: vsync_update measures the hand-over delay (vs_delay) from present_asked - the legacy path sets it in
+    // vk_present_now. Without it backend_vsync_offset never answers on the MLN path: the framepace grid (mln_shim.c
+    // sh_present_pace) could not hold its phase to the display's vsync.
+    present_asked = plat_now_ns();
+#endif
     static const float black[4] = {0, 0, 0, 1};
     if (!vk_frame_begin(black)) return false;
     VkCommandBuffer cb = vk_cmd();

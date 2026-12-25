@@ -270,7 +270,89 @@ MSHIM(nvnQueueFenceSync) {
     nvn_probe_cnt("fence");
     nvn_probe_ev("mln.fence", SH_A(1), s ? s->seq : 0, 0, 0);
 }
+// ---- window ----
+typedef struct MlnWindowObj {
+    int num, active, interval, next;
+    int crop[4];
+    uint64_t textures[8];
+} MlnWindowObj;
+
+// b124: frame limiter, the NVN path's (upstream objects.c nvnQueuePresentTexture). BOTW asks for a present interval of
+// 2 (30 fps; its world steps 1/30 s a frame). With framepace on (default) presents sit on framepace's grid
+// (framepace_period_ns) and the grid's phase is held to the display's vsync (backend_vsync_offset); with framepace off
+// the game's vsync count is waited on. Before this the MLN present only slept LARECOMP_MLN_PACE_MS (16) after
+// presenting: the period was work + 16 ms (~31 fps, 30-34 ms jitter) where NVN holds 30.0 fps on a 33.33 ms grid (0096).
+static void sh_present_pace(int interval) {
+    extern bool framepace_on(void);
+    extern int framepace_target(void);
+    extern uint64_t framepace_period_ns(void);
+    extern void framepace_presented(uint64_t t, bool on_grid);
+    extern bool backend_vsync_offset(uint64_t t, uint64_t grid, int64_t *off, uint64_t *period);
+    extern int fps_mode_now(void);
+    extern uint64_t plat_now_ns(void);
+    extern void plat_sleep_until_ns(uint64_t t);
+    extern volatile uint64_t g_vsync_count;
+    extern __thread uint64_t g_blocked_ns;
+    static int on = -1;
+    static uint64_t last_vs;
+    if (on < 0) on = !getenv("LARECOMP_PRESENT_WAIT") || atoi(getenv("LARECOMP_PRESENT_WAIT"));
+    if (!on) return;
+    int mode = fps_mode_now();
+    int cap = mode == 2 || mode == 4 || mode == 5 ? 1 : mode == 3 ? 3 : 2;  // (20: 3; 45, 120: 60's)
+    int n = interval > cap ? interval : cap;
+    if (framepace_on()) {
+        static uint64_t last;
+        static int steer;  // the grid moving back by small steps: 1 later, -1 earlier (the same way round)
+        static int64_t steered;  // ... this far so far; past a whole vsync it is not working: left until a restart
+        static bool stuck;
+        uint64_t period = framepace_period_ns(), target = last + period, t0 = plat_now_ns();
+        if (last && t0 < target) plat_sleep_until_ns(target);
+        uint64_t t1 = plat_now_ns();
+        g_blocked_ns += t1 - t0;
+        static int catchup_env = -2;
+        if (catchup_env == -2) catchup_env = getenv("LARECOMP_PACE_CATCHUP") ? atoi(getenv("LARECOMP_PACE_CATCHUP")) : -1;
+        int catchup = catchup_env > 0 ? catchup_env : mode == 5 && framepace_target() == 120 ? 3 : 1;
+        bool on_grid = last && t1 < target + period * (uint64_t)catchup;
+        last = on_grid ? target : t1;
+        framepace_presented(last, on_grid);
+        int64_t off;
+        uint64_t vp;
+        if (backend_vsync_offset(last + period, period, &off, &vp)) {
+            if (!steer && !stuck && (off > 500000 || off < -500000)) steer = off > 0 ? 1 : -1, steered = 0;
+            if (!on_grid) {
+                static int logged;
+                if (logged++ < 20) LOG("[pace] the grid starts again %+.2f ms from the vsync's half\n", off / 1e6);
+                last += off, steer = 0, stuck = false;
+            } else if (steer) {
+                int64_t want = off, quarter = (int64_t)vp / 4;
+                if (off && (off > 0) != (steer > 0))  // (past the half, or round the far side)
+                    want = off < quarter && off > -quarter ? 0 : off + (steer > 0 ? (int64_t)vp : -(int64_t)vp);
+                int64_t step = want > 250000 ? 250000 : want < -250000 ? -250000 : want;
+                last += step;
+                steered += step < 0 ? -step : step;
+                if (step == want) steer = 0;
+                else if (steered > (int64_t)vp) {
+                    static int logged;
+                    if (logged++ < 20) LOG("[pace] the grid's phase does not follow: left as it is\n");
+                    steer = 0, stuck = true;
+                }
+            }
+        }
+    } else {
+        uint64_t want = last_vs + (uint64_t)n, t0 = plat_now_ns();
+        while (__atomic_load_n(&g_vsync_count, __ATOMIC_RELAXED) < want) usleep(500);
+        g_blocked_ns += plat_now_ns() - t0;
+        last_vs = __atomic_load_n(&g_vsync_count, __ATOMIC_RELAXED);
+    }
+}
+
 MSHIM(nvnQueuePresentTexture) {
+    MlnWindowObj *win = SH_A(1) ? (MlnWindowObj *)SH_HOST(SH_A(1)) : NULL;
+    int interval = win ? win->interval : 2;
+    // LARECOMP_MLN_PACE_MS=<ms>: the old fixed sleep after the present (0: no limit), for A/B tests; unset: b124 limiter.
+    static int pace_ms = -2;
+    if (pace_ms == -2) pace_ms = getenv("LARECOMP_MLN_PACE_MS") ? atoi(getenv("LARECOMP_MLN_PACE_MS")) : -1;
+    if (pace_ms < 0) sh_present_pace(interval);  // (like NVN: the wait comes before the present goes out)
     const char *vke = getenv("LARECOMP_MLN_VK");
     if (vke && *vke && strcmp(vke, "0") != 0) {
         static uint32_t n;
@@ -279,20 +361,9 @@ MSHIM(nvnQueuePresentTexture) {
         if (th < 8) { uint64_t g = mlnShimWindowTexture(SH_A(1), (int)th); if (g) th = g; }  // small value = window texture index
         if (!mln_nopresent()) mlnVkPresent(th);
     }
-    {   // present pacing (the legacy present blocks on the display; without it the game loop runs uncapped)
-        static int pace = -2;
-        if (pace == -2) pace = getenv("LARECOMP_MLN_PACE_MS") ? atoi(getenv("LARECOMP_MLN_PACE_MS")) : 16;
-        if (pace > 0) usleep((useconds_t)pace * 1000);
-    }
+    if (pace_ms > 0) usleep((useconds_t)pace_ms * 1000);
     SH_RET(0);
 }
-
-// ---- window ----
-typedef struct MlnWindowObj {
-    int num, active, interval, next;
-    int crop[4];
-    uint64_t textures[8];
-} MlnWindowObj;
 
 MSHIM(nvnWindowBuilderSetDefaults) { memset((uint8_t *)SH_AP(0) + 8, 0, 0x20); sh_wr32(SH_AP(0), 0x20, 1); }
 MSHIM(nvnWindowBuilderSetDevice) { sh_wrptr(SH_AP(0), 0, SH_AP(1)); }
