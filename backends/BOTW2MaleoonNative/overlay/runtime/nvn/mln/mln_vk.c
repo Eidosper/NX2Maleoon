@@ -16,6 +16,7 @@
 #include "mln_lower.h"
 #include "mln_shader.h"
 #include "../vulkan/passdbg.h"  // (pass debugger: passdump / skipfs / attctl; passdbg.c)
+#include "../vulkan/nvn_probe.h"  // (LARECOMP_PROBE=1: game-visible event probe, shared with the NVN path)
 #include "../vulkan/vk.h"
 #include "../vulkan/shaders.h"
 #include "../maxwell/shader.h"
@@ -2168,6 +2169,8 @@ static void vk_dispatch(void *u, uint64_t program, uint32_t gx, uint32_t gy, uin
     (void)u; (void)program; (void)gx; (void)gy; (void)gz; (void)st;
     g_hook_dispatch++; MISS(MS_DISPATCH);
     ring_push(6, gx, gy, gz, program);
+    nvn_probe_cnt("dispatch");
+    nvn_probe_ev("mln.dispatch", program, gx, gy, gz);
 }
 
 // ================================================================ b94: pass-image dump (passdump frame only)
@@ -2307,8 +2310,11 @@ static void vk_report_counter(void *u, uint32_t type, uint64_t addr) {
         uint64_t ns = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
         frame_ts = (uint64_t)((unsigned __int128)ns * 384 / 625);
     }
+    uint64_t p0 = out[0], p1 = out[1];  // (probe: what the game left in the slot since our last write)
     out[0] = type == 1 ? (samples_n += 1u << 20) : 0;
     out[1] = frame_ts;
+    nvn_probe_cnt("rc");
+    nvn_probe_rc("mln", type, addr, p0, p1, out[0], out[1]);
 }
 
 static void vk_barrier(void *u, const MlnOpBarrier *b) {
@@ -2416,6 +2422,7 @@ void mlnVkPresent(uint64_t guest_tex_handle) {
             g_miss_src[MS_DESC_ALLOC], g_miss_src[MS_DRAW_CTX], g_miss_src[MS_DRAW_NOREND], g_miss_src[MS_DRAW_NOSHD],
             g_miss_src[MS_DRAW_NOPAIR], g_miss_src[MS_DRAW_NOPIPE], g_miss_src[MS_DRAW_IB], g_miss_src[MS_DISPATCH],
             g_clrtex_done);
+    nvn_probe_flush("mln", g_frames);  // (LARECOMP_PROBE=1: per-16-present counter line, same tags as the NVN path)
 }
 int mlnVkReady(void) { return vk_on() && have_device() ? 1 : 0; }
 uint32_t mlnVkMissingCount(void) { return g_missing; }

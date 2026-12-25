@@ -8,6 +8,7 @@
 // guest offset 8 marks an object initialized under MLN; the texture builder keeps the NVN 55 layout.
 #include "mln_shim.h"
 #include "../tegra.h"
+#include "../vulkan/nvn_probe.h"  // (LARECOMP_PROBE=1: game-visible event probe, shared with the NVN path)
 
 #include <pthread.h>
 #include <stdlib.h>
@@ -259,6 +260,8 @@ static int mln_texlog(void) {
     return v;
 }
 MSHIM(nvnTextureFlushTexels) {
+    nvn_probe_cnt("texflush");
+    nvn_probe_ev("mln.texflush", SH_A(0), 0, 0, 0);
     if (mln_texlog()) {
         MlnTexture *t = tex_of(SH_A(0));
         if (t) LOG("[mln] FlushTexels tex=%p id=%u fmt=0x%x %dx%d flags=0x%x storage=%#llx\n", (void *)t, t->debug_id, t->format,
@@ -268,6 +271,8 @@ MSHIM(nvnTextureFlushTexels) {
 }
 
 MSHIM(nvnTextureWriteTexels) {
+    nvn_probe_cnt("texwrite");
+    nvn_probe_ev("mln.texwrite", SH_A(0), SH_A(2), SH_A(4), SH_A(5));
     MlnTexture *t = tex_of(SH_A(0));
     const int32_t *r = (const int32_t *)SH_AP(2);
     if (!t || !r || !t->storage_addr) return;
@@ -780,6 +785,8 @@ MSHIM(nvnCommandBufferSetMemoryCallback) { MshCmd *m = sh_cmd(SH_A(0)); if (m) m
 MSHIM(nvnCommandBufferSetMemoryCallbackData) { MshCmd *m = sh_cmd(SH_A(0)); if (m) m->callback_data = SH_A(1); }
 
 MSHIM(nvnCommandBufferCallCommands) {
+    nvn_probe_cnt("call");
+    nvn_probe_ev("mln.call", SH_A(0), SH_A(1), SH_A(2), 0);
     mlnShimCmdLock();
     MshCmd *m = sh_cmd(SH_A(0));
     if (!m || !m->cb) { mlnShimCmdUnlock(); return; }
@@ -1097,10 +1104,13 @@ MSHIM(nvnCommandBufferSetTiledCacheTileSize) {
 MSHIM(nvnCommandBufferReportCounter) {
     MshCmd *m = sh_cmd(SH_A(0));
     if (m) mlnCmdReportCounterAt(m->cb, (uint32_t)SH_A(1), SH_A(2));
+    nvn_probe_ev("mln.cmdrc", SH_A(1), SH_A(2), 0, 0);
 }
 MSHIM(nvnCommandBufferResetCounter) {
     MshCmd *m = sh_cmd(SH_A(0));
     if (m) mlnCmdResetCounter(m->cb, (uint32_t)SH_A(1));
+    nvn_probe_cnt("resetc");
+    nvn_probe_ev("mln.resetc", SH_A(1), 0, 0, 0);
 }
 
 MSHIM(nvnCommandBufferUpdateUniformBuffer) {
@@ -1138,6 +1148,7 @@ MSHIM(nvnCommandBufferClearTexture) {
 MSHIM(nvnCommandBufferDispatchCompute) {
     MshCmd *m = sh_cmd(SH_A(0));
     if (m) mlnCmdDispatch(m->cb, (uint32_t)SH_A(1), (uint32_t)SH_A(2), (uint32_t)SH_A(3));
+    nvn_probe_cnt("cmddispatch");
 }
 
 // Draw ABI (as legacy records it, r->x[0..] after the cmd pointer):

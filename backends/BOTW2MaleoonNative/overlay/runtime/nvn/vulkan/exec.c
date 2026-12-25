@@ -34,6 +34,7 @@
 #include "shader_meta_cache.h"
 #include "vk.h"
 #include "passdbg.h"  // (pass debugger: passdump / skipfs / attctl; passdbg.c, shared with the MLN path)
+#include "nvn_probe.h"  // (LARECOMP_PROBE=1: game-visible event probe, shared with the MLN path)
 #include "zihao_step1.h"  // (Zihao Step 1: read-only frame record, off unless LARECOMP_ZIHAO_ANALYZE=1)
 #include "../../ohos_hdr.h"
 #include "../../ohos_fg.h"
@@ -3121,6 +3122,7 @@ const char *renderer_stats(void) {
         extern void vk_texture_trace_tick(void);
         vk_texture_trace_tick();
     }
+    nvn_probe_flush("nvn", vk_frame_counter());  // (LARECOMP_PROBE=1: same stats line cadence as the [vk] stats)
     return stats_text;
 }
 
@@ -15284,7 +15286,7 @@ static void exec_list(uint64_t handle, int depth) {
                 }
             }
             break;
-        case CMD_DISPATCH: dispatch_compute((uint32_t)r->x[0], (uint32_t)r->x[1], (uint32_t)r->x[2]); break;
+        case CMD_DISPATCH: nvn_probe_cnt("dispatch"); nvn_probe_ev("nvn.dispatch", r->x[0], r->x[1], r->x[2], 0); dispatch_compute((uint32_t)r->x[0], (uint32_t)r->x[1], (uint32_t)r->x[2]); break;
         case CMD_DRAW_ARRAYS: frame_draws++; draw(r, false); split_long_pass(); break;
         case CMD_DRAW_ELEMENTS: frame_draws++; draw(r, true); split_long_pass(); break;
         case CMD_UPDATE_UNIFORM_BUFFER: {
@@ -15306,6 +15308,7 @@ static void exec_list(uint64_t handle, int depth) {
         }
         case CMD_BARRIER: snapshots_flush_fb_dirty("barrier"); break;
         case CMD_FENCE_SYNC: {
+            nvn_probe_cnt("fencesync_cmd");
             static int fence_flush = -1;
             if (fence_flush < 0) fence_flush = getenv("LARECOMP_FENCE_FLUSH") ? 1 : 0;
             if (fence_flush) renderer_flush();
@@ -15347,11 +15350,14 @@ static void exec_list(uint64_t handle, int depth) {
             static int samples = -1;
             static uint64_t samples_n;
             if (samples < 0) samples = !getenv("LARECOMP_SAMPLES_PASSED") || atoi(getenv("LARECOMP_SAMPLES_PASSED")) != 0;
+            uint64_t pr0 = out[0], pr1 = out[1];  // (probe: what the game left in the slot since our last write)
             out[0] = type == 1 && samples ? (samples_n += 1u << 20) : 0;
             out[1] = frozen ? frame_ts : mode == 3 ? SDL_GetTicksNS() : ns_to_gpu_ticks(plat_now_ns());  // (3 legacy: ns, the old bug)
             static uint64_t *prev_out;  // (frame pacing: the pair's start)
             if (!frozen && (mode == 0 || mode == 2)) out[1] = pace_end_counter(prev_out, out, out[1]);
             prev_out = out;
+            nvn_probe_cnt("rc");
+            nvn_probe_rc("nvn", type, (uint64_t)(uintptr_t)out, pr0, pr1, out[0], out[1]);
             {   // (test) LARECOMP_TEST_COUNTER_DELAY_MS=<ms>: stall the host after a frame's first counter - a slow CPU
                 // (LARECOMP_TEST_SLOW_AT=<frame>:<count>: only those presented frames, 40 ms unless the delay is set:
                 // the game's dynamic resolution drops at a known frame)

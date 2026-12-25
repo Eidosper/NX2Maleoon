@@ -6,6 +6,7 @@
 #include "mln_shim.h"
 #include <unistd.h>
 #include "mln_vk.h"
+#include "../vulkan/nvn_probe.h"  // (LARECOMP_PROBE=1: game-visible event probe, shared with the NVN path)
 MlnCmdBuffer *mlnShimResolveCmd(uint64_t h);  // (mln_shim_more.c)
 void mlnShimCmdLock(void);                     // (mln_shim_more.c, b119)
 void mlnShimCmdUnlock(void);
@@ -172,6 +173,8 @@ MSHIM(nvnDeviceGetInteger) {
 }
 MSHIM(nvnDeviceGetTimestampInNanoseconds) {  // Switch GPU ticks: 614.4 MHz -> ns
     uint64_t ticks = SH_A(1) ? sh_rd64(SH_AP(1), 8) : 0;
+    nvn_probe_cnt("ts");
+    nvn_probe_ev("mln.ts", ticks, 0, 0, 0);
     SH_RET((ticks / 384) * 625 + ((ticks % 384) * 625) / 384);
 }
 MSHIM(nvnDeviceSetWindowOriginMode) {
@@ -230,6 +233,7 @@ MSHIM(nvnQueueSubmitCommands) {
     const char *vke = getenv("LARECOMP_MLN_VK");
     if (!vke || !*vke || strcmp(vke, "0") == 0) return;
     if (mln_nolower()) return;
+    nvn_probe_cnt("submit");
     mlnShimCmdLock();  // b119: hold off the recording threads while the frozen lists are walked (they evict ring slots)
     uint32_t n = (uint32_t)SH_A(1);
     const uint64_t *h = (const uint64_t *)SH_AP(2);
@@ -252,7 +256,7 @@ MSHIM(nvnQueueSubmitCommands) {
     mlnVkSubmitFrame();
     mlnShimCmdUnlock();
 }
-MSHIM(nvnQueueFlush) { (void)c; }
+MSHIM(nvnQueueFlush) { (void)c; nvn_probe_cnt("flush"); }
 static uint64_t g_mln_sync_seq;
 static MlnSync *sh_sync_of(uint64_t guest) {
     if (!guest) return NULL;
@@ -263,6 +267,8 @@ static MlnSync *sh_sync_of(uint64_t guest) {
 MSHIM(nvnQueueFenceSync) {
     MlnSync *s = sh_sync_of(SH_A(1));
     if (s) { s->signaled = true; s->seq = ++g_mln_sync_seq; }
+    nvn_probe_cnt("fence");
+    nvn_probe_ev("mln.fence", SH_A(1), s ? s->seq : 0, 0, 0);
 }
 MSHIM(nvnQueuePresentTexture) {
     const char *vke = getenv("LARECOMP_MLN_VK");
@@ -319,10 +325,14 @@ MSHIM(nvnWindowSetCrop) {
 MSHIM(nvnWindowAcquireTexture) {
     MlnWindowObj *w = (MlnWindowObj *)SH_HOST(SH_A(0));
     if (SH_A(1)) { MlnSync *s = sh_sync_of(SH_A(1)); if (s) s->signaled = true; }
+    uint64_t idx = 0;
     if (w) {
+        idx = (uint64_t)w->next;
         if (SH_A(2)) sh_wr32(SH_AP(2), 0, (uint32_t)w->next);
         w->next = (w->next + 1) % (w->active ? w->active : 1);
     }
+    nvn_probe_cnt("acq");
+    nvn_probe_ev("mln.acq", SH_A(0), SH_A(1), idx, SH_A(2));
     SH_RET(0);  // NVN_WINDOW_ACQUIRE_TEXTURE_RESULT_SUCCESS
 }
 
@@ -334,7 +344,10 @@ MSHIM(nvnSyncInitialize) {
 }
 MSHIM(nvnSyncWait) {
     MlnSync *s = SH_A(0) ? (MlnSync *)SH_HOST(SH_A(0)) : NULL;
+    uint32_t was = s && s->signaled;
     if (s) s->signaled = true;
+    nvn_probe_cnt("syncwait");
+    nvn_probe_ev("mln.syncwait", SH_A(0), SH_A(1), was, 1);
     SH_RET(1);  // NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED
 }
 
@@ -359,11 +372,11 @@ MSHIM(nvnMemoryPoolFinalize) {
     if (SH_A(0)) { free(SH_HOST(SH_A(0))); SH_HOST(SH_A(0)) = NULL; }
 }
 MSHIM(nvnMemoryPoolSetDebugLabel) { (void)c; }
-MSHIM(nvnMemoryPoolMap) { MlnMemoryPool *p = (MlnMemoryPool *)SH_HOST(SH_A(0)); SH_RET(p ? (uint64_t)(uintptr_t)p->storage : 0); }
+MSHIM(nvnMemoryPoolMap) { nvn_probe_cnt("poolmap"); MlnMemoryPool *p = (MlnMemoryPool *)SH_HOST(SH_A(0)); SH_RET(p ? (uint64_t)(uintptr_t)p->storage : 0); }
 MSHIM(nvnMemoryPoolGetBufferAddress) { MlnMemoryPool *p = (MlnMemoryPool *)SH_HOST(SH_A(0)); SH_RET(p ? (uint64_t)(uintptr_t)p->storage : 0); }
 MSHIM(nvnMemoryPoolGetFlags) { MlnMemoryPool *p = (MlnMemoryPool *)SH_HOST(SH_A(0)); SH_RET(p ? p->flags : 0); }
-MSHIM(nvnMemoryPoolFlushMappedRange) { (void)c; }  // (M2-c lowering will track written ranges for GPU visibility)
-MSHIM(nvnMemoryPoolInvalidateMappedRange) { (void)c; }
+MSHIM(nvnMemoryPoolFlushMappedRange) { (void)c; nvn_probe_cnt("flushrng"); nvn_probe_ev("mln.flushrng", SH_A(0), SH_A(1), SH_A(2), 0); }  // (M2-c lowering will track written ranges for GPU visibility)
+MSHIM(nvnMemoryPoolInvalidateMappedRange) { (void)c; nvn_probe_cnt("invalrng"); nvn_probe_ev("mln.invalrng", SH_A(0), SH_A(1), SH_A(2), 0); }
 MSHIM(nvnMemoryPoolMapVirtual) {
     // Whole-pool contiguous alias (BOTW maps its 120 MiB virtual texture heap onto one physical pool before creating
     // textures): GPU addresses are CPU addresses here, so a contiguous alias is a pointer, never a copy. Partial or
@@ -413,7 +426,7 @@ MSHIM(nvnBufferInitialize) {
 }
 MSHIM(nvnBufferFinalize) { (void)c; }
 MSHIM(nvnBufferSetDebugLabel) { (void)c; }
-MSHIM(nvnBufferMap) { SH_RET(SH_A(0) ? sh_rd64(SH_AP(0), 0) : 0); }
+MSHIM(nvnBufferMap) { nvn_probe_cnt("bufmap"); SH_RET(SH_A(0) ? sh_rd64(SH_AP(0), 0) : 0); }
 MSHIM(nvnBufferGetAddress) { SH_RET(SH_A(0) ? sh_rd64(SH_AP(0), 0) : 0); }
 
 // ---- shim table ----
