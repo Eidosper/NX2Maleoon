@@ -213,6 +213,9 @@ MSHIM(nvnTextureInitialize) {
     t->storage_addr = pool ? (uint64_t)(uintptr_t)pool->storage + t->pool_offset : 0;
     TexLayout L;
     bld_layout(b, &L);
+    t->depth = L.depth;  // b151: 0x18 is the layer count for array targets (2D array / cube): depth stays 1
+                          // (was: depth = layers -> the upload layout treated an array as a 3D texture: lsize x layers, only
+                          // layer 0 uploaded, mip offsets x layers -> every array texture (terrain 83/100 layers, ...) wrong)
     t->layers = (int32_t)(L.layers ? L.layers : 1);
     t->block_height_log2 = L.block_height_log2;
     t->block_depth_log2 = L.block_depth_log2;

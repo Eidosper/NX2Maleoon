@@ -83,6 +83,72 @@ static uint32_t g_tex_new, g_tex_uploads, g_tex_skip_comp, g_tex_skip_fmt, g_tex
 static uint32_t g_tex_bc;  // b107: BC textures created (CPU-decoded at upload)
 static uint32_t g_bcdecodes;
 static int g_rtv_probe;    // b108: temporary diagnostic (first 40 passes' color0 view: has_view / setmask / format)
+
+// b150 probe (diagnostics only): how the game uses NVN texture views on render targets and array textures.
+//   rtview#N  : one line per new render-target signature (first 40) - formats, layers, view setmask / layer range / level
+//   rtstats   : running counters printed with the present line (layer views, level views, duplicate slots, array texs)
+//   arrtex#N  : first 40 array textures created (format / size / layers / target)
+//   texskip*  : the textures vk_tex_upload_now skips as too big / zero size (with sizes)
+static uint32_t g_prt_calls, g_prt_arr, g_prt_layer, g_prt_layernz, g_prt_lvl, g_prt_dup, g_prt_darr, g_prt_dlayer, g_prt_dlvl,
+    g_prt_txbv;
+static uint32_t g_prt_hash[64];
+static int g_prt_nseen;
+static uint32_t g_arrtex_n, g_arrtex_log, g_texskip_log;
+
+static void prt_probe(const MlnRenderTargets *rt, uint32_t nc) {
+    g_prt_calls++;
+    uint32_t h = 2166136261u;
+    int dup = 0;
+    for (uint32_t i = 0; i < nc; i++) {
+        const MlnTexture *mt = rt->color[i];
+        if (!mt) continue;
+        if (mt->layers > 1) g_prt_arr++;
+        for (uint32_t j = 0; j < i; j++)
+            if (rt->color[j] == mt) dup = 1;
+        uint32_t sm = rt->color_has_view[i] ? rt->color_view[i].setmask : 0;
+        if (sm & 2) { g_prt_layer++; if (rt->color_view[i].layer_min || rt->color_view[i].layer_max) g_prt_layernz++; }
+        if (sm & 1) g_prt_lvl++;
+        uint32_t v[8] = {(uint32_t)mt->format, (uint32_t)mt->layers, (uint32_t)mt->width, (uint32_t)mt->height, sm,
+                         (uint32_t)rt->color_view[i].layer_min, (uint32_t)rt->color_view[i].layer_max,
+                         (uint32_t)rt->color_view[i].level_min};
+        for (int k = 0; k < 8; k++) h = (h ^ v[k]) * 16777619u;
+    }
+    if (dup) g_prt_dup++;
+    if (rt->depth) {
+        if (rt->depth->layers > 1) g_prt_darr++;
+        uint32_t sm = rt->depth_has_view ? rt->depth_view.setmask : 0;
+        if (sm & 2) g_prt_dlayer++;
+        if (sm & 1) g_prt_dlvl++;
+        uint32_t v[6] = {(uint32_t)rt->depth->format, ((uint32_t)rt->depth->width << 16) | ((uint32_t)rt->depth->height & 0xffff),
+                         (uint32_t)rt->depth->layers, sm, (uint32_t)rt->depth_view.layer_min, (uint32_t)rt->depth_view.layer_max};
+        for (int k = 0; k < 6; k++) h = (h ^ v[k]) * 16777619u;
+    } else {
+        h = (h ^ 0xdeadbeefu) * 16777619u;
+    }
+    for (int i = 0; i < g_prt_nseen; i++)
+        if (g_prt_hash[i] == h) return;
+    if (g_prt_nseen >= 40) return;
+    g_prt_hash[g_prt_nseen++] = h;
+    char b[900];
+    int w = snprintf(b, sizeof b, "[mln] rtview#%d %ux%u nc=%u", g_prt_nseen, nc ? (unsigned)rt->color[0]->width : 0u,
+                     nc ? (unsigned)rt->color[0]->height : 0u, nc);
+    for (uint32_t i = 0; i < nc && (size_t)w < sizeof b - 64; i++) {
+        const MlnTexture *mt = rt->color[i];
+        if (!mt) { w += snprintf(b + w, sizeof b - (size_t)w, " c%u=none", i); continue; }
+        w += snprintf(b + w, sizeof b - (size_t)w, " c%u:%x/%ux%uL%u/sm%x/%d..%d@%d/%x", i, mt->format, (unsigned)mt->width,
+                      (unsigned)mt->height, (unsigned)mt->layers, rt->color_has_view[i] ? rt->color_view[i].setmask : 0u,
+                      (int)rt->color_view[i].layer_min, (int)rt->color_view[i].layer_max, (int)rt->color_view[i].level_min,
+                      rt->color_has_view[i] ? rt->color_view[i].format : 0u);
+    }
+    if ((size_t)w < sizeof b - 64)
+        w += snprintf(b + w, sizeof b - (size_t)w, " d=%x/%ux%uL%u/sm%x/%d..%d",
+                      rt->depth ? rt->depth->format : 0u, rt->depth ? (unsigned)rt->depth->width : 0u,
+                      rt->depth ? (unsigned)rt->depth->height : 0u, rt->depth ? (unsigned)rt->depth->layers : 0u,
+                      rt->depth_has_view ? rt->depth_view.setmask : 0u, (int)rt->depth_view.layer_min,
+                      (int)rt->depth_view.layer_max);
+    if (dup) snprintf(b + (w < (int)sizeof b ? w : (int)sizeof b - 1), sizeof b - (size_t)(w < (int)sizeof b ? w : (int)sizeof b - 1), " DUP");
+    LOG("%s\n", b);
+}
 static uint32_t g_vb_copies, g_ib_copies, g_ib_u8, g_span_new, g_span_hit;
 static uint32_t g_partial_clears, g_gmem_pairs, g_pipe_fail_logged, g_shader_missing;
 static uint32_t g_clr_sub;  // b73: clears that did not cover the whole target (scissor-limited), i.e. clears the guest scissor restricts
@@ -376,6 +442,8 @@ static VkSpan rscale_identity_span(void) {
 }
 
 // ================================================================ texture image cache
+// b152: a 2D view of one (mip level, array layer) for render targets bound through a view that selects a layer / level.
+typedef struct MlnVkSlice { VkImageView v; uint32_t lv, ly; VkFormat fmt; } MlnVkSlice;
 typedef struct MlnVkTex {
     MlnTexture *src;
     VkImage img;
@@ -414,6 +482,8 @@ typedef struct MlnVkTex {
     uint32_t wgen;
     uint32_t check_frame;
     uint8_t nalt;
+    MlnVkSlice *slice;      // b152: (lv, ly, fmt) slice views for layered / mip-level render targets
+    uint32_t nslice, cslice;
 } MlnVkTex;
 
 static MlnVkTex *g_tex;
@@ -546,6 +616,15 @@ static MlnVkTex *vk_tex_get(MlnTexture *t) {
     e.src = t; e.w = (uint32_t)t->width; e.h = (uint32_t)t->height;
     e.layers = t->layers > 0 ? (uint32_t)t->layers : 1;
     e.levels = t->levels > 0 ? (uint32_t)t->levels : 1;
+    if (e.layers > 1) {  // b150 probe: array textures (and their views)
+        g_arrtex_n++;
+        if (g_arrtex_log < 40) {
+            g_arrtex_log++;
+            LOG("[mln] arrtex#%u fmt=0x%x vf=%d %dx%dx%u layers=%u levels=%u target=%u flags=%x storage=%llu\n", g_arrtex_log,
+                t->format, (int)vf, t->width, t->height, t->depth, e.layers, e.levels, t->target, t->flags,
+                (unsigned long long)t->storage_addr);
+        }
+    }
     e.fmt = vf;
     e.src_fmt = src_vf;
     e.bc_bpp = bc_bpp;
@@ -666,6 +745,54 @@ static VkImageView vk_tex_fmt_view(MlnVkTex *vt, VkFormat want) {
     return v;
 }
 
+// b152: the view a render target is drawn through when the bound NVN texture view selects a layer and/or mip level
+// (MlnTextureView setmask 2 / 1: layer_min / level_min).  BOTW's sun shadow map is an 896x896x3 depth array drawn per
+// cascade, the pause menu's 8x8x8 colour LUT is drawn slice by slice (8 targets), 32x32 / 1x1 arrays per layer.
+// Before this the layer / level was ignored: every such draw went to layer 0 / level 0 (only the last cascade of the
+// shadow map existed -> the black terrain shadows).  The legacy path renders through a 2D view of exactly (lv0, ly0)
+// too (upstream textures.c vk_view, render=true: vk_image_view(2D, fmt, lv0, 1, ly0, 1)).
+static uint32_t g_rtslice_views;
+static VkImageView vk_tex_slice_view(MlnVkTex *vt, uint32_t lv, uint32_t ly, VkFormat fmt) {
+    if (!fmt) fmt = vt->fmt;
+    if (lv == 0 && ly == 0 && vt->layers <= 1 && vt->levels <= 1 && fmt == vt->fmt) return vt->view;
+    if (lv >= vt->levels) lv = 0;
+    if (ly >= vt->layers) ly = 0;
+    for (uint32_t i = 0; i < vt->nslice; i++)
+        if (vt->slice[i].lv == lv && vt->slice[i].ly == ly && vt->slice[i].fmt == fmt) return vt->slice[i].v;
+    const MlnTexture *t = vt->src;
+    VkImageViewCreateInfo vci;
+    memset(&vci, 0, sizeof vci);
+    vci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    vci.image = vt->img;
+    vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vci.format = fmt;
+    vci.subresourceRange.aspectMask = tex_aspect(t);
+    vci.subresourceRange.baseMipLevel = lv;
+    vci.subresourceRange.levelCount = 1;
+    vci.subresourceRange.baseArrayLayer = ly;
+    vci.subresourceRange.layerCount = 1;
+    uint32_t sig = 0;
+    VkComponentMapping ide = {VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY,
+                               VK_COMPONENT_SWIZZLE_IDENTITY};
+    vci.components = (vci.subresourceRange.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT) ? mln_swz_map(t, NULL, 0, &sig) : ide;
+    VkImageView v = VK_NULL_HANDLE;
+    if (vkCreateImageView(g_vk.dev, &vci, NULL, &v) != VK_SUCCESS) return vt->view;
+    if (vt->nslice >= 128) return v;  // (cap; rare)
+    if (vt->nslice == vt->cslice) {
+        uint32_t nc = vt->cslice ? vt->cslice * 2 : 8;
+        void *np = realloc(vt->slice, (size_t)nc * sizeof *vt->slice);
+        if (!np) return v;
+        vt->slice = (MlnVkSlice *)np;
+        vt->cslice = nc;
+    }
+    vt->slice[vt->nslice].v = v; vt->slice[vt->nslice].lv = lv; vt->slice[vt->nslice].ly = ly; vt->slice[vt->nslice].fmt = fmt;
+    vt->nslice++;
+    g_rtslice_views++;
+    if (g_rtslice_views <= 16)
+        LOG("[mln] rt slice view fmt=0x%x %ux%uL%u lv=%u ly=%u (#%u)\n", t->format, vt->w, vt->h, vt->layers, lv, ly, g_rtslice_views);
+    return v;
+}
+
 // b98: the view for a texture sampled through an array sampler (sampler2DArray / samplerCubeArray).  A texture with
 static uint32_t g_arr_views;
 // layers > 1 already has an array view as its main view; a layer-1 texture (the UI font atlas: 2048x4096 R8, 1 layer,
@@ -777,7 +904,11 @@ static void vk_tex_upload_now(MlnVkTex *e) {
     if (layers > 1 && (((t->flags & 0x50) != 0) || t->target == 10)) { g_tex_skip_fmt++; return; }  // linear arrays: not handled
     uint64_t row = (uint64_t)wb * bpb;
     uint64_t layer_bytes = row * hb;
-    if (layer_bytes * layers > (256ull << 20)) { g_tex_skip_size++; return; }
+    if (layer_bytes * layers > (256ull << 20)) {
+        g_tex_skip_size++;  // b150 probe
+        if (g_texskip_log < 32) { g_texskip_log++; LOG("[mln] texskip-big fmt=0x%x %dx%u bpb=%u layers=%u levels=%u flags=%x target=%u bytes=%llu\n", t->format, w, h, bpb, layers, levels, t->flags, t->target, (unsigned long long)(layer_bytes * layers)); }
+        return;
+    }
     VkCommandBuffer cb = vk_cmd();
     // b148: flag 0x40 too - BOTW's terrain height tiles (256x256 R16, rows packed at their width; the stride field does
     // not fit their storage), as the legacy uploader treats them (upstream textures.c: linear = flags & 0x50).
@@ -827,11 +958,20 @@ static void vk_tex_upload_now(MlnVkTex *e) {
     if (t->block_height_log2) tl.block_height_log2 = t->block_height_log2;
     if (t->block_depth_log2) tl.block_depth_log2 = t->block_depth_log2;
     uint64_t lsize = tegra_layer_size(&tl);
-    if (!lsize) { g_tex_skip_size++; return; }
+    if (!lsize) {
+        g_tex_skip_size++;  // b150 probe
+        if (g_texskip_log < 32) { g_texskip_log++; LOG("[mln] texskip-lsize0 fmt=0x%x %dx%u layers=%u levels=%u flags=%x target=%u storage=%llu\n", t->format, w, h, layers, levels, t->flags, t->target, (unsigned long long)t->storage_size); }
+        return;
+    }
     uint32_t use_layers = layers;
     if ((uint64_t)use_layers * lsize > t->storage_size) {
         use_layers = (uint32_t)(t->storage_size / lsize);
-        if (!use_layers) { g_tex_skip_size++; return; }
+        if (!use_layers) {
+            g_tex_skip_size++;  // b150 probe
+            if (g_texskip_log < 32) { g_texskip_log++; LOG("[mln] texskip-layers0 fmt=0x%x %dx%u layers=%u levels=%u flags=%x target=%u storage=%llu lsize=%llu\n", t->format, w, h, layers, levels, t->flags, t->target, (unsigned long long)t->storage_size, (unsigned long long)lsize); }
+            return;
+        }
+        if (g_texskip_log < 32) { g_texskip_log++; LOG("[mln] texskip-partial fmt=0x%x %dx%u layers=%u use_layers=%u levels=%u flags=%x target=%u storage=%llu lsize=%llu\n", t->format, w, h, layers, use_layers, levels, t->flags, t->target, (unsigned long long)t->storage_size, (unsigned long long)lsize); }
     }
     e->linear_up = 0;
     e->up_row = (uint32_t)row; e->up_pitch = 0; e->up_hb = hb; e->up_layers = layers;
@@ -1088,6 +1228,7 @@ static void vk_begin_render(void *u, const MlnRenderTargets *rt, uint32_t scope_
     memset(fmts, 0, sizeof fmts);
     uint32_t nc = rt->color_count < MLN_MAX_COLOR_ATTACH ? rt->color_count : MLN_MAX_COLOR_ATTACH;
     while (nc > 0 && !rt->color[nc - 1]) nc--;
+    prt_probe(rt, nc);  // b150 probe
     uint32_t rw = 0, rh = 0;
     PassdbgAtt pd_col[MLN_MAX_COLOR_ATTACH], pd_dep;  // (pass debugger: the attachments as passdbg lists them)
     memset(pd_col, 0, sizeof pd_col);
@@ -1118,12 +1259,21 @@ static void vk_begin_render(void *u, const MlnRenderTargets *rt, uint32_t scope_
         VkImageView att_view = t->view;
         uint32_t att_fmt = mt->format;
         // b108: the render target is bound through a view that overrides the format (NVN's sRGB twin, setmask & 4).
+        // b152: ... and one that selects a layer / mip level (setmask 2 / 1): draw through that slice view.
+        VkFormat wfmt = t->fmt;
         if (rt->color_has_view[i] && (rt->color_view[i].setmask & 4) && rt->color_view[i].format) {
             VkFormat wv = vk_format(rt->color_view[i].format);
-            if (wv != VK_FORMAT_UNDEFINED && wv != t->fmt) {
-                VkImageView tv = vk_tex_fmt_view(t, wv);
-                if (tv) { fmts[i] = wv; att_view = tv; att_fmt = rt->color_view[i].format; }
-            }
+            if (wv != VK_FORMAT_UNDEFINED) { wfmt = wv; att_fmt = rt->color_view[i].format; }
+        }
+        uint32_t vlv = 0, vly = 0;
+        if (rt->color_has_view[i]) {
+            const MlnTextureView *cvv = &rt->color_view[i];
+            if ((cvv->setmask & 2) && cvv->layer_min >= 0) vly = (uint32_t)cvv->layer_min;
+            if ((cvv->setmask & 1) && cvv->level_min >= 0) vlv = (uint32_t)cvv->level_min;
+        }
+        if (vlv || vly || wfmt != t->fmt || t->layers > 1 || t->levels > 1) {
+            att_view = vk_tex_slice_view(t, vlv, vly, wfmt);
+            fmts[i] = wfmt;
         }
         if (!rw) { rw = t->w; rh = t->h; }
         if (i == 0 && g_rtv_probe < 600 && t->w >= 1900 && rt->color_has_view[0] && rt->color_view[0].setmask) {
@@ -1169,7 +1319,15 @@ static void vk_begin_render(void *u, const MlnRenderTargets *rt, uint32_t scope_
             VkRenderingAttachmentInfo a;
             memset(&a, 0, sizeof a);
             a.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
-            a.imageView = t->view;
+            {   // b152: a depth view that selects a layer (shadow-map cascades in a 3-array) / level draws into that slice
+                uint32_t dlv = 0, dly = 0;
+                if (rt->depth_has_view) {
+                    const MlnTextureView *dv = &rt->depth_view;
+                    if ((dv->setmask & 2) && dv->layer_min >= 0) dly = (uint32_t)dv->layer_min;
+                    if ((dv->setmask & 1) && dv->level_min >= 0) dlv = (uint32_t)dv->level_min;
+                }
+                a.imageView = (dlv || dly || t->layers > 1 || t->levels > 1) ? vk_tex_slice_view(t, dlv, dly, t->fmt) : t->view;
+            }
             a.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
             a.loadOp = t->has_content ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
             a.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
@@ -1294,7 +1452,13 @@ static void vk_clear_depth_stencil(void *u, uint32_t depth_enable, float depth, 
 static uint32_t g_clrtex_done, g_clrtex_log;
 static void vk_clear_texture(void *u, MlnTexture *t, const MlnTextureView *v, bool has_view, const int32_t region[6],
                              const float color[4], uint32_t mask) {
-    (void)u; (void)v; (void)has_view;
+    (void)u;
+    // b152: the view selects the layer / mip level this clear covers (legacy clears through the same view it binds)
+    uint32_t clv = 0, cly = 0;
+    if (has_view && v) {
+        if ((v->setmask & 2) && v->layer_min >= 0) cly = (uint32_t)v->layer_min;
+        if ((v->setmask & 1) && v->level_min >= 0) clv = (uint32_t)v->level_min;
+    }
     g_hook_clear++;
     if (!vk_on() || !have_device() || !t) { MISS(MS_CLRTEX); return; }
     MlnVkTex *vt = vk_tex_get(t);
@@ -1309,29 +1473,34 @@ static void vk_clear_texture(void *u, MlnTexture *t, const MlnTextureView *v, bo
     VkCommandBuffer cb = vk_cmd();
     if (vk_rendering_active()) { vk_end_rendering(cb); vk_full_barrier(cb); }  // defensive: the scope should be closed
     vk_tex_flush_pending();
+    if (clv >= vt->levels) clv = 0;
+    if (cly >= vt->layers) cly = 0;
+    int32_t cw = vt->w >> clv, ch = vt->h >> clv;
+    if (cw < 1) cw = 1;
+    if (ch < 1) ch = 1;
     VkRenderingAttachmentInfo ca;
     memset(&ca, 0, sizeof ca);
     ca.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
-    ca.imageView = vt->view;
+    ca.imageView = (clv || cly || vt->layers > 1 || vt->levels > 1) ? vk_tex_slice_view(vt, clv, cly, vt->fmt) : vt->view;
     ca.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
     ca.loadOp = vt->has_content ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
     ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
     VkRenderingInfo ri;
     memset(&ri, 0, sizeof ri);
     ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
-    ri.renderArea.extent.width = vt->w; ri.renderArea.extent.height = vt->h;
+    ri.renderArea.extent.width = (uint32_t)cw; ri.renderArea.extent.height = (uint32_t)ch;
     ri.layerCount = 1;
     ri.colorAttachmentCount = 1;
     ri.pColorAttachments = &ca;
     VkFormat fmt = vt->fmt;
     if (!vk_begin_rendering(cb, &ri, &fmt, VK_FORMAT_UNDEFINED, VK_SAMPLE_COUNT_1_BIT)) { MISS(MS_CLRTEX); return; }
     vt->has_content = 1;
-    int32_t rx = 0, ry = 0, rw = (int32_t)vt->w, rh = (int32_t)vt->h;
+    int32_t rx = 0, ry = 0, rw = cw, rh = ch;
     if (region && region[3] > 0 && region[4] > 0) { rx = region[0]; ry = region[1]; rw = region[3]; rh = region[4]; }
     if (rx < 0) { rw += rx; rx = 0; }
     if (ry < 0) { rh += ry; ry = 0; }
-    if (rw > (int32_t)vt->w - rx) rw = (int32_t)vt->w - rx;
-    if (rh > (int32_t)vt->h - ry) rh = (int32_t)vt->h - ry;
+    if (rw > cw - rx) rw = cw - rx;
+    if (rh > ch - ry) rh = ch - ry;
     if (rw > 0 && rh > 0) {
         VkClearAttachment a;
         memset(&a, 0, sizeof a);
@@ -1929,6 +2098,13 @@ static void vk_desc_bind(VkCommandBuffer cb, const MlnVkPipe *p, const MlnShader
                     wr[nw].pImageInfo = &iinfo[nw];
                     nw++;
                     continue;
+                }
+                if (tb && tb->has_view && (tb->view.setmask & 3u)) {  // b150 probe: a sampled view that restricts layers / levels
+                    g_prt_txbv++;
+                    if (g_prt_txbv <= 16)
+                        LOG("[mln] txbindview#%u tex=%x/%ux%uL%u sm=%x lay=%d..%d lvl=%d..%d stg=%d\n", g_prt_txbv, tb->texture->format,
+                            (unsigned)tb->texture->width, (unsigned)tb->texture->height, (unsigned)tb->texture->layers, tb->view.setmask,
+                            (int)tb->view.layer_min, (int)tb->view.layer_max, (int)tb->view.level_min, (int)tb->view.level_max, stg);
                 }
                 if (ty == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) iinfo[nw].sampler = VK_NULL_HANDLE;
                 else iinfo[nw].sampler = vk_smp_for(tb ? tb->sampler : NULL);
@@ -2534,6 +2710,9 @@ void mlnVkPresent(uint64_t guest_tex_handle) {
             g_miss_src[MS_DESC_ALLOC], g_miss_src[MS_DRAW_CTX], g_miss_src[MS_DRAW_NOREND], g_miss_src[MS_DRAW_NOSHD],
             g_miss_src[MS_DRAW_NOPAIR], g_miss_src[MS_DRAW_NOPIPE], g_miss_src[MS_DRAW_IB], g_miss_src[MS_DISPATCH],
             g_clrtex_done);
+    if ((g_presents & 15) == 1)
+        LOG("[mln] rtstats calls=%u arrColorSlots=%u layerView=%u(layerNZ=%u) lvlView=%u dupPass=%u depthArr=%u depthLayer=%u depthLvl=%u txbindView=%u arrtex=%u rtslice=%u\n",
+            g_prt_calls, g_prt_arr, g_prt_layer, g_prt_layernz, g_prt_lvl, g_prt_dup, g_prt_darr, g_prt_dlayer, g_prt_dlvl, g_prt_txbv, g_arrtex_n, g_rtslice_views);
     nvn_probe_flush("mln", g_frames);  // (LARECOMP_PROBE=1: per-16-present counter line, same tags as the NVN path)
 }
 int mlnVkReady(void) { return vk_on() && have_device() ? 1 : 0; }

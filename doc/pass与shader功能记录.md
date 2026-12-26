@@ -553,3 +553,12 @@ dump `f7809` = **165 passes / 339 draws / 21 个 fs key**（对比 HUD `f13307` 
 - **新增 fs / draw 层**：新位置 f2200 相对旧表新增 19 fs 全属 p7 天空预计算 / p26 夜空；13 个林克 fs 的 (vs,fs,n) 两侧一一对应，MLN 实际少提交 2–3 笔 `fb806e57`；`af04e183` 当前不可见。
 - 证据：`log\HY41F-evidence-20261226-0136..0138-*`；回单 `doc\HY41任务回单\HY41F-第九期结果回单.md`。
 - **0139/0140 更正（b148/b149，2026-12-26）**：树杈不是少发 draw —— MLN `vk_tex_upload_now` 只传了 mip level 0，fb806e57 采样的 t1/t2（BC1 256x256 L9）非 0 级是未初始化显存；b148 补齐逐级上传后**树杈直接出现**，侧面脸 a9d55e44 也正常（`RSTICK_RIGHT:25` 可脚本转视角）。「少 2–3 笔」是 cross-frame 比较的误判（见 F-035）。
+
+## 26. b150–b152：渲染目标视图 / 数组纹理 / layer·level 切片（实验 0141–0143）
+
+- **b150 探针读数（`work\cli\b150\log_run.txt`）**：`rtstats calls=152282 arrColorSlots=40332 layerView=172071(layerNZ=32463) lvlView=172071 dupPass=4920 depthArr=1312 depthLayer=21394 depthLvl=21394 txbindView=3442064 arrtex=34`；`texskip=0/0/8`。
+- **数组纹理（`arrtex`，34 个）**：`1024x1024x83 fmt=0x46`、`512x512x83 0x42`、`128x128x100 0x48`、`64x128x49`、`512x512x8 0x4b/0x49`、`512x512x8 0x25/0x2a`、`896x896x3 0x32`（三级联 shadow）、`448x448x3`、`800x450x2`、多个 `16x16x6/64x64x6` cube、`8x8x8`（LUT：b151 后 `bld_layout` 的 depth=8，layers=1；b150 时按 g32(0x18)=8 当 layers）。b150 这些全部 `use_layers=1`。
+- **渲染目标视图**：`rtview` 前 40 个新签名里 `#12` = `8x8 nc=8 c0:3f 8x8L1 sm3/0..0 c1..c7 layer 1..7`（LUT 8 槽逐 layer）；`#22/#23` `1x1 L2 layer 0/1`；`#26..#40` `32x32 L1` 逐 layer 0..14+；普通 pass 多 `sm3/0..0@0`（位被置、值为 0）。shadow 数组 = `896x896x3` 深度，`depthLayer` 2.1–2.3 万次（三级联各层分别渲染）。`dupPass` 4920 → b152 时 4106（同一纹理占多个颜色槽；NVN `pass_dup_null` 按写掩码丢被屏蔽槽，MLN 未做）。
+- **b152 切片视图创建（`rt slice view`，共 273 个，前 16 例）**：`0x25 1920x1080L1 lv=0 ly=0`、`0x3f 8x8L1 lv=0 ly=0`（LUT）、`0x25 1x1L2 lv=0 ly=0/1`、`0x1 32x32L1 lv=1..5`、`0x49 32x32L1 lv=0..3`、`0x49 32x32L1 lv=1..3`。b152 `rtstats` 末尾：`calls=138729 arrColorSlots=35897 layerView=154662(layerNZ=28939) dupPass=4106 depthArr=1120 depthLayer=17943 depthLvl=17943 txbindView=2895105 arrtex=34 rtslice=273`。
+- **画面（b152）**：纯黑阴影区消失、高草密布（`b152-now.jpeg`）；教堂+高松+岩壁+高草、林克侧背正常（`b152-rot1.jpeg` / `b152-rot1_link.png`）；松林+红土高地+河（`b152-rot2.jpeg`）；死亡之山+城堡+湖+逆光雾（`b152-rot3.jpeg`）。PLUS 暂停菜单袋子页整页正确（`b152-pause.jpeg`）：林克正面立绘（脸/眼/发/胸带/短裤/腿/脚/腰间希卡石板）、树杈图标、文字面板、分类图标；背景纯黑（模糊背景层待查）。
+- **待查**：`dupPass`；3D 纹理（8x8x8 LUT 仍建为 2D 单层，`ly>0` 会被钳回 0 —— 只在 `rt slice view` 里出现过 `8x8L1 ly=0` 一次）；采样侧 layer/level 视图；暂停菜单背景模糊层；`maxwell_cb_window`。
