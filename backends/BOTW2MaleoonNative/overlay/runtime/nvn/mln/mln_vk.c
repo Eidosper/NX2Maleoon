@@ -95,6 +95,7 @@ static uint32_t g_prt_hash[64];
 static int g_prt_nseen;
 static uint32_t g_arrtex_n, g_arrtex_log, g_texskip_log;
 
+static uint32_t g_tex3d_n, g_tex3d_log;  // b153 probe: 3D textures created
 static void prt_probe(const MlnRenderTargets *rt, uint32_t nc) {
     g_prt_calls++;
     uint32_t h = 2166136261u;
@@ -450,6 +451,8 @@ typedef struct MlnVkTex {
     VmaAllocation alloc;
     VkImageView view;
     uint32_t w, h, layers, levels;
+    uint32_t d3;            // b153: depth slices of a 3D texture (NVN target 2); 1 for everything else
+    uint8_t is3d;
     VkFormat fmt;
     // b107: source was a BC format (fmt is the decoded plain format, bc_bpp bytes per texel); src_fmt = the BC format
     VkFormat src_fmt;
@@ -616,6 +619,22 @@ static MlnVkTex *vk_tex_get(MlnTexture *t) {
     e.src = t; e.w = (uint32_t)t->width; e.h = (uint32_t)t->height;
     e.layers = t->layers > 0 ? (uint32_t)t->layers : 1;
     e.levels = t->levels > 0 ? (uint32_t)t->levels : 1;
+    // b153: 3D textures (NVN target 2: the pause menu's 8x8x8 colour LUT drawn as 8 slices in one pass, a 32x32x32
+    // volume's mips drawn slice by slice).  Made as a real VK_IMAGE_TYPE_3D image (sampler3D) with
+    // 2D_ARRAY_COMPATIBLE_BIT so the slices are rendered through 2D views (vk_tex_slice_view) - what legacy
+    // textures.c vk_view(render=true) does for a 3D target.  Before this they were 2D 1-layer images: every slice
+    // view clamped to layer 0 and all 8 LUT slots aliased the same 8x8 slice.
+    e.is3d = (uint8_t)(t->target == 2);
+    e.d3 = e.is3d ? (uint32_t)(t->depth > 0 ? t->depth : 1) : 1;
+    if (e.is3d) {
+        e.layers = 1;
+        g_tex3d_n++;
+        if (g_tex3d_log < 24) {
+            g_tex3d_log++;
+            LOG("[mln] tex3d#%u fmt=0x%x vf=%d %dx%dx%u levels=%u flags=%x storage=%llu\n", g_tex3d_log, t->format, (int)vf,
+                t->width, t->height, e.d3, e.levels, t->flags, (unsigned long long)t->storage_addr);
+        }
+    }
     if (e.layers > 1) {  // b150 probe: array textures (and their views)
         g_arrtex_n++;
         if (g_arrtex_log < 40) {
@@ -635,10 +654,11 @@ static MlnVkTex *vk_tex_get(MlnTexture *t) {
     memset(&ici, 0, sizeof ici);
     ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
     if (t->target == 8) ici.flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+    if (e.is3d) ici.flags |= VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT;  // b153: its slices are 2D render targets
     if (!vf_is_depth(vf) && vf != VK_FORMAT_S8_UINT) ici.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;  // b108 (sRGB twin views)
-    ici.imageType = VK_IMAGE_TYPE_2D;
+    ici.imageType = e.is3d ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
     ici.format = vf;
-    ici.extent.width = e.w; ici.extent.height = e.h; ici.extent.depth = 1;
+    ici.extent.width = e.w; ici.extent.height = e.h; ici.extent.depth = e.d3;
     ici.mipLevels = e.levels; ici.arrayLayers = e.layers;
     ici.samples = VK_SAMPLE_COUNT_1_BIT;
     ici.tiling = VK_IMAGE_TILING_OPTIMAL;
@@ -654,13 +674,14 @@ static MlnVkTex *vk_tex_get(MlnTexture *t) {
     memset(&vci, 0, sizeof vci);
     vci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
     vci.image = e.img;
-    vci.viewType = e.layers > 1 ? (t->target == 8 ? VK_IMAGE_VIEW_TYPE_CUBE : VK_IMAGE_VIEW_TYPE_2D_ARRAY) : VK_IMAGE_VIEW_TYPE_2D;
+    vci.viewType = e.is3d ? VK_IMAGE_VIEW_TYPE_3D
+                  : e.layers > 1 ? (t->target == 8 ? VK_IMAGE_VIEW_TYPE_CUBE : VK_IMAGE_VIEW_TYPE_2D_ARRAY) : VK_IMAGE_VIEW_TYPE_2D;
     vci.format = vf;
     vci.subresourceRange.aspectMask = asp;
     vci.subresourceRange.baseMipLevel = 0;
     vci.subresourceRange.levelCount = e.levels;
     vci.subresourceRange.baseArrayLayer = 0;
-    vci.subresourceRange.layerCount = e.layers;
+    vci.subresourceRange.layerCount = e.is3d ? 1 : e.layers;
     vci.components = (asp == VK_IMAGE_ASPECT_COLOR_BIT) ? mln_swz_map(t, NULL, 0, &e.swz_sig) : (VkComponentMapping){VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY};
     if (e.swz_sig) {
         g_swz_views++;
@@ -699,14 +720,15 @@ static VkImageView vk_tex_swz_view(MlnVkTex *vt, const MlnLowerTexBind *tb) {
     memset(&vci, 0, sizeof vci);
     vci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
     vci.image = vt->img;
-    vci.viewType = vt->layers > 1 ? (t->target == 8 ? VK_IMAGE_VIEW_TYPE_CUBE : VK_IMAGE_VIEW_TYPE_2D_ARRAY) : VK_IMAGE_VIEW_TYPE_2D;
+    vci.viewType = vt->is3d ? VK_IMAGE_VIEW_TYPE_3D
+                  : vt->layers > 1 ? (t->target == 8 ? VK_IMAGE_VIEW_TYPE_CUBE : VK_IMAGE_VIEW_TYPE_2D_ARRAY) : VK_IMAGE_VIEW_TYPE_2D;
     vci.format = vt->fmt;
     vci.components = m;
     vci.subresourceRange.aspectMask = tex_aspect(t);
     vci.subresourceRange.baseMipLevel = 0;
     vci.subresourceRange.levelCount = vt->levels;
     vci.subresourceRange.baseArrayLayer = 0;
-    vci.subresourceRange.layerCount = vt->layers;
+    vci.subresourceRange.layerCount = vt->is3d ? 1 : vt->layers;
     VkImageView v = VK_NULL_HANDLE;
     if (vkCreateImageView(g_vk.dev, &vci, NULL, &v) != VK_SUCCESS) return vt->view;
     g_swz_views++;
@@ -729,14 +751,15 @@ static VkImageView vk_tex_fmt_view(MlnVkTex *vt, VkFormat want) {
     memset(&vci, 0, sizeof vci);
     vci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
     vci.image = vt->img;
-    vci.viewType = vt->layers > 1 ? (t->target == 8 ? VK_IMAGE_VIEW_TYPE_CUBE : VK_IMAGE_VIEW_TYPE_2D_ARRAY) : VK_IMAGE_VIEW_TYPE_2D;
+    vci.viewType = vt->is3d ? VK_IMAGE_VIEW_TYPE_3D
+                  : vt->layers > 1 ? (t->target == 8 ? VK_IMAGE_VIEW_TYPE_CUBE : VK_IMAGE_VIEW_TYPE_2D_ARRAY) : VK_IMAGE_VIEW_TYPE_2D;
     vci.format = want;
     vci.components = m;
     vci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
     vci.subresourceRange.baseMipLevel = 0;
     vci.subresourceRange.levelCount = vt->levels;
     vci.subresourceRange.baseArrayLayer = 0;
-    vci.subresourceRange.layerCount = vt->layers;
+    vci.subresourceRange.layerCount = vt->is3d ? 1 : vt->layers;
     VkImageView v = VK_NULL_HANDLE;
     if (vkCreateImageView(g_vk.dev, &vci, NULL, &v) != VK_SUCCESS) return VK_NULL_HANDLE;
     vt->view_alt_fmt = v; vt->alt_fmt = want;
@@ -754,9 +777,13 @@ static VkImageView vk_tex_fmt_view(MlnVkTex *vt, VkFormat want) {
 static uint32_t g_rtslice_views;
 static VkImageView vk_tex_slice_view(MlnVkTex *vt, uint32_t lv, uint32_t ly, VkFormat fmt) {
     if (!fmt) fmt = vt->fmt;
-    if (lv == 0 && ly == 0 && vt->layers <= 1 && vt->levels <= 1 && fmt == vt->fmt) return vt->view;
+    if (lv == 0 && ly == 0 && !vt->is3d && vt->layers <= 1 && vt->levels <= 1 && fmt == vt->fmt) return vt->view;
     if (lv >= vt->levels) lv = 0;
-    if (ly >= vt->layers) ly = 0;
+    if (vt->is3d) {  // b153: the view's "layer" of a 3D target is its depth slice at that level (2D view of a slice)
+        uint32_t dz = vt->d3 >> lv;
+        if (!dz) dz = 1;
+        if (ly >= dz) ly = dz - 1;
+    } else if (ly >= vt->layers) ly = 0;
     for (uint32_t i = 0; i < vt->nslice; i++)
         if (vt->slice[i].lv == lv && vt->slice[i].ly == ly && vt->slice[i].fmt == fmt) return vt->slice[i].v;
     const MlnTexture *t = vt->src;
@@ -789,7 +816,7 @@ static VkImageView vk_tex_slice_view(MlnVkTex *vt, uint32_t lv, uint32_t ly, VkF
     vt->nslice++;
     g_rtslice_views++;
     if (g_rtslice_views <= 16)
-        LOG("[mln] rt slice view fmt=0x%x %ux%uL%u lv=%u ly=%u (#%u)\n", t->format, vt->w, vt->h, vt->layers, lv, ly, g_rtslice_views);
+        LOG("[mln] rt slice view fmt=0x%x %ux%u%s%u lv=%u ly=%u (#%u)\n", t->format, vt->w, vt->h, vt->is3d ? "x" : "L", vt->is3d ? vt->d3 : vt->layers, lv, ly, g_rtslice_views);
     return v;
 }
 
@@ -800,7 +827,7 @@ static uint32_t g_arr_views;
 // same from the shader-declared type (exec.c:10157: st_->type == TEXTYPE_2D_ARRAY -> VK_IMAGE_VIEW_TYPE_2D_ARRAY).
 static VkImageView vk_tex_arr_view(MlnVkTex *vt, const MlnLowerTexBind *tb) {
     if (!tb || !tb->texture) return vt->view;
-    if (vt->layers > 1) return vk_tex_swz_view(vt, tb);  // main view is already 2D_ARRAY / CUBE
+    if (vt->layers > 1 || vt->is3d) return vk_tex_swz_view(vt, tb);  // main view is already 2D_ARRAY / CUBE / 3D
     if (tex_aspect(tb->texture) != VK_IMAGE_ASPECT_COLOR_BIT) return vt->view;
     uint32_t sig = 0;
     VkComponentMapping m = mln_swz_map(tb->texture, tb->has_view ? &tb->view : NULL, tb->has_view, &sig);
@@ -901,10 +928,11 @@ static void vk_tex_upload_now(MlnVkTex *e) {
     uint32_t wb = (w + bw - 1) / bw, hb = (h + bh - 1) / bh;
     uint32_t layers = e->layers ? e->layers : 1;
     uint32_t levels = e->levels ? e->levels : 1;
+    uint32_t d3 = e->d3 ? e->d3 : 1;
     if (layers > 1 && (((t->flags & 0x50) != 0) || t->target == 10)) { g_tex_skip_fmt++; return; }  // linear arrays: not handled
     uint64_t row = (uint64_t)wb * bpb;
     uint64_t layer_bytes = row * hb;
-    if (layer_bytes * layers > (256ull << 20)) {
+    if (layer_bytes * layers * d3 > (256ull << 20)) {
         g_tex_skip_size++;  // b150 probe
         if (g_texskip_log < 32) { g_texskip_log++; LOG("[mln] texskip-big fmt=0x%x %dx%u bpb=%u layers=%u levels=%u flags=%x target=%u bytes=%llu\n", t->format, w, h, bpb, layers, levels, t->flags, t->target, (unsigned long long)(layer_bytes * layers)); }
         return;
@@ -915,7 +943,7 @@ static void vk_tex_upload_now(MlnVkTex *e) {
     int linear = ((t->flags & 0x50) != 0) || t->target == 10;
     VDBG("tex upload fmt=0x%x %ux%u bpb=%u layers=%u levels=%u linear=%d stride=%u\n", t->format, w, h, bpb, layers, levels,
          linear, t->stride);
-    if (linear) {  // CPU-written rows (flag 0x10, target 10): level 0 only, as before
+    if (linear && !e->is3d) {  // CPU-written rows (flag 0x10, target 10): level 0 only, as before
         VkSpan st = vk_transient(layer_bytes * layers, 256);
         if (!st.buf || !st.ptr) { g_tex_upload_fail++; return; }
         uint8_t *dst = (uint8_t *)st.ptr;
@@ -928,7 +956,7 @@ static void vk_tex_upload_now(MlnVkTex *e) {
         mln_tex_dump_bin(dst, w, h, t->format, layer_bytes, layers);  // b105: LARECOMP_MLN_TEXDUMP
         e->linear_up = 1;
         e->up_row = (uint32_t)row; e->up_pitch = up_pitch; e->up_hb = hb; e->up_layers = layers;
-        e->upload_bytes = (uint64_t)layer_bytes * layers;
+        e->upload_bytes = (uint64_t)layer_bytes * layers * d3;
         e->data_hash = mln_fnv(1469598103934665603ull, dst, (size_t)e->upload_bytes);
         {   // page-tracking baseline for the dynamic refresh (b96)
             uint32_t now = 0;
@@ -975,32 +1003,36 @@ static void vk_tex_upload_now(MlnVkTex *e) {
     }
     e->linear_up = 0;
     e->up_row = (uint32_t)row; e->up_pitch = 0; e->up_hb = hb; e->up_layers = layers;
-    e->upload_bytes = layer_bytes * layers;
+    e->upload_bytes = layer_bytes * layers * d3;
     vk_image_init_layout(cb, e->img, VK_IMAGE_ASPECT_COLOR_BIT);  // UNDEFINED -> GENERAL
     uint32_t lv_done = 0;
     for (uint32_t lv = 0; lv < levels; lv++) {
         LevelLayout ll = tegra_level(&tl, lv);
-        uint64_t lbytes = (uint64_t)ll.wb * bpb * ll.hb;
-        if (!ll.wb || !ll.hb || !lbytes || ll.offset >= lsize || lbytes > lsize - ll.offset) break;
+        uint64_t lbytes = (uint64_t)ll.wb * bpb * ll.hb;  // one slice (one layer)
+        // b153: a 3D level is ll.d slices deep, tegra-tiled in depth blocks (block_depth_log2); deswizzled + copied
+        // as one depth range (vkCmdCopyBufferToImage imageExtent.depth).  2D: lvd = 1.
+        uint32_t lvd = e->is3d ? (ll.d ? ll.d : 1) : 1;
+        if (!ll.wb || !ll.hb || !lbytes || ll.offset >= lsize || lbytes * lvd > lsize - ll.offset) break;
+        if (e->bc_bpp && lvd > 1) break;  // (BC 3D: not handled)
         uint32_t dw = ll.wb * 4, dh = ll.hb * 4;
-        uint64_t plain_layer = e->bc_bpp ? (uint64_t)dw * dh * e->bc_bpp : lbytes;
-        VkSpan st = vk_transient(plain_layer * use_layers, 256);
+        uint64_t plain_layer = e->bc_bpp ? (uint64_t)dw * dh * e->bc_bpp : lbytes;  // one slice
+        VkSpan st = vk_transient(plain_layer * lvd * use_layers, 256);
         if (!st.buf || !st.ptr) { g_tex_upload_fail++; return; }
         uint8_t *blocks = e->bc_bpp ? (uint8_t *)malloc((size_t)lbytes) : NULL;
         if (e->bc_bpp && !blocks) { g_tex_upload_fail++; return; }
         for (uint32_t l = 0; l < use_layers; l++) {
             const uint8_t *src = (const uint8_t *)(uintptr_t)t->storage_addr + (uint64_t)l * lsize + ll.offset;
             if (!blocks) {
-                tegra_deswizzle(src, (uint8_t *)st.ptr + (uint64_t)l * lbytes, ll.wb, ll.hb, 1, bpb, ll.block_height_log2,
-                                ll.block_depth_log2);
+                tegra_deswizzle(src, (uint8_t *)st.ptr + (uint64_t)l * plain_layer * lvd, ll.wb, ll.hb, lvd, bpb,
+                                ll.block_height_log2, ll.block_depth_log2);
                 continue;
             }
             tegra_deswizzle(src, blocks, ll.wb, ll.hb, 1, bpb, ll.block_height_log2, ll.block_depth_log2);
             mln_bc_decode(e->src_fmt, blocks, ll.wb, ll.hb, bpb, (uint8_t *)st.ptr + (uint64_t)l * plain_layer, e->bc_bpp);
         }
         if (lv == 0) {
-            mln_tex_dump_bin(blocks ? blocks : (const uint8_t *)st.ptr, w, h, t->format, layer_bytes, use_layers);
-            e->data_hash = mln_fnv(1469598103934665603ull, (const uint8_t *)st.ptr, (size_t)(plain_layer * use_layers));
+            mln_tex_dump_bin(blocks ? blocks : (const uint8_t *)st.ptr, w, h, t->format, layer_bytes, use_layers * lvd);
+            e->data_hash = mln_fnv(1469598103934665603ull, (const uint8_t *)st.ptr, (size_t)(plain_layer * lvd * use_layers));
             {   // page-tracking baseline for the dynamic refresh (b96)
                 uint32_t now = 0;
                 e->wgen = vk_pages_changed(t->storage_addr, e->upload_bytes, 0xFFFFFFFFu, &now) >= 0 ? now : 0;
@@ -1016,7 +1048,7 @@ static void vk_tex_upload_now(MlnVkTex *e) {
         reg.imageSubresource.mipLevel = lv;
         reg.imageSubresource.baseArrayLayer = 0;
         reg.imageSubresource.layerCount = use_layers;
-        reg.imageExtent.width = ll.w; reg.imageExtent.height = ll.h; reg.imageExtent.depth = 1;
+        reg.imageExtent.width = ll.w; reg.imageExtent.height = ll.h; reg.imageExtent.depth = lvd;
         if (e->bc_bpp) { reg.bufferRowLength = dw; reg.bufferImageHeight = dh; }
         else if (bw > 1 || bh > 1) { reg.bufferRowLength = ll.wb * bw; reg.bufferImageHeight = ll.hb * bh; }
         vkCmdCopyBufferToImage(cb, st.buf, e->img, VK_IMAGE_LAYOUT_GENERAL, 1, &reg);
@@ -1271,7 +1303,7 @@ static void vk_begin_render(void *u, const MlnRenderTargets *rt, uint32_t scope_
             if ((cvv->setmask & 2) && cvv->layer_min >= 0) vly = (uint32_t)cvv->layer_min;
             if ((cvv->setmask & 1) && cvv->level_min >= 0) vlv = (uint32_t)cvv->level_min;
         }
-        if (vlv || vly || wfmt != t->fmt || t->layers > 1 || t->levels > 1) {
+        if (vlv || vly || wfmt != t->fmt || t->layers > 1 || t->levels > 1 || t->is3d) {
             att_view = vk_tex_slice_view(t, vlv, vly, wfmt);
             fmts[i] = wfmt;
         }
@@ -1326,7 +1358,7 @@ static void vk_begin_render(void *u, const MlnRenderTargets *rt, uint32_t scope_
                     if ((dv->setmask & 2) && dv->layer_min >= 0) dly = (uint32_t)dv->layer_min;
                     if ((dv->setmask & 1) && dv->level_min >= 0) dlv = (uint32_t)dv->level_min;
                 }
-                a.imageView = (dlv || dly || t->layers > 1 || t->levels > 1) ? vk_tex_slice_view(t, dlv, dly, t->fmt) : t->view;
+                a.imageView = (dlv || dly || t->layers > 1 || t->levels > 1 || t->is3d) ? vk_tex_slice_view(t, dlv, dly, t->fmt) : t->view;
             }
             a.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
             a.loadOp = t->has_content ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
@@ -1481,7 +1513,7 @@ static void vk_clear_texture(void *u, MlnTexture *t, const MlnTextureView *v, bo
     VkRenderingAttachmentInfo ca;
     memset(&ca, 0, sizeof ca);
     ca.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
-    ca.imageView = (clv || cly || vt->layers > 1 || vt->levels > 1) ? vk_tex_slice_view(vt, clv, cly, vt->fmt) : vt->view;
+    ca.imageView = (clv || cly || vt->layers > 1 || vt->levels > 1 || vt->is3d) ? vk_tex_slice_view(vt, clv, cly, vt->fmt) : vt->view;
     ca.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
     ca.loadOp = vt->has_content ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
     ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
@@ -2109,9 +2141,18 @@ static void vk_desc_bind(VkCommandBuffer cb, const MlnVkPipe *p, const MlnShader
                 if (ty == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) iinfo[nw].sampler = VK_NULL_HANDLE;
                 else iinfo[nw].sampler = vk_smp_for(tb ? tb->sampler : NULL);
                 // b98: the view type must match the shader-declared dimensionality (array sampler -> array view)
-                iinfo[nw].imageView = (tx && (tx->type == TEXTYPE_2D_ARRAY || tx->type == TEXTYPE_CUBE_ARRAY))
-                                          ? vk_tex_arr_view(vt, tb)
-                                          : vk_tex_swz_view(vt, tb);
+                if (tx && tx->type == TEXTYPE_3D && !vt->is3d) {  // (should not happen: sampler3D on a non-3D target)
+                    iinfo[nw].imageView = vk_tex_arr_view(vt, tb);
+                } else if (vt->is3d && !(tx && tx->type == TEXTYPE_3D)) {
+                    // b153: a 3D target read through a 2D sampler: a slice of it (legacy: type mismatch would be a dummy)
+                    uint32_t sly = 0;
+                    if (tb->has_view && (tb->view.setmask & 2) && tb->view.layer_min >= 0) sly = (uint32_t)tb->view.layer_min;
+                    iinfo[nw].imageView = vk_tex_slice_view(vt, 0, sly, vt->fmt);
+                } else {
+                    iinfo[nw].imageView = (tx && (tx->type == TEXTYPE_2D_ARRAY || tx->type == TEXTYPE_CUBE_ARRAY))
+                                              ? vk_tex_arr_view(vt, tb)
+                                              : vk_tex_swz_view(vt, tb);
+                }
                 iinfo[nw].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
                 memset(&wr[nw], 0, sizeof wr[nw]);
                 wr[nw].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;

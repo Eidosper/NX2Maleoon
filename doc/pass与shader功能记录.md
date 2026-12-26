@@ -562,3 +562,14 @@ dump `f7809` = **165 passes / 339 draws / 21 个 fs key**（对比 HUD `f13307` 
 - **b152 切片视图创建（`rt slice view`，共 273 个，前 16 例）**：`0x25 1920x1080L1 lv=0 ly=0`、`0x3f 8x8L1 lv=0 ly=0`（LUT）、`0x25 1x1L2 lv=0 ly=0/1`、`0x1 32x32L1 lv=1..5`、`0x49 32x32L1 lv=0..3`、`0x49 32x32L1 lv=1..3`。b152 `rtstats` 末尾：`calls=138729 arrColorSlots=35897 layerView=154662(layerNZ=28939) dupPass=4106 depthArr=1120 depthLayer=17943 depthLvl=17943 txbindView=2895105 arrtex=34 rtslice=273`。
 - **画面（b152）**：纯黑阴影区消失、高草密布（`b152-now.jpeg`）；教堂+高松+岩壁+高草、林克侧背正常（`b152-rot1.jpeg` / `b152-rot1_link.png`）；松林+红土高地+河（`b152-rot2.jpeg`）；死亡之山+城堡+湖+逆光雾（`b152-rot3.jpeg`）。PLUS 暂停菜单袋子页整页正确（`b152-pause.jpeg`）：林克正面立绘（脸/眼/发/胸带/短裤/腿/脚/腰间希卡石板）、树杈图标、文字面板、分类图标；背景纯黑（模糊背景层待查）。
 - **待查**：`dupPass`；3D 纹理（8x8x8 LUT 仍建为 2D 单层，`ly>0` 会被钳回 0 —— 只在 `rt slice view` 里出现过 `8x8L1 ly=0` 一次）；采样侧 layer/level 视图；暂停菜单背景模糊层；`maxwell_cb_window`。
+
+## 27. b153：3D 纹理（target 2）清单与切片（实验 0144）
+
+- 探针 `tex3d#N`（`mln_vk.c` `vk_tex_get`，前 24 个）+ `rt slice view` 行改为 `WxHxDLN`（3D 显示 `宽x高x深`）：
+  - `tex3d#1 0x3f(vf122 R16G16B16A16_SFLOAT) 8x8x8 L1` — 颜色 LUT（暂停/菜单调色）；同一次 b150 `rtview#12`：`8x8 nc=8 c0..c7 sm3 layer 0..7` = 一个 pass 8 个颜色槽分别画 8 个 z 切片。b153 建出切片视图 `lv=0 ly=0..7`（`rt slice view fmt=0x3f 8x8x8 lv=0 ly=0..7 (#3..#10)`）。
+  - `tex3d#2 0x1(vf9 R8G8B8A8_UNORM) 32x32x32 L6`、`tex3d#3 0x49(vf9) 32x32x32 L6` — 体积纹理（mip 1..5 逐切片画：b150 `rtview#26..#40` 32x32 L1 `@1` layer 0..14）。
+  - `tex3d#4 0x29(vf97 RGBA16F) 256x32x16 L1` — 天空散射 LUT（tegra.c 注释里那个「3D 纹理按 depth 方向分块」的用例）。
+  - `tex3d#5/#6 0x3f 8x8x8 L1` — 更多 8x8 LUT。
+- 实现要点：3D 图 `VK_IMAGE_TYPE_3D` + `VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT`；采样主视图 `VK_IMAGE_VIEW_TYPE_3D`（`tx->type==TEXTYPE_3D` 用主视图，2D 采样 3D 纹理取 `vk_tex_slice_view(0, layer_min)`）；渲染/清除走逐 z 的 2D 视图（`baseArrayLayer=z, layerCount=1`）；上传 `lvd=tegra_level.d` 一次 `tegra_deswizzle(..., d=lvd)` + `vkCmdCopyBufferToImage(imageExtent.depth=lvd, layerCount=1)`。
+- b153 运行读数（`work\cli\b153\log_run.txt`）：`present#2353 1920x1080 frames=2353 fail=0 texup=1293 texskip=0/0/0 pipes=2150 shaders=331/0 … miss=6687 unsup=0 rss=2563MB`；`rtstats calls=146490 arrColorSlots=33715 layerView=166105(layerNZ=26874) lvlView=166105 dupPass=4923 depthArr=1339 depthLayer=21298 depthLvl=21298 txbindView=3454966 arrtex=34 rtslice=377`。
+- 画面：`b153-now/after/rot1.jpeg` 与 b152 一致正常；左下角橙色模糊块是区域名浮字淡入中间帧（6s 后消失）；PLUS 暂停菜单 `b153-pause.jpeg` 与 b152 相同（袋子页正确，背景深黑是 BOTW 物品菜单本来的暗底）。
