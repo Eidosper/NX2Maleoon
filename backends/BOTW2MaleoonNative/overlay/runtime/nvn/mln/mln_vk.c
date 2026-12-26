@@ -96,6 +96,19 @@ static int g_prt_nseen;
 static uint32_t g_arrtex_n, g_arrtex_log, g_texskip_log;
 
 static uint32_t g_tex3d_n, g_tex3d_log;  // b153 probe: 3D textures created
+// b154 probes (diagnostics only):
+//   txview-nz#N : sampled texture views that really restrict something (layer range != full / level range != full / 3D)
+//                 - the b150 txbindview count lumped in setmask-only binds (sm=0x3f with layer 0..0 = whole texture)
+//   txv_type[i] : sampled binds by shader-declared texture type (TEXTYPE_*, 8 = other)
+//   dupDraws    : draws inside passes that bind the same guest texture in two colour slots: was the first slot (pri),
+//                 the repeat slot (sec), both, or neither actually written by the draw's channel mask?
+static uint32_t g_txv_nz, g_txv_lrest, g_txv_vrest, g_txv_type[9];
+static uint8_t g_dup_of[8];  // slot -> earlier slot index + 1 that it repeats (0 = not a repeat)
+static uint32_t g_dup_draws, g_dup_d_both, g_dup_d_pri, g_dup_d_sec, g_dup_d_none, g_dup_d_log, g_dup_passes;
+// b155: the same-texture test above lumps in multi-view passes (the 8x8x8 LUT: 8 slices of one 3D texture; cube faces).
+// The aliasing case NVN's pass_dup_null cares about is the SAME image view in two colour slots - count those separately.
+static uint8_t g_dup_sv[8];  // slot -> earlier slot+1 with an identical VkImageView
+static uint32_t g_sv_passes, g_sv_draws, g_sv_both, g_sv_pri, g_sv_sec, g_sv_none, g_sv_log;
 static void prt_probe(const MlnRenderTargets *rt, uint32_t nc) {
     g_prt_calls++;
     uint32_t h = 2166136261u;
@@ -1379,6 +1392,37 @@ static void vk_begin_render(void *u, const MlnRenderTargets *rt, uint32_t scope_
     for (uint32_t i = 0; i < nc && i < MLN_MAX_COLOR_ATTACH; i++)
         if (fmts[i] != VK_FORMAT_UNDEFINED && ca[i].imageView != VK_NULL_HANDLE) g_ra_cmask |= 1u << i;
     g_ra_dsf = (has_d || has_s) ? (dsf != VK_FORMAT_UNDEFINED ? dsf : ssf) : VK_FORMAT_UNDEFINED;
+    // b154 probe: colour slots that repeat an earlier slot (same guest texture)
+    memset(g_dup_of, 0, sizeof g_dup_of);
+    for (uint32_t i = 0; i < nc; i++)
+        for (uint32_t j = 0; j < i; j++)
+            if (rt->color[i] && rt->color[j] == rt->color[i]) { g_dup_of[i] = (uint8_t)(j + 1); break; }
+    for (uint32_t i = 0; i < 8; i++) if (g_dup_of[i]) { g_dup_passes++; break; }
+    memset(g_dup_sv, 0, sizeof g_dup_sv);
+    for (uint32_t i = 0; i < nc && i < 8; i++) {
+        if (!rt->color[i] || ca[i].imageView == VK_NULL_HANDLE) continue;
+        for (uint32_t j = 0; j < i; j++)
+            if (rt->color[j] && ca[j].imageView == ca[i].imageView) { g_dup_sv[i] = (uint8_t)(j + 1); break; }
+    }
+    {
+        int any = 0;
+        for (uint32_t i = 0; i < 8; i++) if (g_dup_sv[i]) any = 1;
+        if (any) {
+            g_sv_passes++;
+            if (g_sv_log < 8) {
+                g_sv_log++;
+                LOG("[mln] same-view pass #%u %ux%u nc=%u:", g_sv_log, rw, rh, nc);
+                for (uint32_t i = 0; i < nc && i < 8; i++) {
+                    if (!rt->color[i]) { LOG(" c%u:none", i); continue; }
+                    LOG(" c%u:%x/%ux%uL%u/sm%x/%d..%d@%d%s", i, rt->color[i]->format, (unsigned)rt->color[i]->width,
+                        (unsigned)rt->color[i]->height, (unsigned)rt->color[i]->layers, rt->color_has_view[i] ? rt->color_view[i].setmask : 0u,
+                        (int)rt->color_view[i].layer_min, (int)rt->color_view[i].layer_max, (int)rt->color_view[i].level_min,
+                        g_dup_sv[i] ? "(=same view)" : "");
+                }
+                LOG("\n");
+            }
+        }
+    }
     VkRenderingInfo ri;
     memset(&ri, 0, sizeof ri);
     ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
@@ -2138,6 +2182,34 @@ static void vk_desc_bind(VkCommandBuffer cb, const MlnVkPipe *p, const MlnShader
                             (unsigned)tb->texture->width, (unsigned)tb->texture->height, (unsigned)tb->texture->layers, tb->view.setmask,
                             (int)tb->view.layer_min, (int)tb->view.layer_max, (int)tb->view.level_min, (int)tb->view.level_max, stg);
                 }
+                // b154 probe: sampled views that really restrict something
+                if (tx) g_txv_type[tx->type < 8 ? tx->type : 8]++;
+                if (tb && tb->has_view) {
+                    const MlnTextureView *tv = &tb->view;
+                    const MlnTexture *m2 = tb->texture;
+                    int lrest = 0, vrest = 0;
+                    if (tv->setmask & 2) {
+                        int fl = vt->is3d ? (int)vt->d3 : (int)vt->layers;
+                        int lo = tv->layer_min < 0 ? 0 : tv->layer_min;
+                        int hi = tv->layer_max < 0 ? fl - 1 : tv->layer_max;
+                        if (lo > 0 || hi < fl - 1) lrest = 1;
+                    }
+                    if (tv->setmask & 1) {
+                        int lo = tv->level_min < 0 ? 0 : tv->level_min;
+                        int hi = tv->level_max < 0 ? (int)vt->levels - 1 : tv->level_max;
+                        if (lo > 0 || hi < (int)vt->levels - 1) vrest = 1;
+                    }
+                    if (lrest) g_txv_lrest++;
+                    if (vrest) g_txv_vrest++;
+                    if (lrest || vrest || vt->is3d) {
+                        g_txv_nz++;
+                        if (g_txv_nz <= 16)
+                            LOG("[mln] txview-nz#%u fmt=%x %ux%u%s%u L%u is3d=%u sm=%x lay=%d..%d lvl=%d..%d type=%u stg=%d lrest=%d vrest=%d\n",
+                                g_txv_nz, m2->format, (unsigned)m2->width, (unsigned)m2->height, vt->is3d ? "x" : "L",
+                                vt->is3d ? vt->d3 : vt->layers, vt->levels, vt->is3d, tv->setmask, (int)tv->layer_min,
+                                (int)tv->layer_max, (int)tv->level_min, (int)tv->level_max, tx ? (unsigned)tx->type : 99u, stg, lrest, vrest);
+                    }
+                }
                 if (ty == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) iinfo[nw].sampler = VK_NULL_HANDLE;
                 else iinfo[nw].sampler = vk_smp_for(tb ? tb->sampler : NULL);
                 // b98: the view type must match the shader-declared dimensionality (array sampler -> array view)
@@ -2420,6 +2492,35 @@ static void vk_draw(void *u, const MlnLowerDraw *d, const MlnLowerState *st) {
     }
     MlnVkPipe *p = vk_pipe_get(k, sp);
     if (!p || p->state != 1) { MISS(MS_DRAW_NOPIPE); return; }
+    if (g_dup_sv[1] | g_dup_sv[2] | g_dup_sv[3] | g_dup_sv[4] | g_dup_sv[5] | g_dup_sv[6] | g_dup_sv[7]) {
+        g_sv_draws++;
+        for (uint32_t i = 1; i < 8; i++) {
+            if (!g_dup_sv[i]) continue;
+            uint32_t j = g_dup_sv[i] - 1;
+            uint32_t wi = (uint32_t)k->write_mask[i] & 0xFu, wj = (uint32_t)k->write_mask[j] & 0xFu;
+            if (wi && wj) g_sv_both++;
+            else if (wi) g_sv_sec++;
+            else if (wj) g_sv_pri++;
+            else g_sv_none++;
+        }
+    }
+    if (g_dup_of[1] | g_dup_of[2] | g_dup_of[3] | g_dup_of[4] | g_dup_of[5] | g_dup_of[6] | g_dup_of[7]) {
+        g_dup_draws++;
+        for (uint32_t i = 1; i < 8; i++) {
+            if (!g_dup_of[i]) continue;
+            uint32_t j = g_dup_of[i] - 1;
+            uint32_t wi = (uint32_t)k->write_mask[i] & 0xFu, wj = (uint32_t)k->write_mask[j] & 0xFu;
+            if (wi && wj) {
+                g_dup_d_both++;
+                if (g_dup_d_log < 12) {
+                    g_dup_d_log++;
+                    LOG("[mln] dup-draw BOTH written slots %u/%u masks %x/%x nc=%u draw=%u\n", j, i, wj, wi, g_ra_ncolor, g_hook_draw);
+                }
+            } else if (wi) g_dup_d_sec++;
+            else if (wj) g_dup_d_pri++;
+            else g_dup_d_none++;
+        }
+    }
     VDBG("draw pipe=%p state=%d\n", (void *)p, p->state);
     VkCommandBuffer cb = vk_cmd();
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p->pipe);
@@ -2754,6 +2855,11 @@ void mlnVkPresent(uint64_t guest_tex_handle) {
     if ((g_presents & 15) == 1)
         LOG("[mln] rtstats calls=%u arrColorSlots=%u layerView=%u(layerNZ=%u) lvlView=%u dupPass=%u depthArr=%u depthLayer=%u depthLvl=%u txbindView=%u arrtex=%u rtslice=%u\n",
             g_prt_calls, g_prt_arr, g_prt_layer, g_prt_layernz, g_prt_lvl, g_prt_dup, g_prt_darr, g_prt_dlayer, g_prt_dlvl, g_prt_txbv, g_arrtex_n, g_rtslice_views);
+    if ((g_presents & 15) == 1)
+        LOG("[mln] probe2 dupPasses=%u dupDraws=%u (both=%u pri=%u sec=%u none=%u) svPasses=%u svDraws=%u (both=%u pri=%u sec=%u none=%u) txv_nz=%u (lrest=%u vrest=%u) txtype=%u,%u,%u,%u,%u,%u,%u,%u,%u\n",
+            g_dup_passes, g_dup_draws, g_dup_d_both, g_dup_d_pri, g_dup_d_sec, g_dup_d_none,
+            g_sv_passes, g_sv_draws, g_sv_both, g_sv_pri, g_sv_sec, g_sv_none, g_txv_nz, g_txv_lrest, g_txv_vrest,
+            g_txv_type[0], g_txv_type[1], g_txv_type[2], g_txv_type[3], g_txv_type[4], g_txv_type[5], g_txv_type[6], g_txv_type[7], g_txv_type[8]);
     nvn_probe_flush("mln", g_frames);  // (LARECOMP_PROBE=1: per-16-present counter line, same tags as the NVN path)
 }
 int mlnVkReady(void) { return vk_on() && have_device() ? 1 : 0; }
