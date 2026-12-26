@@ -416,6 +416,12 @@ MSHIM(nvnSyncInitialize) {
 MSHIM(nvnSyncWait) {
     MlnSync *s = SH_A(0) ? (MlnSync *)SH_HOST(SH_A(0)) : NULL;
     uint32_t was = s && s->signaled;
+    {   // b191 (Phase C): a real wait — GPU done + pending compute write-backs applied before the guest reads the heap
+        extern void mlnVkSyncDrain(void);
+        mlnVkSyncDrain();
+        static uint32_t nswlog;
+        if (nswlog < 6) LOG("[mln] syncwait#%u sync=%llx was=%u\n", nswlog, (unsigned long long)SH_A(0), was), nswlog++;
+    }
     if (s) s->signaled = true;
     nvn_probe_cnt("syncwait");
     nvn_probe_ev("mln.syncwait", SH_A(0), SH_A(1), was, 1);

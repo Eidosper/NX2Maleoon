@@ -61,6 +61,33 @@ const MlnShaderPair *mlnShaderPair(uint64_t vs_code, uint32_t vs_max, uint32_t v
 uint32_t mlnShaderPairCount(void);
 uint32_t mlnShaderFailCount(void);
 
+// b174: compute (CS) program cache: Maxwell compute code -> GLSL -> SPIR-V module + reflected bindings.  Separate from
+// the pair cache: a compute program has one stage (slot 5), its code block starts without the NVN/SPH header and its
+// workgroup size comes from the control block (MlnShaderStage.local, read by the shim).
+typedef struct MlnShaderCompute {
+    uint64_t code;              // guest address of the code block (cache key)
+    uint32_t csize, _pad;
+    uint64_t const_addr;        // inline constant bank (code + const_offset), cbuf 1
+    uint32_t const_size, _pad2;
+    int state;                  // 1 translated+compiled, 2 failed
+    uint32_t idx;               // b176: 1-based creation order (LARECOMP_MLN_CS_KEEP bisection, logs)
+    uint32_t _pad3;
+    uint64_t mod;               // VkShaderModule handle (0 on failure)
+    uint32_t local[3];          // workgroup size (specialization constants 0..2)
+    uint32_t cbuf_mask;
+    int nbinds;
+    MlnShaderBind binds[MLN_SHADER_MAX_BINDS];
+    uint32_t cbuf_size[18];
+    uint32_t ntex;
+    MlnShaderTexSrc tex[MLN_SHADER_MAX_TEX];
+    // bit0 GMap/GFast path (always set for compute GLSL), bit1 stores (STG: GFast copied back to the heap), bit2 gmem
+    uint8_t gmemf;
+} MlnShaderCompute;
+const MlnShaderCompute *mlnShaderCompute(uint64_t code, uint32_t max_size, uint32_t csize, uint64_t const_addr,
+                                         uint32_t const_size, const uint32_t local[3]);
+uint32_t mlnShaderComputeCount(void);
+uint32_t mlnShaderComputeFailCount(void);
+
 #ifdef __cplusplus
 }
 #endif

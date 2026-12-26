@@ -3,8 +3,15 @@
 #   nx2m status [json]              shell status (pulled from filesDir/nx2m_status.json)
 #   nx2m launch                     aa start the shell (no game start)
 #   nx2m start -Backend nvn|mln [-EnvExtra "K=V ..."] [-TimeoutSec N]
-#   nx2m run   -Backend nvn|mln [-EnvExtra "K=V ..."] [-MinFrames N] [-TimeoutSec N]
-#                                   force-stop -> aa start -> start game -> wait frames >= MinFrames (default 1)
+#   nx2m run   -Backend nvn|mln [-SavePoint <name>] [-EnvExtra "K=V ..."] [-MinFrames N] [-TimeoutSec N]
+#                                   force-stop -> aa start -> (restore save point) -> start game -> wait frames >= MinFrames
+#   nx2m saves                      list local save snapshots (work\saves\<name>) and the device's current save / save-points
+#   nx2m snap <name>                snapshot files/save -> files/save-points/<name> (in the app) + mirror to work\saves\<name>
+#   nx2m restore <name>             files/save-points/<name> -> files/save (what was there kept as _pre-restore)
+#   nx2m delpoint <name>            delete a save point (device + local mirror)
+#                                   (BOTW autosave cannot be switched off and has 5 auto slots that cycle; a save point is
+#                                    a whole copy of files/save, so points are unlimited and `run -SavePoint` restores one
+#                                    before every test: autosaves only ever touch files/save, never the point)
 #   nx2m input "A,WAIT:20,UP+A:6" [-NoWait] [-TimeoutSec N]
 #                                   scripted buttons through the runtime's LARECOMP_INPUT (relative frames)
 #   nx2m wait [-MinFrames N] [-Stage text] [-Started] [-TimeoutSec N]
@@ -24,6 +31,7 @@ param(
   [int]$MinFrames = 0,
   [string]$Stage = '',
   [int]$Since = -1,
+  [string]$SavePoint = '',
   [string]$Device = '',
   [string]$Bundle = '',
   [switch]$NoWait,
@@ -100,6 +108,44 @@ function Format-Status($st) {
       $st.started, $st.backend, $st.frames, $st.stage, $el, $st.inputActive, $st.inputUntil, $st.cmdSeq, $st.notice, $tail)
 }
 
+# force-stop the shell, start it again and wait for its first status (no game started: save commands need that)
+function Start-ShellFresh {
+  Invoke-Sh "aa force-stop $bundle" | Out-Null
+  Start-Sleep -Milliseconds 600
+  $out = Invoke-Sh "aa start -b $bundle -a EntryAbility"
+  if ($out -notmatch 'successfully') { throw "aa start failed: $($out.Trim())" }
+  $st = Wait-Status { param($s) Test-StatusFresh $s } 20 'status fresh'
+  if (-not $st) { throw 'shell did not write a fresh nx2m_status.json (is the HAP with the CLI channel installed?)' }
+  return $st
+}
+
+# one save-point command to the shell: result comes back in the status notice as "<cmd>:ok:<name>" / "<cmd>:err:<why>"
+function Invoke-SaveOp([string]$Op, [string]$Name, [int]$TimeoutSec = 120) {
+  if (-not (Test-AppAlive)) { $null = Start-ShellFresh }
+  $seq = Send-Cmd @{ cmd = $Op; name = $Name }
+  $pat = '^' + [regex]::Escape($Op) + ':(ok|err):'
+  $st = Wait-Status { param($s) ([long]$s.cmdSeq -ge $seq) -and ([string]$s.notice -match $pat) } $TimeoutSec $Op
+  if (-not $st) { throw "timeout waiting for $Op $Name (last: $(Format-Status (Get-Status)))" }
+  $n = [string]$st.notice
+  if ($n -notmatch ':ok:') { throw "$Op ${Name}: $n" }
+  return $n
+}
+
+function Get-LocalSaveRoot { return (Join-Path $repo 'work\saves') }
+
+# keep a PC copy of a device save point (hdc can read the app's files; it just cannot write them)
+function Mirror-SavePoint([string]$Name) {
+  $root = Get-LocalSaveRoot
+  New-Item -ItemType Directory -Force -Path $root | Out-Null
+  $dst = Join-Path $root $Name
+  if (Test-Path -LiteralPath $dst) { Remove-Item -LiteralPath $dst -Recurse -Force }
+  $out = Invoke-HdcRaw @('file', 'recv', "$filesDir/save-points/$Name", $dst)
+  if (-not (Test-Path -LiteralPath $dst)) { return "mirror failed: $($out.Trim())" }
+  $files = (Get-ChildItem -LiteralPath $dst -Recurse -File | Measure-Object).Count
+  $mb = [math]::Round(((Get-ChildItem -LiteralPath $dst -Recurse -File | Measure-Object Length -Sum).Sum) / 1MB, 1)
+  return "mirror: $files files, $mb MB -> $dst"
+}
+
 $exit = 0
 switch ($Command.ToLower()) {
   'status' {
@@ -150,12 +196,12 @@ switch ($Command.ToLower()) {
   }
 
   'run' {
-    Invoke-Sh "aa force-stop $bundle" | Out-Null
-    Start-Sleep -Milliseconds 600
-    $out = Invoke-Sh "aa start -b $bundle -a EntryAbility"
-    if ($out -notmatch 'successfully') { throw "aa start failed: $($out.Trim())" }
-    $st = Wait-Status { param($s) Test-StatusFresh $s } 20 'status fresh'
-    if (-not $st) { throw 'shell did not write a fresh nx2m_status.json (is the HAP with the CLI channel installed?)' }
+    if ($SavePoint) {
+      $null = Start-ShellFresh
+      $n = Invoke-SaveOp 'save_restore' $SavePoint
+      "save point restored: $n"
+    }
+    $null = Start-ShellFresh
     $cmd = @{ cmd = 'start'; backend = $Backend }
     if ($EnvExtra) { $cmd['env'] = $EnvExtra }
     $seq = Send-Cmd $cmd
@@ -165,6 +211,52 @@ switch ($Command.ToLower()) {
     $st = Wait-Status { param($s) [int]$s.frames -ge $mf } $TimeoutSec "frames>=$mf"
     if (-not $st) { throw "timeout after ${TimeoutSec}s waiting for frames>=$mf (last: $(Format-Status (Get-Status)))" }
     "running backend=$($st.backend) frames=$($st.frames) stage='$($st.stage)' elapsed=$([math]::Round([double]$st.elapsed, 1))s"
+  }
+
+  'saves' {
+    $root = Get-LocalSaveRoot
+    "local snapshots ($root):"
+    if (Test-Path -LiteralPath $root) {
+      $items = @(Get-ChildItem -LiteralPath $root -Directory | Sort-Object Name)
+      if ($items.Count -eq 0) { '  (none)' }
+      foreach ($d in $items) {
+        $files = @(Get-ChildItem -LiteralPath $d.FullName -Recurse -File -ErrorAction SilentlyContinue)
+        $slots = @()
+        $s0 = Join-Path $d.FullName 'save_0'
+        if (Test-Path -LiteralPath $s0) { $slots = @(Get-ChildItem -LiteralPath $s0 -Directory | Where-Object { $_.Name -match '^\d+$' } | Sort-Object Name | ForEach-Object { $_.Name }) }
+        "  {0,-18} {1:yyyy-MM-dd HH:mm}  {2} files  slots[{3}]" -f $d.Name, $d.LastWriteTime, $files.Count, ($slots -join ',')
+      }
+    } else { '  (none)' }
+    "device save-points (files/save-points):"
+    $o = Invoke-Sh "ls -1 $filesDir/save-points 2>&1"
+    foreach ($l in ($o -split "`r?`n")) { if ($l.Trim()) { '  ' + $l.Trim() } }
+    "device current save (files/save/save_0):"
+    $o = Invoke-Sh "ls -la $filesDir/save/save_0 2>&1"
+    foreach ($l in ($o -split "`r?`n")) { if ($l.Trim()) { '  ' + $l.Trim() } }
+  }
+
+  'snap' {
+    if (-not $Arg) { throw 'usage: nx2m snap <name>' }
+    $null = Start-ShellFresh
+    $n = Invoke-SaveOp 'save_snap' $Arg
+    "snap: $n"
+    Mirror-SavePoint $Arg
+  }
+
+  'restore' {
+    if (-not $Arg) { throw 'usage: nx2m restore <name>' }
+    $null = Start-ShellFresh
+    $n = Invoke-SaveOp 'save_restore' $Arg
+    "restore: $n (previous files/save kept as files/save-points/_pre-restore)"
+  }
+
+  'delpoint' {
+    if (-not $Arg) { throw 'usage: nx2m delpoint <name>' }
+    $null = Start-ShellFresh
+    $n = Invoke-SaveOp 'save_del' $Arg
+    $dst = Join-Path (Get-LocalSaveRoot) $Arg
+    if (Test-Path -LiteralPath $dst) { Remove-Item -LiteralPath $dst -Recurse -Force }
+    "delpoint: $n"
   }
 
   'input' {
@@ -236,6 +328,6 @@ switch ($Command.ToLower()) {
     "stopped (alive=$(if (Test-AppAlive) { 'yes' } else { 'no' }))"
   }
 
-  default { throw "unknown command '$Command' (status|launch|start|run|input|wait|shot|log|stop|env)" }
+  default { throw "unknown command '$Command' (status|launch|start|run|saves|snap|restore|delpoint|input|wait|shot|log|stop|env)" }
 }
 exit $exit

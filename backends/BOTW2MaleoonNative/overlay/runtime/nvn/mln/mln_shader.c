@@ -525,7 +525,15 @@ static int compile_stage(uint64_t code, uint32_t max_size, uint32_t csize, int s
         maxwell_fast_minmax = nvtrans != 0;
         maxwell_cb_window = false;
     }
-    ShaderInfo *si = maxwell_translate_bounded((const uint8_t *)(uintptr_t)code, max_size, csize, stage, &k);
+    // b176: legacy's compute_program_ex translates compute with maxwell_translate (= maxwell_translate_bounded with
+    // const_size 0, exec.c:9038): no BRX jump-table resolution against the inline constant bank (cbuf 1).  Graphics
+    // keeps passing csize (and its brx_table behavior).  LARECOMP_MLN_CS_CB1=1 restores the old compute behavior.
+    size_t tr_cb1 = csize;
+    if (stage == STAGE_COMPUTE) {
+        const char *e = getenv("LARECOMP_MLN_CS_CB1");
+        tr_cb1 = (e && *e && atoi(e)) ? csize : 0;
+    }
+    ShaderInfo *si = maxwell_translate_bounded((const uint8_t *)(uintptr_t)code, max_size, tr_cb1, stage, &k);
     if (si && out_gmemf)
         *out_gmemf = (uint8_t)((si->uses_gmem_map ? 1u : 0u) | (si->uses_gmem_store ? 2u : 0u) | (si->uses_gmem ? 4u : 0u));
     if (!si || !si->msl) {
@@ -536,9 +544,10 @@ static int compile_stage(uint64_t code, uint32_t max_size, uint32_t csize, int s
     }
     size_t nwords = 0;
     uint64_t hash = 0;
-    mln_save_glsl(si->msl, code, stage == STAGE_VERTEX ? "vs" : "fs");
+    const char *sfx = stage == STAGE_VERTEX ? "vs" : stage == STAGE_FRAGMENT ? "fs" : "cs";  // b174: compute dumps too
+    mln_save_glsl(si->msl, code, sfx);
     char *dbg_src = glsl_dbg_patch(si->msl, stage, code);  // b99: LARECOMP_MLN_GLSLDBG
-    uint32_t *spv = vk_glsl_to_spirv_ex(dbg_src ? dbg_src : si->msl, stage, stage == STAGE_VERTEX ? "vs" : "fs", &nwords, &hash);
+    uint32_t *spv = vk_glsl_to_spirv_ex(dbg_src ? dbg_src : si->msl, stage, sfx, &nwords, &hash);
     free(dbg_src);
     if (!spv || !nwords) {
         LOG("[mln] shader glsl->spirv failed stage=%d code=%llx\n", stage, (unsigned long long)code);
@@ -582,8 +591,8 @@ static int compile_stage(uint64_t code, uint32_t max_size, uint32_t csize, int s
         }
         static uint32_t nblogs;
         if (nbindless && nblogs++ < 12)
-            LOG("[mln] %s code=%llx: %d textures, %u bindless (handle read from a cbuf)\n", stage == STAGE_VERTEX ? "vs" : "fs",
-                (unsigned long long)code, nt, nbindless);
+            LOG("[mln] %s code=%llx: %d textures, %u bindless (handle read from a cbuf)\n", sfx, (unsigned long long)code, nt,
+                nbindless);
     }
     free(spv);
     maxwell_free(si);
@@ -637,3 +646,54 @@ const MlnShaderPair *mlnShaderPair(uint64_t vs_code, uint32_t vs_max, uint32_t v
 
 uint32_t mlnShaderPairCount(void) { return g_npairs; }
 uint32_t mlnShaderFailCount(void) { return g_nfail; }
+
+// b174: compute programs (stage slot 5).  The control block's workgroup size arrives already read (shim
+// prog_set_shaders); everything else goes through the same compile_stage (GLSL "cs" -> SPIR-V compute module,
+// reflection of set 0 bindings: cbufs 0..17, GMap 20 / GFast 21 / GMem 17, textures 32+i).
+static MlnShaderCompute *g_cs;
+static uint32_t g_ncs, g_ccs, g_ncsfail;
+
+const MlnShaderCompute *mlnShaderCompute(uint64_t code, uint32_t max_size, uint32_t csize, uint64_t const_addr,
+                                         uint32_t const_size, const uint32_t local[3]) {
+    pthread_mutex_lock(&g_lock);
+    for (uint32_t i = 0; i < g_ncs; i++)
+        if (g_cs[i].code == code && g_cs[i].csize == csize) {
+            pthread_mutex_unlock(&g_lock);
+            return &g_cs[i];
+        }
+    if (g_ncs == g_ccs) {
+        uint32_t cap = g_ccs ? g_ccs * 2 : 64;
+        MlnShaderCompute *n = (MlnShaderCompute *)realloc(g_cs, (size_t)cap * sizeof(MlnShaderCompute));
+        if (!n) { g_ncsfail++; pthread_mutex_unlock(&g_lock); return NULL; }
+        g_cs = n;
+        g_ccs = cap;
+    }
+    MlnShaderCompute *p = &g_cs[g_ncs];
+    memset(p, 0, sizeof *p);
+    p->code = code;
+    p->csize = csize;
+    p->idx = g_ncs + 1;
+    p->const_addr = const_addr;
+    p->const_size = const_size;
+    for (int q = 0; q < 3; q++) p->local[q] = (local && local[q]) ? local[q] : 1;
+    uint32_t out_mask = 0, attr_mask = 0, cbuf_mask = 0;
+    int nb = 0;
+    int ok = compile_stage(code, max_size ? max_size : 0x10000u, csize, STAGE_COMPUTE, 0, 0, &p->mod, &out_mask,
+                           &attr_mask, &cbuf_mask, p->cbuf_size, &p->ntex, p->binds, &nb, p->tex, &p->gmemf);
+    p->nbinds = nb;
+    p->cbuf_mask = cbuf_mask;
+    p->state = ok ? 1 : 2;
+    if (!ok) g_ncsfail++;
+    {
+        static uint32_t nlog;
+        if (nlog++ < 32)
+            LOG("[mln] shader cs #%u code=%llx csize=%u const=%llx+%u local=%ux%ux%u ok=%d binds=%d ntex=%u gmem=%x\n", nlog,
+                (unsigned long long)code, csize, (unsigned long long)const_addr, const_size, p->local[0], p->local[1],
+                p->local[2], ok, nb, p->ntex, p->gmemf);
+    }
+    g_ncs++;
+    pthread_mutex_unlock(&g_lock);
+    return p;
+}
+uint32_t mlnShaderComputeCount(void) { return g_ncs; }
+uint32_t mlnShaderComputeFailCount(void) { return g_ncsfail; }

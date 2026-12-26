@@ -50,6 +50,10 @@ static void lower_bind_tex(MlnLowerer *L, uint32_t stage, uint32_t slot, uint64_
         MlnTexSlot *e = &tp->tex[tic];
         b->texture = e->texture;
         if (e->has_view) { b->view = e->view; b->has_view = 1; }
+        if (e->has_tex_swz) {  // b161: bound object's own swizzle
+            for (int i = 0; i < 4; i++) b->tex_swz[i] = e->tex_swz[i];
+            b->has_tex_swz = 1;
+        }
     }
     if (sp && sp->smp && tsc < sp->count) b->sampler = &sp->smp[tsc];
     b->handle = (uint32_t)handle;
@@ -400,7 +404,10 @@ static void apply_op(MlnLowerer *L, const MlnCmdBuffer *cb, const MlnOp *op) {
         case MLN_OP_SET_COLOR_STATE: L->color_state = op->set_color_state.state; break;
         case MLN_OP_SET_CHANNEL_MASK_STATE: L->chmask = op->set_channel_mask.state; break;
         case MLN_OP_SET_DEPTH_STENCIL_STATE: L->ds = op->set_depth_stencil.state; break;
-        case MLN_OP_SET_POLYGON_STATE: L->poly = op->set_polygon.state; break;
+        case MLN_OP_SET_POLYGON_STATE:
+            L->poly = op->set_polygon.state;
+            st->offset_enables = op->set_polygon.state.offset_enables;
+            break;
         case MLN_OP_SET_MULTISAMPLE_STATE: L->ms = op->set_multisample.state; break;
         case MLN_OP_SET_RENDER_TARGETS: {
             uint32_t ri = op->set_render_targets.rt_index;
@@ -425,7 +432,16 @@ static void apply_op(MlnLowerer *L, const MlnCmdBuffer *cb, const MlnOp *op) {
         case MLN_OP_SET_STENCIL_MASK: st->stencil_write_mask = op->u32.v; break;
         case MLN_OP_SET_STENCIL_VALUE_MASK: st->stencil_read_mask = op->u32.v; break;
         case MLN_OP_SET_DEPTH_BOUNDS: break;  // dynamic, not in the key
-        case MLN_OP_SET_POLYGON_OFFSET: L->offset_units = op->polygon_offset.units; L->offset_scale = op->polygon_offset.scale; L->offset_clamp = op->polygon_offset.clamp; break;
+        case MLN_OP_SET_POLYGON_OFFSET:
+            // NVN nvnCommandBufferSetPolygonOffsetClamp(cmd, offsetFactor, offsetUnits, clamp): the shim stored arg0
+            // (factor = Vk slopeFactor) in .units and arg1 (units = Vk constantFactor) in .scale (legacy exec.c
+            // applies st.poly_offset as vkCmdSetDepthBias(cb, f[1], f[2], f[0])).  Keep that mapping here.
+            L->offset_units = op->polygon_offset.scale; L->offset_scale = op->polygon_offset.units;
+            L->offset_clamp = op->polygon_offset.clamp;
+            st->offset_scale = op->polygon_offset.units;
+            st->offset_units = op->polygon_offset.scale;
+            st->offset_clamp = op->polygon_offset.clamp;
+            break;
         case MLN_OP_SET_LINE_WIDTH: L->line_width = op->f32.v; break;
         case MLN_OP_SET_POINT_SIZE: L->point_size = op->f32.v; break;
         case MLN_OP_SET_DEPTH_CLAMP: L->depth_clamp = op->u32.v ? 1 : 0; break;

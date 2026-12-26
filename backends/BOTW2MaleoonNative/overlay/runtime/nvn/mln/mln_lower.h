@@ -25,6 +25,9 @@ typedef struct MlnLowerTexBind {
     uint32_t handle;
     uint8_t has_view, valid;
     const MlnSampler *sampler;
+    // b161: the bound texture object's own swizzle (from the pool slot; see MlnTexSlot.tex_swz)
+    uint32_t tex_swz[4];
+    uint8_t has_tex_swz;
 } MlnLowerTexBind;
 
 typedef struct MlnLowerBufBind {
@@ -52,6 +55,11 @@ typedef struct MlnLowerState {
     float depth_near, depth_far;
     int32_t sc_x, sc_y, sc_w, sc_h;
     float blend_const[4];
+    // b199: NVN polygon offset (SET_POLYGON_OFFSET / polygon state offset enables) -> vkCmdSetDepthBias.  Legacy
+    // applies it (exec.c st.poly_offset / st.poly[3] & 4); MLN dropped it before: BOTW terrain decals/LOD layers
+    // and shadow-map draws lost their constant/slope bias (z-fighting and acne).
+    float offset_units, offset_scale, offset_clamp;
+    uint8_t offset_enables;
     uint32_t stencil_ref, stencil_read_mask, stencil_write_mask;
     // b66: nvn texture / sampler pool state (MlnDescPool*), set by SET_TEXTURE_POOL / SET_SAMPLER_POOL and persistent
     // across submits like legacy exec.c's st.tpool / st.spool.  Texture handles are resolved here at apply time,

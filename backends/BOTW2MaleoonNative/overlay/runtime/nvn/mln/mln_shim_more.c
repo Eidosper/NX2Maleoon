@@ -9,6 +9,7 @@
 #include "mln_shim.h"
 #include "../tegra.h"
 #include "../vulkan/nvn_probe.h"  // (LARECOMP_PROBE=1: game-visible event probe, shared with the NVN path)
+#include "../vulkan/passdbg.h"    // b190: passdbg_key (WATCH_FK wkprog diagnostic)
 
 #include <pthread.h>
 #include <stdlib.h>
@@ -44,6 +45,12 @@ static int mln_cmdlog(void) {
 static uint64_t g64(const uint8_t *p, int off) { uint64_t v; memcpy(&v, p + off, 8); return v; }
 static void w32(uint8_t *p, int off, uint32_t v) { memcpy(p + off, &v, 4); }
 static void w64(uint8_t *p, int off, uint64_t v) { memcpy(p + off, &v, 8); }
+
+// b193: WATCH_FK phase B positive control — watched program pointers seen at nvnProgramSetShaders (wkprog).  BindProgram /
+// ProgramFinalize compare against this list so "wbind=0" can be told apart from "the program pointer was never bound / freed".
+static void *g_wk_ptr[8][16];
+static uint32_t g_wk_ptr_n[8];
+static uint32_t g_bind_calls, g_bind_fs, g_bind_wkptr, g_fin_calls, g_fin_wk;
 
 // ---------------------------------------------------------------- texture layout (Tegra block-linear)
 
@@ -227,6 +234,16 @@ MSHIM(nvnTextureInitialize) {
     // Same description already live (BOTW creates thousands of duplicates, and copies objects): share one.
     MlnTexture *same = t->storage_addr ? tex_find_same(t) : NULL;
     if (same) {
+        // b161: the shared MlnTexture keeps the first object's swizzle; an object with a different swizzle still maps
+        // to it (same image), and its own swizzle travels with the pool slot (see nvnTexturePoolRegisterTexture).
+        if (same->swizzle[0] != swz[0] || same->swizzle[1] != swz[1] || same->swizzle[2] != swz[2] ||
+            same->swizzle[3] != swz[3]) {
+            static uint32_t nswzdiff;
+            if (nswzdiff++ < 16)
+                LOG("[mln] texdedup swz-diff: guest=%llx fmt=%x %dx%d shared{swz=%u,%u,%u,%u} new{swz=%u,%u,%u,%u}\n",
+                    (unsigned long long)g, t->format, t->width, t->height, same->swizzle[0], same->swizzle[1],
+                    same->swizzle[2], same->swizzle[3], swz[0], swz[1], swz[2], swz[3]);
+        }
         free(t);
         t = same;
     } else if (t->storage_addr) {
@@ -353,7 +370,19 @@ MSHIM(nvnTexturePoolRegisterTexture) {
     uint32_t id = (uint32_t)SH_A(1);
     if (!p || !p->tex || id >= p->count) return;
     MlnTexSlot *s = &p->tex[id];
-    s->texture = tex_of(SH_A(2));
+    uint64_t tg = SH_A(2);
+    s->texture = tex_of(tg);
+    if (s->texture && tg >= 0x10000) {  // b161: this texture object's own swizzle (written at guest +12 by nvnTextureInitialize)
+        const uint8_t *ps = (const uint8_t *)(uintptr_t)(tg + 12);
+        for (int i = 0; i < 4; i++) s->tex_swz[i] = ps[i];
+        s->has_tex_swz = 1;
+        if (s->texture->format == 0x3d && s->texture->width == 320 && s->texture->height == 180) {  // b163 probe: registrations of the blur tex
+            static uint32_t nreg;
+            if (nreg++ < 96)
+                LOG("[mln] texpool reg: id=%u guest=%llx swz=%u,%u,%u,%u view=%d\n", id, (unsigned long long)tg,
+                    s->tex_swz[0], s->tex_swz[1], s->tex_swz[2], s->tex_swz[3], SH_A(3) ? 1 : 0);
+        }
+    }
     if (SH_A(3)) {
         mlnTextureViewFromGuest(&s->view, (const uint8_t *)SH_AP(3));
         s->has_view = 1;
@@ -506,9 +535,37 @@ static void prog_set_shaders(Cpu *c, int stride) {
             // constant pool of shaders whose code ends earlier ("unknown instruction <float bits>").
             st->code_size = const_offset ? const_offset : 0x10000;
         }
+        if (stage == 5) {  // b174: compute workgroup size, read exactly where NVN's compute_program_ex does (exec.c)
+            for (int q = 0; q < 3; q++) {
+                st->local[q] = control ? *(const uint32_t *)(uintptr_t)(control + 0x748 + 4 * q) : 1;
+                if (!st->local[q]) st->local[q] = 1;
+            }
+            static uint32_t ncslog;
+            if (ncslog++ < 32)
+                LOG("[mln] cs prog #%u code=%llx control=%llx local=%ux%ux%u const=%u@%llx size=%llu\n", ncslog,
+                    (unsigned long long)code, (unsigned long long)control, st->local[0], st->local[1], st->local[2],
+                    st->const_size, (unsigned long long)st->const_addr, (unsigned long long)st->code_size);
+        }
         p->stage_mask |= 1u << stage;
     }
     p->finalized = true;
+    {   // b190: WATCH_FK phase A — did the game build a program containing a watched fs? (wkprog)
+        extern int mlnVkWatchFkIdx(uint32_t fk8);
+        if (p->stage_mask & (1u << 1)) {
+            MlnShaderStage *f = &p->stages[1];
+            uint32_t fk8 = (uint32_t)(passdbg_key(f->code_addr) >> 32);
+            int wi = mlnVkWatchFkIdx(fk8);
+            if (wi >= 0) {
+                static uint32_t g_wkprog_n[8];
+                if (g_wk_ptr_n[wi] < 16) g_wk_ptr[wi][g_wk_ptr_n[wi]++] = p;  // b193: positive-control pointer list
+                if (g_wkprog_n[wi] < 8) {
+                    g_wkprog_n[wi]++;
+                    LOG("[mln] wkprog#%u prog=%p fk=%08x vs=%08x code=%llx\n", g_wkprog_n[wi], (void *)p, fk8,
+                        (uint32_t)(passdbg_key(p->stages[0].code_addr) >> 32), (unsigned long long)f->code_addr);
+                }
+            }
+        }
+    }
     SH_RET(1);
 }
 
@@ -519,7 +576,15 @@ MSHIM(nvnProgramInitialize) {
 }
 MSHIM(nvnProgramFinalize) {
     uint64_t g = SH_A(0);
-    free(SH_HOSTP(g));
+    void *pv = SH_HOSTP(g);
+    g_fin_calls++;
+    for (int k = 0; k < 8 && pv; k++)  // b193: was a wkprog program freed?
+        for (uint32_t q = 0; q < g_wk_ptr_n[k]; q++)
+            if (g_wk_ptr[k][q] == pv) {
+                g_fin_wk++;
+                if (g_fin_wk <= 8) LOG("[mln] wkfree#%u prog=%p wk=%d\n", g_fin_wk, pv, k);
+            }
+    free(pv);
     SH_HOSTP(g) = NULL;
 }
 MSHIM(nvnProgramSetShaders) { prog_set_shaders(c, 16); }
@@ -533,7 +598,48 @@ typedef struct MshCmd {
     uint64_t ctrl_addr, ctrl_size;
     uint64_t callback, callback_data;
     MlnDescPool *tpool, *spool;
+    // b192: WATCH_FK phase B shadow state — 0 = no watched program bound on this command buffer, else watch index + 1;
+    // wbound_draws = draw records made while it stayed bound (see the wbind / wunbind / wdraw logs)
+    uint32_t wbound_p1, wbound_draws;
 } MshCmd;
+
+// b192: watch index of a program whose FS is a watched fs key (-1 otherwise)
+static int watch_prog_idx(const MlnProgram *p) {
+    extern int mlnVkWatchFkIdx(uint32_t fk8);
+    if (!p || !(p->stage_mask & (1u << 1)) || !p->stages[1].code_addr) return -1;
+    return mlnVkWatchFkIdx((uint32_t)(passdbg_key(p->stages[1].code_addr) >> 32));
+}
+
+// b192: WATCH_FK phase B — the game called a draw while a watched program was the bound one (recorded at the shim, before
+// any lowering / submission can drop it).  Phase A (wkprog) saw nvnProgramSetShaders; wdraw sees the draw call itself.
+static uint32_t g_wb_n[8], g_wu_n[8], g_wd_n[8];  // per watch key: binds, unbinds, draws while bound (logged first 8)
+static void watch_draw_note(MshCmd *m, const char *fn, uint32_t a, uint32_t b, uint32_t c2, uint32_t d, uint32_t e) {
+    if (!m || !m->wbound_p1) return;
+    uint32_t wi = m->wbound_p1 - 1;
+    m->wbound_draws++;
+    uint32_t n = ++g_wd_n[wi];
+    if (n <= 8 || (n & 255u) == 0)
+        LOG("[mln] wdraw#%u wi=%u fn=%s a=%u b=%u c=%u d=%u e=%u cb=%p\n", n, wi, fn, a, b, c2, d, e,
+            (void *)m->cb);
+}
+
+// b192/193: phase B counters for the present stats line (mln_vk.c)
+void mlnShimWatchStats(uint32_t *bind, uint32_t *unbind, uint32_t *draws, uint32_t *calls, uint32_t *fsprog,
+                       uint32_t *wkptr) {
+    uint32_t b = 0, u = 0, d = 0;
+    for (int i = 0; i < 8; i++) { b += g_wb_n[i]; u += g_wu_n[i]; d += g_wd_n[i]; }
+    if (bind) *bind = b;
+    if (unbind) *unbind = u;
+    if (draws) *draws = d;
+    if (calls) *calls = g_bind_calls;
+    if (fsprog) *fsprog = g_bind_fs;
+    if (wkptr) *wkptr = g_bind_wkptr;
+}
+uint32_t mlnShimWatchFin(uint32_t *fin_calls, uint32_t *fin_wk) {
+    if (fin_calls) *fin_calls = g_fin_calls;
+    if (fin_wk) *fin_wk = g_fin_wk;
+    return g_wk_ptr_n[0] + g_wk_ptr_n[1];
+}
 
 // b52: guest object address -> MshCmd, in HOST memory.  The game hands us a fresh stack NVNcommandBuffer whose 8 bytes
 // are stale stack garbage (b51 read SH_HOSTP(g) first and dereferenced 0xffffffff -> SIGSEGV at 1.6 s).
@@ -653,31 +759,62 @@ void mlnShimCmdUnlock(void) { pthread_mutex_unlock(&g_cmd_mu); }
 // frames drew the scene twice (and stale state everywhere else).
 // Each EndRecording now freezes the list into its own immutable copy; the ring bounds memory.  Measured handle
 // lifetime in b118 clog: p50 15 / p90 21 / p99 93 / max 286 EndRecording events -> 512 slots covers it.
-#define MLN_FROZEN_N 512
+// b197: FIFO 512 ring evicted list handles the game still held: b196 log showed four `cb? unresolved handle`
+// at frame ~1041; a skipped sub-list drops all its draws (missing near grass/terrain), and a recycled pointer can
+// even rebind an old handle to the wrong list (extra far mountain/tree draws).  Larger slot count + LRU: lists
+// that are still being resolved stay pinned, dead ones are evicted.
+#define MLN_FROZEN_N 4096
 static MlnCmdBuffer *g_frozen_holder[MLN_FROZEN_N], *g_frozen_list[MLN_FROZEN_N];
-static uint32_t g_frozen_next;
+static uint64_t g_frozen_use[MLN_FROZEN_N], g_frozen_tick;
+static uint32_t g_frozen_evict, g_frozen_evict_recent;
+static uint64_t g_frozen_hits;
 static MlnCmdBuffer *frozen_owned(const MlnCmdBuffer *p) {
     if (!p) return NULL;
     for (uint32_t i = 0; i < MLN_FROZEN_N; i++)
-        if (g_frozen_list[i] == p || g_frozen_holder[i] == p) return (MlnCmdBuffer *)p;
+        if (g_frozen_list[i] == p || g_frozen_holder[i] == p) {
+            g_frozen_use[i] = ++g_frozen_tick;
+            g_frozen_hits++;
+            return (MlnCmdBuffer *)p;
+        }
     return NULL;
 }
 static MlnCmdBuffer *frozen_add(MlnCmdBuffer *cb) {
     MlnCmdBuffer *holder = mlnCmdBufferFreeze(cb);
     if (!holder) return NULL;
-    uint32_t i = g_frozen_next++ % MLN_FROZEN_N;
-    if (g_frozen_holder[i]) {  // frees the whole clone tree (incl. nested CALLs)
-        if (mln_cmdlog())
-            LOG("[mln] clog frozen evict slot=%u hold=%p list=%p ops=%u\n", (unsigned)i, (void *)g_frozen_holder[i],
-                (void *)g_frozen_list[i], (unsigned)g_frozen_list[i]->op_count);
-        mlnCmdBufferDestroy(g_frozen_holder[i]);
+    uint32_t i, victim = 0;
+    uint64_t oldest = ~0ull;
+    for (i = 0; i < MLN_FROZEN_N; i++) {
+        if (!g_frozen_holder[i]) break;
+        if (g_frozen_use[i] < oldest) { oldest = g_frozen_use[i]; victim = i; }
+    }
+    if (i == MLN_FROZEN_N) {  // full: evict the least-recently-resolved list
+        i = victim;
+        uint64_t age = g_frozen_tick - g_frozen_use[i];
+        if (age < 512) g_frozen_evict_recent++;
+        if (mln_cmdlog() || g_frozen_evict < 8 || (g_frozen_evict & 1023) == 1023)
+            LOG("[mln] cbmap evict slot=%u age=%llu unresolved=%llu%s\n", i, (unsigned long long)age,
+                (unsigned long long)g_cb_unresolved, age < 512 ? " (recent)" : "");
+        if (g_frozen_holder[i]) mlnCmdBufferDestroy(g_frozen_holder[i]);  // frees the whole clone tree
+        g_frozen_evict++;
     }
     g_frozen_holder[i] = holder;
     g_frozen_list[i] = holder->sub_clones ? holder->sub_clones : holder;
+    g_frozen_use[i] = ++g_frozen_tick;
     if (mln_cmdlog())
-        LOG("[mln] clog frozen slot=%u hold=%p list=%p ops=%u clone=%u\n", (unsigned)i, (void *)holder,
-            (void *)g_frozen_list[i], (unsigned)g_frozen_list[i]->op_count, holder->sub_clones ? 1u : 0u);
+        LOG("[mln] clog frozen slot=%u hold=%p list=%p ops=%u clone=%u\n", i, (void *)holder,
+            (void *)g_frozen_list[i], (unsigned)holder->op_count, holder->sub_clones ? 1u : 0u);
     return g_frozen_list[i];
+}
+void mlnShimFrozenStats(uint64_t *unres, uint64_t *evict, uint64_t *evict_recent, uint64_t *hits, uint32_t *used,
+                        uint32_t *cap) {
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < MLN_FROZEN_N; i++) if (g_frozen_holder[i]) n++;
+    if (unres) *unres = g_cb_unresolved;
+    if (evict) *evict = g_frozen_evict;
+    if (evict_recent) *evict_recent = g_frozen_evict_recent;
+    if (hits) *hits = g_frozen_hits;
+    if (used) *used = n;
+    if (cap) *cap = MLN_FROZEN_N;
 }
 MlnCmdBuffer *mlnShimResolveCmd(uint64_t h) {
     if (!h) return NULL;
@@ -692,7 +829,7 @@ MlnCmdBuffer *mlnShimResolveCmd(uint64_t h) {
         if (mc && cb_registered(mc->cb)) { g_cb_resolved++; return mc->cb; }
     }
     g_cb_unresolved++;
-    if (g_cb_unresolved <= 4 || (g_cb_unresolved & 0xFFFFF) == 0)
+    if (g_cb_unresolved <= 16 || (g_cb_unresolved & 0xFFFF) == 0)
         LOG("[mln] cb? unresolved handle 0x%llx (registered=%u unresolved=%llu)\n", (unsigned long long)h, g_cb_set_n,
             (unsigned long long)g_cb_unresolved);
     return NULL;
@@ -896,7 +1033,37 @@ MSHIM(nvnCommandBufferBindMultisampleState) {
 MSHIM(nvnCommandBufferBindProgram) {
     MshCmd *m = sh_cmd(SH_A(0));
     if (!m) return;
-    mlnCmdBindProgram(m->cb, (MlnProgram *)SH_HOSTP(SH_A(1)));
+    MlnProgram *pr = (MlnProgram *)SH_HOSTP(SH_A(1));
+    mlnCmdBindProgram(m->cb, pr);
+    {   // b192: WATCH_FK phase B — remember whether a watched program is bound on this command buffer (wbind/wunbind)
+        int wi = watch_prog_idx(pr);
+        // b193: positive control — total binds, binds of any FS program, and binds whose pointer is one of the wkprog programs
+        g_bind_calls++;
+        if (pr && (pr->stage_mask & (1u << 1))) g_bind_fs++;
+        for (int k = 0; k < 8; k++)
+            for (uint32_t q = 0; q < g_wk_ptr_n[k]; q++)
+                if (g_wk_ptr[k][q] == (void *)pr) {
+                    g_bind_wkptr++;
+                    if (g_bind_wkptr <= 4)
+                        LOG("[mln] wbptr#%u prog=%p wk=%d stage_mask=%x watch_wi=%d cb=%p\n", g_bind_wkptr,
+                            (void *)pr, k, pr->stage_mask, wi, (void *)m->cb);
+                }
+        if (m->wbound_p1 && wi != (int)(m->wbound_p1 - 1)) {
+            uint32_t pi = m->wbound_p1 - 1;
+            if (g_wu_n[pi] < 8) {
+                g_wu_n[pi]++;
+                LOG("[mln] wunbind#%u wi=%u draws_while_bound=%u cb=%p new_w=%d\n", g_wu_n[pi], pi, m->wbound_draws,
+                    (void *)m->cb, wi);
+            }
+        }
+        m->wbound_p1 = wi >= 0 ? (uint32_t)wi + 1 : 0;
+        m->wbound_draws = 0;
+        if (wi >= 0 && g_wb_n[wi] < 8) {
+            g_wb_n[wi]++;
+            LOG("[mln] wbind#%u wi=%d prog=%p fk=%08x cb=%p\n", g_wb_n[wi], wi, (void *)pr,
+                (uint32_t)(passdbg_key(pr->stages[1].code_addr) >> 32), (void *)m->cb);
+        }
+    }
 }
 
 MSHIM(nvnCommandBufferBindUniformBuffer) {
@@ -1162,18 +1329,22 @@ MSHIM(nvnCommandBufferDispatchCompute) {
 MSHIM(nvnCommandBufferDrawArraysInstanced) {
     MshCmd *m = sh_cmd(SH_A(0));
     if (m) mlnCmdDraw(m->cb, (uint32_t)SH_A(1), (uint32_t)SH_A(2), (uint32_t)SH_A(3), (uint32_t)SH_A(4), (uint32_t)SH_A(5));
+    watch_draw_note(m, "DrawArraysInstanced", (uint32_t)SH_A(1), (uint32_t)SH_A(2), (uint32_t)SH_A(3), (uint32_t)SH_A(4), (uint32_t)SH_A(5));
 }
 MSHIM(nvnCommandBufferDrawElements) {
     MshCmd *m = sh_cmd(SH_A(0));
     if (m) mlnCmdDrawIndexed(m->cb, (uint32_t)SH_A(1), (uint32_t)SH_A(2), SH_A(4), (uint32_t)SH_A(3), 1, 0, 0);
+    watch_draw_note(m, "DrawElements", (uint32_t)SH_A(1), (uint32_t)SH_A(2), (uint32_t)SH_A(3), 0, 1);
 }
 MSHIM(nvnCommandBufferDrawElementsBaseVertex) {
     MshCmd *m = sh_cmd(SH_A(0));
     if (m) mlnCmdDrawIndexed(m->cb, (uint32_t)SH_A(1), (uint32_t)SH_A(2), SH_A(4), (uint32_t)SH_A(3), 1, (int32_t)SH_A(5), 0);
+    watch_draw_note(m, "DrawElementsBaseVertex", (uint32_t)SH_A(1), (uint32_t)SH_A(2), (uint32_t)SH_A(3), (uint32_t)SH_A(5), 1);
 }
 MSHIM(nvnCommandBufferDrawElementsInstanced) {
     MshCmd *m = sh_cmd(SH_A(0));
     if (m) mlnCmdDrawIndexed(m->cb, (uint32_t)SH_A(1), (uint32_t)SH_A(2), SH_A(4), (uint32_t)SH_A(3), (uint32_t)SH_A(7), (int32_t)SH_A(5), (uint32_t)SH_A(6));
+    watch_draw_note(m, "DrawElementsInstanced", (uint32_t)SH_A(1), (uint32_t)SH_A(2), (uint32_t)SH_A(3), (uint32_t)SH_A(5), (uint32_t)SH_A(7));
 }
 
 // ================================================================ device: handle + proc address (3)

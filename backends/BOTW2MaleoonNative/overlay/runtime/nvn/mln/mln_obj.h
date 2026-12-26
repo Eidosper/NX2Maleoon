@@ -183,6 +183,13 @@ typedef struct MlnTexSlot {
     MlnTextureView view;
     uint8_t has_view;
     uint8_t _pad[7];
+    // b161: the swizzle of the texture OBJECT registered in this slot (copied from the guest object header at +12).
+    // The shim's nvnTextureInitialize dedups same-layout texture objects onto one MlnTexture (sharing the VkImage);
+    // two objects over the same storage can differ in swizzle only (e.g. RGBA vs (R,G,B,ONE), the save screen's
+    // blur-cover texture had 3 objects over one address: 2x "2 3 4 5" + 1x "2 3 4 1"). Sampling must use the bound
+    // object's own swizzle, not the shared MlnTexture's.
+    uint32_t tex_swz[4];
+    uint8_t has_tex_swz;
 } MlnTexSlot;
 
 typedef struct MlnDescPool {
@@ -212,6 +219,10 @@ typedef struct MlnShaderStage {
     uint64_t const_addr;
     uint32_t const_size;
     uint32_t _pad2;
+    // b174: compute workgroup size (control block +0x748..+0x750, same place NVN's compute_program_ex reads it);
+    // any component 0 reads as 1.  Unused by the graphics stages.
+    uint32_t local[3];
+    uint32_t _pad3;
 } MlnShaderStage;
 
 typedef struct MlnProgram {

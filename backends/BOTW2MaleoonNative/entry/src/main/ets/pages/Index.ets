@@ -10,6 +10,9 @@
 //       {"seq": <ms>, "cmd": "start", "backend": "nvn|mln", "env": "<extra driver_env tokens>"}
 //       {"seq": <ms>, "cmd": "input", "keys": "A,WAIT:20,UP+A:6"}   (scripted buttons, relative to now)
 //       {"seq": <ms>, "cmd": "stop"}
+//       {"seq": <ms>, "cmd": "save_snap|save_restore|save_del", "name": "<point>"}   save points (before start only);
+//         result is in the status notice as "<cmd>:ok:<name>" or "<cmd>:err:<why>". files/save is app-owned (hdc
+//         shell is uid 2000 and can only read it), so the copies are made here: filesDir/save <-> filesDir/save-points/<name>.
 //   - every 500 ms tick writes filesDir/nx2m_status.json (started / backend / stage / frames / elapsed /
 //     inputUntil / inputActive / logTail); the PC side waits on that instead of reading a screenshot.
 import { common } from '@kit.AbilityKit';
@@ -35,6 +38,7 @@ interface Nx2mCmd {
   backend?: string;
   env?: string;
   keys?: string;
+  name?: string;
 }
 
 // the shell writes this every poll tick; the CLI reads it (hdc file recv) to wait on states
@@ -280,10 +284,87 @@ struct Index {
         if (this.started) this.scheduleInput(c.keys ? c.keys : '');
       } else if (cmd === 'stop') {
         this.context().terminateSelf();
+      } else if (cmd === 'save_snap' || cmd === 'save_restore' || cmd === 'save_del') {
+        this.saveOp(cmd, c.name ? c.name : '');
       }
+      this.writeStatus();   // before startGame the 500 ms poll is not running yet: report the command's result now
     } catch (e) {
       hilog.error(DOMAIN, TAG, 'cmd: %{public}s', String(e));
     }
+  }
+
+  // ---- save points: filesDir/save <-> filesDir/save-points/<name> ----
+  // The game's save (files/save/save_0: 5 auto slots + 1 manual, option.sav, tracker) is owned by the app uid; hdc shell
+  // (uid 2000) can read it but not write it. So snapshots are copied here, in the shell process, before the game starts.
+  // Tests therefore never lose a point to BOTW's autosave (it keeps cycling the 5 auto slots of files/save only).
+  private copyTree(src: string, dst: string): void {
+    if (!fs.accessSync(dst)) fs.mkdirSync(dst, true);
+    const names = fs.listFileSync(src);
+    for (let i = 0; i < names.length; i++) {
+      const a = src + '/' + names[i];
+      const b = dst + '/' + names[i];
+      const st = fs.statSync(a);
+      if (st.isDirectory()) {
+        this.copyTree(a, b);
+      } else {
+        fs.copyFileSync(a, b);
+      }
+    }
+  }
+
+  // rmdirSync refuses a non-empty directory (13900032): remove the children first, and let errors reach the caller
+  private removeTree(p: string): void {
+    if (!fs.accessSync(p)) return;
+    if (fs.statSync(p).isDirectory()) {
+      const names = fs.listFileSync(p);
+      for (let i = 0; i < names.length; i++) this.removeTree(p + '/' + names[i]);
+      fs.rmdirSync(p);
+    } else {
+      fs.unlinkSync(p);
+    }
+  }
+
+  private safePointName(name: string): string {
+    const ok = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-';
+    let out = '';
+    for (let i = 0; i < name.length && out.length < 40; i++) {
+      out += ok.indexOf(name.charAt(i)) >= 0 ? name.charAt(i) : '_';
+    }
+    return out;
+  }
+
+  private saveOp(op: string, rawName: string): void {
+    if (this.started) { this.notice = op + ':err:game already running'; return; }
+    const name = this.safePointName(rawName);
+    if (name.length === 0) { this.notice = op + ':err:empty name'; return; }
+    const root = this.filesDir + '/save';
+    const points = this.filesDir + '/save-points';
+    const point = points + '/' + name;
+    try {
+      if (!fs.accessSync(points)) fs.mkdirSync(points, true);
+      if (op === 'save_snap') {
+        if (!fs.accessSync(root)) { this.notice = 'save_snap:err:no files/save'; return; }
+        this.removeTree(point);
+        this.copyTree(root, point);
+        this.notice = 'save_snap:ok:' + name;
+      } else if (op === 'save_restore') {
+        if (!fs.accessSync(point)) { this.notice = 'save_restore:err:no point ' + name; return; }
+        // keep what is on the device right now (the last run's autosaves) before overwriting it
+        if (fs.accessSync(root)) {
+          this.removeTree(points + '/_pre-restore');
+          this.copyTree(root, points + '/_pre-restore');
+        }
+        this.removeTree(root);
+        this.copyTree(point, root);
+        this.notice = 'save_restore:ok:' + name;
+      } else if (op === 'save_del') {
+        this.removeTree(point);
+        this.notice = 'save_del:ok:' + name;
+      }
+    } catch (e) {
+      this.notice = op + ':err:' + String(e);
+    }
+    hilog.info(DOMAIN, TAG, 'saveOp %{public}s', this.notice);
   }
 
   // Scripted buttons through the runtime's own LARECOMP_INPUT ("<frame>:<BUTTON>:<frames>,..." absolute frames):

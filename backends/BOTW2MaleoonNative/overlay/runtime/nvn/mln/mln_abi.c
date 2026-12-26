@@ -43,7 +43,8 @@ void mln_abi_env_changed(void) { /* shadow state is read from the env on every l
 #define MLN_TRACE_TAIL 24
 static struct { uint32_t slot, _p; uint64_t a[4]; } g_tr[MLN_TRACE_RING];
 static uint32_t g_tr_n;
-static int tr_on(void) { const char *e = getenv("LARECOMP_MLN_TRACE"); return e && *e && strcmp(e, "0") != 0; }
+static int tr_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("LARECOMP_MLN_TRACE"); on = e && *e && strcmp(e, "0") != 0; } return on; }
+static int calls_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("LARECOMP_MLN_CALLS"); on = e && *e && strcmp(e, "0") != 0; } return on; }
 
 static void *shadow_thread(void *arg) {
     (void)arg;
@@ -143,34 +144,59 @@ static void *mln_tr_thread(void *arg) {
     for (;;) {
         sleep(5);
         char line[1900];
-        int len = snprintf(line, sizeof line, "[mln-tr] tick calls=%u |", g_mtr_n);
-        pthread_mutex_lock(&g_led_mu);
-        for (int i = 0; i < g_led_n && len < (int)sizeof line - 96; i++) {
-            unsigned long long c = g_led[i].n, d = c - g_tr_prev[i];
-            g_tr_prev[i] = c;
-            if (d) len += snprintf(line + len, sizeof line - (size_t)len, " %s=%llu/s(%llu)", g_led[i].name, d / 5, c);
-        }
-        uint32_t n = g_mtr_n < MLN_TR_RING ? g_mtr_n : MLN_TR_RING, total = g_mtr_n;
-        if (n > MLN_TR_TAIL) n = MLN_TR_TAIL;
+        uint32_t n = 0, total = 0;
         struct { const char *name; uint64_t a[4], lr; uint32_t seq; } snap[MLN_TR_TAIL];
-        for (uint32_t k = 0; k < n; k++) {
-            uint32_t seq = total - n + k, j = seq & (MLN_TR_RING - 1);
-            snap[k].name = g_mtr[j].name; snap[k].a[0] = g_mtr[j].a[0]; snap[k].a[1] = g_mtr[j].a[1];
-            snap[k].a[2] = g_mtr[j].a[2]; snap[k].a[3] = g_mtr[j].a[3]; snap[k].lr = g_mtr[j].lr; snap[k].seq = seq;
+        static char all[65536];
+        int al = 0;
+        int tr = tr_on(), ca = calls_on();
+        pthread_mutex_lock(&g_led_mu);
+        if (tr) {
+            int len = snprintf(line, sizeof line, "[mln-tr] tick calls=%u |", g_mtr_n);
+            for (int i = 0; i < g_led_n && len < (int)sizeof line - 96; i++) {
+                unsigned long long c = g_led[i].n, d = c - g_tr_prev[i];
+                g_tr_prev[i] = c;
+                if (d) len += snprintf(line + len, sizeof line - (size_t)len, " %s=%llu/s(%llu)", g_led[i].name, d / 5, c);
+            }
+            n = g_mtr_n < MLN_TR_RING ? g_mtr_n : MLN_TR_RING;
+            total = g_mtr_n;
+            if (n > MLN_TR_TAIL) n = MLN_TR_TAIL;
+            for (uint32_t k = 0; k < n; k++) {
+                uint32_t seq = total - n + k, j = seq & (MLN_TR_RING - 1);
+                snap[k].name = g_mtr[j].name; snap[k].a[0] = g_mtr[j].a[0]; snap[k].a[1] = g_mtr[j].a[1];
+                snap[k].a[2] = g_mtr[j].a[2]; snap[k].a[3] = g_mtr[j].a[3]; snap[k].lr = g_mtr[j].lr; snap[k].seq = seq;
+            }
+        }
+        if (ca) {  // b195: full cumulative ledger, split so the host log (4KB cap) keeps every symbol
+            for (int i = 0; i < g_led_n && al < (int)sizeof all - 96; i++)
+                al += snprintf(all + al, sizeof all - (size_t)al, " %s=%llu", g_led[i].name ? g_led[i].name : "?", g_led[i].n);
         }
         pthread_mutex_unlock(&g_led_mu);
-        LOG("%s\n", line);
-        for (uint32_t k = 0; k < n; k++)
-            LOG("[mln-tr] #%u %s x0=0x%llx x1=0x%llx x2=0x%llx x3=0x%llx lr=0x%llx\n", snap[k].seq, snap[k].name ? snap[k].name : "?",
-                (unsigned long long)snap[k].a[0], (unsigned long long)snap[k].a[1], (unsigned long long)snap[k].a[2],
-                (unsigned long long)snap[k].a[3], (unsigned long long)snap[k].lr);
+        if (tr) {
+            LOG("%s\n", line);
+            for (uint32_t k = 0; k < n; k++)
+                LOG("[mln-tr] #%u %s x0=0x%llx x1=0x%llx x2=0x%llx x3=0x%llx lr=0x%llx\n", snap[k].seq, snap[k].name ? snap[k].name : "?",
+                    (unsigned long long)snap[k].a[0], (unsigned long long)snap[k].a[1], (unsigned long long)snap[k].a[2],
+                    (unsigned long long)snap[k].a[3], (unsigned long long)snap[k].lr);
+        }
+        if (ca) {
+            for (int off = 0, part = 0; off < al; part++) {
+                int end = off + 1100;
+                if (end >= al) end = al;
+                else {
+                    while (end > off && all[end] != ' ') end--;
+                    if (end == off) end = off + 1100;
+                }
+                LOG("[mln-calls-all] part=%d %.*s\n", part, end - off, all + off);
+                off = end;
+            }
+        }
     }
     return NULL;
 }
 
 void mln_trace_note(const char *name, Cpu *c) {
-    static int on = -1;
-    if (on < 0) { const char *e = getenv("LARECOMP_MLN_TRACE"); on = e && *e && strcmp(e, "0") != 0; }
+    static int on = -1, tr = -1;
+    if (on < 0) { tr = tr_on(); on = tr || calls_on(); }
     if (!on) return;
     if (!g_led_started) {
         if (__atomic_exchange_n(&g_led_started, 1, __ATOMIC_SEQ_CST) == 0) {
@@ -179,9 +205,11 @@ void mln_trace_note(const char *name, Cpu *c) {
             if (pthread_create(&t, NULL, mln_tr_thread, NULL) == 0) pthread_detach(t);
         }
     }
-    uint32_t j = __atomic_fetch_add(&g_mtr_n, 1, __ATOMIC_RELAXED) & (MLN_TR_RING - 1);
-    g_mtr[j].name = name; g_mtr[j].a[0] = c->x[0]; g_mtr[j].a[1] = c->x[1]; g_mtr[j].a[2] = c->x[2]; g_mtr[j].a[3] = c->x[3];
-    g_mtr[j].lr = c->x[30];
+    if (tr) {
+        uint32_t j = __atomic_fetch_add(&g_mtr_n, 1, __ATOMIC_RELAXED) & (MLN_TR_RING - 1);
+        g_mtr[j].name = name; g_mtr[j].a[0] = c->x[0]; g_mtr[j].a[1] = c->x[1]; g_mtr[j].a[2] = c->x[2]; g_mtr[j].a[3] = c->x[3];
+        g_mtr[j].lr = c->x[30];
+    }
     pthread_mutex_lock(&g_led_mu);
     int i = 0;
     for (; i < g_led_n; i++) if (g_led[i].name == name) break;
