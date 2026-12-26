@@ -2492,6 +2492,48 @@ static void vk_draw(void *u, const MlnLowerDraw *d, const MlnLowerState *st) {
     }
     MlnVkPipe *p = vk_pipe_get(k, sp);
     if (!p || p->state != 1) { MISS(MS_DRAW_NOPIPE); return; }
+    // b159: fknew = first time this run sees an fs key -> one log line (scene-agnostic shader discovery)
+    //       cb6t   = per-draw content hash of cb6 (skinning bone matrices) for LARECOMP_MLN_CB6TRACE=<fk8 hex>
+    {
+        static uint32_t g_fk_seen[65536];
+        static uint32_t g_fknew_n;
+        uint32_t fk8_ = (uint32_t)(passdbg_key(fs->code_addr) >> 32);
+        uint32_t vk8_ = (uint32_t)(passdbg_key(vs->code_addr) >> 32);
+        uint32_t h_ = (fk8_ * 2654435761u) >> 16;
+        int hit_ = 0;
+        for (uint32_t j_ = 0; j_ < 8; j_++) {
+            uint32_t s_ = g_fk_seen[(h_ + j_) & 65535u];
+            if (s_ == fk8_) { hit_ = 1; break; }
+            if (!s_) { g_fk_seen[(h_ + j_) & 65535u] = fk8_; break; }
+        }
+        if (!hit_) {
+            g_fknew_n++;
+            LOG("[mln] fknew#%u fk=%08x vk=%08x P=%ux%u vp=%d,%d,%d,%d nc=%u cm=%x n=%u\n", g_fknew_n, fk8_, vk8_,
+                g_ra_w, g_ra_h, st->vp_x, st->vp_y, st->vp_w, st->vp_h, g_ra_ncolor, g_ra_cmask,
+                d->indexed ? d->index_count : d->vertex_count);
+        }
+        static uint32_t g_cb6_fk; static int g_cb6_init; static uint32_t g_cb6_n;
+        if (!g_cb6_init) {
+            g_cb6_init = 1;
+            const char *e_ = getenv("LARECOMP_MLN_CB6TRACE");
+            g_cb6_fk = (e_ && *e_) ? (uint32_t)strtoul(e_, NULL, 16) : 0;
+        }
+        if (g_cb6_fk && fk8_ == g_cb6_fk && g_cb6_n < 4000) {
+            const MlnLowerBufBind *b6_ = &st->uni[0][3];
+            uint64_t hsh_ = 1469598103934665603ull; uint32_t len_ = 0;
+            extern uint64_t renderer_present_count(void);
+            if (b6_->valid && b6_->addr) {
+                len_ = b6_->size > 2048 ? 2048 : b6_->size;
+                const uint8_t *q_ = (const uint8_t *)(uintptr_t)b6_->addr;
+                for (uint32_t z_ = 0; z_ < len_; z_++) { hsh_ ^= q_[z_]; hsh_ *= 0x100000001B3ull; }
+            }
+            g_cb6_n++;
+            LOG("[mln] cb6t n=%u fk=%08x addr=%llx size=%u hash=%016llx seq=%llu frame=%llu n=%u\n", g_cb6_n, fk8_,
+                (unsigned long long)(b6_->valid ? b6_->addr : 0), b6_->size, (unsigned long long)hsh_,
+                (unsigned long long)vk_pending_seq(), (unsigned long long)renderer_present_count(),
+                d->indexed ? d->index_count : d->vertex_count);
+        }
+    }
     if (g_dup_sv[1] | g_dup_sv[2] | g_dup_sv[3] | g_dup_sv[4] | g_dup_sv[5] | g_dup_sv[6] | g_dup_sv[7]) {
         g_sv_draws++;
         for (uint32_t i = 1; i < 8; i++) {
