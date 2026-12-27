@@ -4981,6 +4981,11 @@ uint32_t mlnVkLower(MlnCmdBuffer *cb) {
     mln_wb_drain(vk_completed_seq());  // b199: land finished texture write-backs (frees slots too)
     la_submit_begin();     // b120: LARECOMP_MLN_DLOGALL per-submission draw log
     uint32_t r = mlnLowerSubmit(&g_low, cb);
+    // b246: diagnostic - scopes that dropped a sampled depth attachment (Vulkan feedback-loop avoidance).
+    if (g_low.feedback_depth_drops) {
+        static uint32_t fb_logs;
+        if (fb_logs < 8) { fb_logs++; LOG("[mln] depth-feedback drop scopes=%u\n", g_low.feedback_depth_drops); }
+    }
     la_submit_end();
     VDBG("lower done r=%u\n", r);
     return r;

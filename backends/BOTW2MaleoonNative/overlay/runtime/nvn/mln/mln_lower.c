@@ -84,8 +84,11 @@ void mlnLowererResetState(MlnLowerer *L) {
     L->line_width = 1.0f;
     L->point_size = 1.0f;
     memset(&L->cur_rt, 0, sizeof L->cur_rt);
+    memset(&L->scope_rt, 0, sizeof L->scope_rt);
     L->rt_valid = 0;
     L->in_render = 0;
+    L->scope_drop_depth = 0;
+    L->feedback_depth_drops = 0;
     L->scope_id = 0;
     L->st.vp_w = 1.0f; L->st.vp_h = 1.0f;
     L->st.depth_near = 0.0f; L->st.depth_far = 1.0f;
@@ -188,16 +191,44 @@ static int rt_nonempty(const MlnRenderTargets *rt) {
 static void close_scope(MlnLowerer *L) {
     if (!L->in_render) return;
     L->in_render = 0;
+    L->scope_drop_depth = 0;
     if (L->hooks.end_render) L->hooks.end_render(L->hooks.user, L->scope_id);
 }
 
-static void open_scope(MlnLowerer *L) {
+// b246: is `tex` currently bound as a sampled texture in any stage slot?  (Bound slots only; a stale slot never read
+// by the program can cause a conservative drop of a depth attachment that is not needed anyway - depth test/write off.)
+static int bound_as_texture(const MlnLowerer *L, const MlnTexture *tex) {
+    if (!tex) return 0;
+    for (uint32_t s = 0; s < MLN_LOWER_STAGES; s++)
+        for (uint32_t i = 0; i < MLN_LOWER_TEX_SLOTS; i++)
+            if (L->st.tex[s][i].valid && L->st.tex[s][i].texture == tex) return 1;
+    return 0;
+}
+
+// force_depth: a depth/stencil clear must keep the depth attachment even when the current draw state has depth off.
+static void open_scope_ex(MlnLowerer *L, int force_depth) {
     if (L->in_render || !L->rt_valid) return;
     L->in_render = 1;
     L->scope_id++;
     L->stats.scopes++;
-    if (L->hooks.begin_render) L->hooks.begin_render(L->hooks.user, &L->cur_rt, L->scope_id);
+    L->scope_rt = L->cur_rt;
+    L->scope_drop_depth = 0;
+    // b246: depth feedback loop avoidance.  A pass that samples the same image it exposes as depth attachment is
+    // undefined in Vulkan (Maleoon samples garbage/zero).  NVN draws such a pass with depth test and depth write both
+    // disabled (e.g. the 1600x900 R16F linear-depth encode: ds 000004, fs 12830618 samples the D32F target).  With no
+    // depth test/write/stencil the attachment has no function in this Scope, so omit it and build the pipeline without
+    // depth.  If a later draw in the same scope needs depth, emit_draw closes this scope and reopens with depth.
+    if (L->scope_rt.depth && !force_depth && !L->ds.depth_test && !L->ds.depth_write && !L->ds.stencil_test &&
+        bound_as_texture(L, L->scope_rt.depth)) {
+        L->scope_rt.depth = NULL;
+        L->scope_rt.depth_has_view = 0;
+        L->scope_drop_depth = 1;
+        L->feedback_depth_drops++;
+    }
+    if (L->hooks.begin_render) L->hooks.begin_render(L->hooks.user, &L->scope_rt, L->scope_id);
 }
+
+static void open_scope(MlnLowerer *L) { open_scope_ex(L, 0); }
 
 // ---------------------------------------------------------------- pipeline key from the resolved state
 
@@ -208,7 +239,7 @@ static void build_pipe_key(MlnLowerer *L, MlnPipeKey *k, uint32_t mode) {
     k->topology = (uint8_t)mlnLowererVkTopology(mode);
     k->prim_restart = L->prim_restart;
 
-    const MlnRenderTargets *rt = &L->cur_rt;
+    const MlnRenderTargets *rt = L->in_render ? &L->scope_rt : &L->cur_rt;
     uint32_t cc = rt->color_count < MLN_MAX_COLOR_ATTACH ? rt->color_count : MLN_MAX_COLOR_ATTACH;
     while (cc > 0 && !rt->color[cc - 1]) cc--;
     k->color_count = (uint8_t)cc;
@@ -296,6 +327,13 @@ static void walk(MlnLowerer *L, const MlnCmdBuffer *cb) {
 static void emit_draw(MlnLowerer *L, const MlnOp *op) {
     const MlnLowerState *st = &L->st;
     if (!L->rt_valid) { L->stats.unsupported++; return; }
+    // b246: keep the open scope's effective attachment set in sync with this draw's depth usage (see open_scope_ex).
+    if (L->in_render) {
+        int need_depth = L->ds.depth_test || L->ds.depth_write || L->ds.stencil_test;
+        if ((L->scope_drop_depth && need_depth) ||
+            (!L->scope_drop_depth && L->scope_rt.depth && !need_depth && bound_as_texture(L, L->scope_rt.depth)))
+            close_scope(L);
+    }
     open_scope(L);
     MlnLowerDraw d;
     memset(&d, 0, sizeof d);
@@ -488,7 +526,11 @@ static void apply_op(MlnLowerer *L, const MlnCmdBuffer *cb, const MlnOp *op) {
                                                            st->sc_x, st->sc_y, st->sc_w, st->sc_h);
             break;
         case MLN_OP_CLEAR_DEPTH_STENCIL:
-            if (L->rt_valid) open_scope(L);
+            // b246: a depth/stencil clear always needs the depth attachment in the scope.
+            if (L->rt_valid) {
+                if (L->in_render && L->scope_drop_depth) close_scope(L);
+                open_scope_ex(L, 1);
+            }
             L->stats.clears++;
             if (L->hooks.clear_depth_stencil) L->hooks.clear_depth_stencil(L->hooks.user, op->clear_depth_stencil.depth_enable, op->clear_depth_stencil.depth, op->clear_depth_stencil.stencil_value, op->clear_depth_stencil.stencil_mask,
                                                                          st->sc_x, st->sc_y, st->sc_w, st->sc_h);
@@ -529,12 +571,13 @@ uint32_t mlnLowerSubmit(MlnLowerer *L, MlnCmdBuffer *cb) {
 typedef struct MockVk {
     uint32_t begin, end, draws, clears, dispatch;
     uint32_t begin_ids[8], end_ids[8];
+    const MlnTexture *begin_depth[8];
     uint32_t draw_pipe[16], draw_scope[16];
     uint32_t draw_indexed[16];
     uint32_t draw_pipe_count;
 } MockVk;
 
-static void mock_begin(void *u, const MlnRenderTargets *rt, uint32_t id) { MockVk *m = (MockVk *)u; if (m->begin < 8) m->begin_ids[m->begin] = id; m->begin++; (void)rt; }
+static void mock_begin(void *u, const MlnRenderTargets *rt, uint32_t id) { MockVk *m = (MockVk *)u; if (m->begin < 8) { m->begin_ids[m->begin] = id; m->begin_depth[m->begin] = rt ? rt->depth : NULL; } m->begin++; }
 static void mock_end(void *u, uint32_t id) { MockVk *m = (MockVk *)u; if (m->end < 8) m->end_ids[m->end] = id; m->end++; }
 static void mock_clear(void *u, uint32_t i, const float c[4], uint32_t mask, int32_t sx, int32_t sy, int32_t sw, int32_t sh) { MockVk *m = (MockVk *)u; m->clears++; (void)i; (void)c; (void)mask; (void)sx; (void)sy; (void)sw; (void)sh; }
 static void mock_draw(void *u, const MlnLowerDraw *d, const MlnLowerState *st) {
@@ -709,6 +752,32 @@ int mlnLowerSelftest(void) {
     CHK(m.draws == 6);
     const MlnPipeKey *kd = m.draws == 6 ? mlnLowererPipe(L, m.draw_pipe[5]) : NULL;
     CHK(kd && kd->attrib_count == 1 && kd->attrib_format[0] == 0x22 && kd->stream_count == 1 && kd->stream_stride[0] == 28);
+
+    // b246: sampling the depth image while it is bound as depth attachment with depth test/write off must open a
+    // scope WITHOUT the depth attachment (Vulkan feedback loop); a following depth-tested draw reopens with depth.
+    mlnLowererResetState(L);
+    L->st.tex[1][0].texture = d0; L->st.tex[1][0].valid = 1;  // texture bound as sampled (FS slot 0)
+    mlnCmdBufferBegin(cb);
+    mlnCmdBindProgram(cb, prog);
+    mlnCmdSetRenderTargets(cb, &rt);
+    mlnDepthStencilStateDefaults(&ds);
+    ds.depth_test = 0; ds.depth_write = 0;
+    mlnCmdSetDepthStencilState(cb, &ds);
+    mlnCmdDraw(cb, 4, 0, 3, 0, 1);  // draw 7: samples d0, depth off -> scope without depth
+    ds.depth_test = 1; ds.depth_write = 0;
+    mlnCmdSetDepthStencilState(cb, &ds);
+    mlnCmdDraw(cb, 4, 0, 3, 0, 1);  // draw 8: depth test on -> closes scope, reopens with depth
+    mlnCmdBufferEnd(cb);
+    mlnLowerSubmit(L, cb);
+    CHK(m.draws == 8 && m.begin == 4 && m.end == 4);
+    CHK(m.begin_depth[2] == NULL && m.begin_depth[3] == d0);
+    CHK(L->feedback_depth_drops == 1);
+    {
+        const MlnPipeKey *kf = mlnLowererPipe(L, m.draw_pipe[6]);
+        const MlnPipeKey *kd2 = mlnLowererPipe(L, m.draw_pipe[7]);
+        CHK(kf && kf->has_depth == 0 && kf->depth_format == 0 && kf->depth_test == 0);
+        CHK(kd2 && kd2->has_depth == 1 && kd2->depth_format == 0x2C && kd2->depth_test == 1);
+    }
 
     // b220 (review2-B): mip extent helper - the size of the view / render area a mip-level target is drawn through
     CHK(mln_level_extent(1024, 0) == 1024 && mln_level_extent(1024, 2) == 256);

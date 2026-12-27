@@ -151,8 +151,14 @@ typedef struct MlnLowerer {
     float line_width, point_size;
     // render scope
     MlnRenderTargets cur_rt;
-    uint8_t rt_valid, in_render;
+    // b246: effective render targets for the open scope.  Usually a copy of cur_rt, except when a draw samples the
+    // depth image with depth test/write disabled: Vulkan forbids an image being both an attachment and a sampled
+    // texture in one pass (feedback loop; Maleoon returns undefined values).  The depth attachment is dropped for
+    // such a scope; its pipeline key is built without depth to match dynamic rendering.
+    MlnRenderTargets scope_rt;
+    uint8_t rt_valid, in_render, scope_drop_depth;
     uint32_t scope_id;
+    uint32_t feedback_depth_drops;  // diagnostic: scopes opened with a sampled depth attachment dropped
     // pipeline interning
     MlnPipeKey *pipes;
     uint32_t pipe_count, pipe_cap;
