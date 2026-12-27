@@ -94,6 +94,11 @@ static VkImage g_pd_img;
 static VkFormat g_pd_fmt;
 static uint32_t g_pd_w, g_pd_h;
 static int g_pd_id = -1;
+// b216: LARECOMP_MLN_PDPNG_PASSES=<id,..> dumps every colour attachment of those passes (p<id>_c0..cN.png)
+static VkImage g_pd_imgs[8];
+static VkFormat g_pd_fmts[8];
+static uint32_t g_pd_ws[8], g_pd_hs[8];
+static int g_pd_natt, g_pd_suffix = -1;
 static uint32_t g_tex_new, g_tex_uploads, g_tex_skip_comp, g_tex_skip_fmt, g_tex_skip_size, g_tex_upload_fail;
 static uint32_t g_tex_bc;  // b107: BC textures created (CPU-decoded at upload)
 static uint32_t g_bcdecodes;
@@ -1926,6 +1931,7 @@ static void vk_begin_render(void *u, const MlnRenderTargets *rt, uint32_t scope_
     memset(&pd_dep, 0, sizeof pd_dep);
     int pd_has_dep = 0;
     g_ra_addr0 = 0;
+    if (passdbg_armed()) g_pd_natt = 0;
     for (uint32_t i = 0; i < nc; i++) {
         fmts[i] = VK_FORMAT_UNDEFINED;
         MlnTexture *mt = rt->color[i];
@@ -1989,6 +1995,10 @@ static void vk_begin_render(void *u, const MlnRenderTargets *rt, uint32_t scope_
                 cv->setmask, cv->format, mt->format, (int)fmts[i]);
         }
         if (i == 0 && passdbg_armed()) { g_pd_img = t->img; g_pd_fmt = fmts[i]; g_pd_w = t->w; g_pd_h = t->h; }
+        if (passdbg_armed() && i < 8) {
+            g_pd_imgs[i] = t->img; g_pd_fmts[i] = fmts[i]; g_pd_ws[i] = t->w; g_pd_hs[i] = t->h;
+            if ((int)i + 1 > g_pd_natt) g_pd_natt = (int)i + 1;
+        }
         if (passdbg_armed()) {
             pd_col[i].tex = mt;
             pd_col[i].w = t->w;
@@ -3233,6 +3243,8 @@ static int g_force_nlog;
 
 static int g_cswb_npend;  // b175: pending async compute write-backs (slots defined in the compute block below)
 static void cswb_drain(void);  // b175: apply finished compute write-backs to the guest heap
+static uint32_t g_pd_skipdraws;  // b218: draws dropped by passdbg skipfs (cumulative; printed in the present line block)
+static uint32_t g_pd_attdraws;   // b218: draws re-piped by passdbg attctl (cumulative)
 
 static void vk_draw(void *u, const MlnLowerDraw *d, const MlnLowerState *st) {
     (void)u;
@@ -3436,9 +3448,10 @@ static void vk_draw(void *u, const MlnLowerDraw *d, const MlnLowerState *st) {
                              ((uint32_t)k->write_mask[3] << 12),
                          d->indexed ? d->index_count : d->vertex_count, &pd_g);
         }
-        if (passdbg_skip_fs(pd_fs)) return;  // skipfs: this fragment shader's draws are not drawn
+        if (passdbg_skip_fs(pd_fs)) { g_pd_skipdraws++; return; }  // skipfs: this fragment shader's draws are not drawn (b218: counted)
         uint32_t pd_am = passdbg_att_mask(pd_fs);  // attctl: colour attachments not written (own pipeline variant)
         if (pd_am) {
+            g_pd_attdraws++;
             pd_kk = *k;
             for (uint32_t t = 0; t < MLN_MAX_COLOR_ATTACH; t++)
                 if ((pd_am >> t) & 1u) pd_kk.write_mask[t] = 0;
@@ -4401,25 +4414,23 @@ static VkBuffer g_pd_buf;
 static VmaAllocation g_pd_alloc;
 static VkDeviceSize g_pd_buf_size;
 
-static void mln_pass_img_dump(void) {
-    int id = g_pd_id;
-    g_pd_id = -1;
-    VkImage img = g_pd_img;
-    VkFormat fmt = g_pd_fmt;
-    uint32_t w = g_pd_w, h = g_pd_h;
-    g_pd_img = VK_NULL_HANDLE;
+static float pd_ldexp(float x, int e) { while (e > 0) { x *= 2.0f; e--; } while (e < 0) { x *= 0.5f; e++; } return x; }
+static uint8_t pd_f2b(float v) { return (uint8_t)(v <= 0.0f ? 0 : (v >= 1.0f ? 255 : (int)(v * 255.0f + 0.5f))); }
+static void mln_pass_img_dump_one(int id, VkImage img, VkFormat fmt, uint32_t w, uint32_t h) {
     if (id < 0 || !img || !w || !h || !have_device()) return;
-    static int off = -1;
-    if (off < 0) off = env_flag("LARECOMP_MLN_NOPASSPNG");
-    if (off) return;
     int srgb6 = fmt == VK_FORMAT_R8G8B8A8_SRGB || fmt == VK_FORMAT_R8G8B8A8_UNORM || fmt == VK_FORMAT_B8G8R8A8_UNORM ||
                 fmt == VK_FORMAT_B8G8R8A8_SRGB;
     int b10 = fmt == VK_FORMAT_A2B10G10R10_UNORM_PACK32;
-    if (!srgb6 && !b10) {
+    int rg11 = fmt == VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+    int r8 = fmt == VK_FORMAT_R8_UNORM;
+    int f16 = fmt == VK_FORMAT_R16G16B16A16_SFLOAT;
+    int f32 = fmt == VK_FORMAT_R32G32B32A32_SFLOAT || fmt == VK_FORMAT_R32_SFLOAT;
+    if (!srgb6 && !b10 && !rg11 && !r8 && !f16 && !f32) {
         LOG("[mln] passpng p%03d: vkfmt %d %ux%u not dumped\n", id, (int)fmt, w, h);
         return;
     }
-    VkDeviceSize bytes = (VkDeviceSize)w * h * 4;
+    uint32_t esz = f16 ? 8 : f32 ? 16 : 4;
+    VkDeviceSize bytes = (VkDeviceSize)w * h * esz;
     if (bytes > (32ull << 20)) return;
     if (!g_pd_buf || g_pd_buf_size < bytes) {
         if (g_pd_buf) { vmaDestroyBuffer(g_vk.vma, g_pd_buf, g_pd_alloc); g_pd_buf = VK_NULL_HANDLE; g_pd_alloc = NULL; }
@@ -4465,6 +4476,35 @@ static void mln_pass_img_dump(void) {
             uint32_t a = (v >> 30) & 3u;
             rgba[i * 4 + 3] = (uint8_t)(a * 85u);
         }
+    } else if (rg11) {
+        for (size_t i = 0; i < npx; i++) {
+            uint32_t v = src32[i];
+            uint32_t r = v & 0x7FFu, g = (v >> 11) & 0x7FFu, b = (v >> 22) & 0x3FFu;
+            float fr = ((r >> 6) & 31u) ? pd_ldexp(1.0f + (float)(r & 63u) / 64.0f, (int)((r >> 6) & 31u) - 15) : (float)(r & 63u) / 64.0f * (1.0f / 16384.0f);
+            float fg = ((g >> 6) & 31u) ? pd_ldexp(1.0f + (float)(g & 63u) / 64.0f, (int)((g >> 6) & 31u) - 15) : (float)(g & 63u) / 64.0f * (1.0f / 16384.0f);
+            float fb = ((b >> 5) & 31u) ? pd_ldexp(1.0f + (float)(b & 31u) / 32.0f, (int)((b >> 5) & 31u) - 15) : (float)(b & 31u) / 32.0f * (1.0f / 16384.0f);
+            rgba[i * 4 + 0] = pd_f2b(fr); rgba[i * 4 + 1] = pd_f2b(fg); rgba[i * 4 + 2] = pd_f2b(fb); rgba[i * 4 + 3] = 255;
+        }
+    } else if (r8) {
+        const uint8_t *s8 = (const uint8_t *)map;
+        for (size_t i = 0; i < npx; i++) { rgba[i * 4 + 0] = s8[i]; rgba[i * 4 + 1] = s8[i]; rgba[i * 4 + 2] = s8[i]; rgba[i * 4 + 3] = 255; }
+    } else if (f16) {
+        const uint16_t *s16 = (const uint16_t *)map;
+        for (size_t i = 0; i < npx; i++) {
+            for (int c = 0; c < 4; c++) {
+                uint16_t hv = s16[i * 4 + c];
+                uint32_t e = (uint32_t)(hv >> 10) & 31u, m = (uint32_t)hv & 1023u;
+                float v = (e == 0) ? (float)m * (1.0f / 16777216.0f) : (e == 31 ? 0.0f : pd_ldexp(1.0f + (float)m / 1024.0f, (int)e - 15));
+                rgba[i * 4 + c] = pd_f2b(v);
+            }
+        }
+    } else if (f32) {
+        const float *sf = (const float *)map;
+        int one = fmt == VK_FORMAT_R32_SFLOAT;
+        for (size_t i = 0; i < npx; i++) {
+            if (one) { uint8_t v = pd_f2b(sf[i]); rgba[i * 4 + 0] = v; rgba[i * 4 + 1] = v; rgba[i * 4 + 2] = v; rgba[i * 4 + 3] = 255; }
+            else for (int c = 0; c < 4; c++) rgba[i * 4 + c] = pd_f2b(sf[i * 4 + c]);
+        }
     } else {
         const uint8_t *s8 = (const uint8_t *)map;
         int bgr = fmt == VK_FORMAT_B8G8R8A8_UNORM || fmt == VK_FORMAT_B8G8R8A8_SRGB;
@@ -4478,9 +4518,56 @@ static void mln_pass_img_dump(void) {
     vmaUnmapMemory(g_vk.vma, g_pd_alloc);
     char dir[1400], path[1500];
     if (passdbg_dump_dir(dir, sizeof dir)) {
-        snprintf(path, sizeof path, "%s/p%03d.png", dir, id);
+        if (g_pd_suffix < 0) snprintf(path, sizeof path, "%s/p%03d.png", dir, id);
+        else snprintf(path, sizeof path, "%s/p%03d_c%d.png", dir, id, g_pd_suffix);
         vk_save_png(path, rgba, w, h);
     }
+}
+
+static void mln_pass_img_dump(void) {
+    int id = g_pd_id;
+    g_pd_id = -1;
+    VkImage img = g_pd_img;
+    VkFormat fmt = g_pd_fmt;
+    uint32_t w = g_pd_w, h = g_pd_h;
+    VkImage imgs[8]; VkFormat fmts2[8]; uint32_t ws[8], hs[8]; int natt = g_pd_natt;
+    memcpy(imgs, g_pd_imgs, sizeof imgs); memcpy(fmts2, g_pd_fmts, sizeof fmts2);
+    memcpy(ws, g_pd_ws, sizeof ws); memcpy(hs, g_pd_hs, sizeof hs);
+    g_pd_natt = 0;
+    g_pd_img = VK_NULL_HANDLE;
+    if (id < 0) return;
+    static int off = -1;
+    if (off < 0) off = env_flag("LARECOMP_MLN_NOPASSPNG");
+    if (off) return;
+    static int sel_init;
+    static int sel[16], nsel;
+    if (!sel_init) {
+        sel_init = 1;
+        const char *e = getenv("LARECOMP_MLN_PDPNG_PASSES");
+        if (e && *e) {
+            while (*e && nsel < 16) {
+                while (*e == ' ' || *e == ',') e++;
+                if (!*e) break;
+                sel[nsel++] = atoi(e);
+                while (*e && *e != ',') e++;
+            }
+        }
+    }
+    if (nsel > 0) {
+        int hit = 0;
+        for (int i = 0; i < nsel; i++) if (sel[i] == id) hit = 1;
+        if (!hit) return;
+        if (natt < 1) natt = 1;
+        for (int i = 0; i < natt && i < 8; i++) {
+            g_pd_suffix = i;
+            mln_pass_img_dump_one(id, i < 8 && imgs[i] ? imgs[i] : (i == 0 ? img : VK_NULL_HANDLE), i < 8 ? fmts2[i] : fmt,
+                                  i < 8 ? ws[i] : w, i < 8 ? hs[i] : h);
+        }
+        g_pd_suffix = -1;
+        return;
+    }
+    g_pd_suffix = -1;
+    mln_pass_img_dump_one(id, img, fmt, w, h);
 }
 
 // ================================================================ other hooks
@@ -4672,6 +4759,8 @@ void mlnVkPresent(uint64_t guest_tex_handle) {
             g_cs_store, g_cs_kb, g_cswb_npend, g_cs_wb_sync, g_cs_wb_fail, g_cswb_words, g_cs_skipped, g_cs_direct,
             (unsigned long)(g_cs_ns_all / 1000000ull), (unsigned long)(g_cs_ns_prep / 1000000ull),
             (unsigned long)(g_cs_ns_fin / 1000000ull), (unsigned long)(g_cs_ns_drain / 1000000ull), g_cs_inpass);
+    if ((g_presents & 15) == 1)
+        LOG("[mln] passdbg skipdraws=%u attdraws=%u\n", g_pd_skipdraws, g_pd_attdraws);  // b218: skipfs/attctl fire counter
     if ((g_presents & 15) == 1) {
         extern void mlnShimFrozenStats(uint64_t *, uint64_t *, uint64_t *, uint64_t *, uint32_t *, uint32_t *);
         uint64_t fu = 0, fe = 0, fr = 0, fh = 0; uint32_t fn = 0, fc = 0;
