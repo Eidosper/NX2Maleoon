@@ -18,6 +18,9 @@
   read <name>           读设备 android/<name>（前 400 字节）
   summary <index.txt>   逐 pass 摘要：附件（c0.. / depth）+ fs 集合
   diff <a.txt> <b.txt>  逐 pass 对比两份 index.txt（pass 数、draw 序列、附件；ser 归一化）
+  agg <a.txt> <b.txt>   按完整 FS key 聚合全帧比较（离线、不连设备；同侧可逗号分隔多帧）：
+                        先查输入可比性（声明/解析数、截断、格式），再给每个 FS 的 A/B 计数、
+                        B-A、仅 A/仅 B、出现 pass 与 VS、VS/几何变化、多帧波动（需复核）
   pipes <log> [after]   扫日志中 present# 行的 pipes=/shaders= 计数（看 attctl 新管线变体有没有生效）
 
 用法：py -3.13 D:\\NX2Maleoon\\tools\\passdbg_cli.py <cmd> ...
@@ -39,6 +42,11 @@ HDC_CANDIDATES = [
 ]
 RE_PASS = re.compile(r"^pass (\d+): (\d+) draws")
 RE_DRAW = re.compile(r"draw: vs (\w+) fs (\w+) blend (\S+) colour mask (\S+) count (\d+)")
+RE_VP = re.compile(r"\bvp (\S+)")
+RE_SC = re.compile(r"\bsc (\S+)")
+RE_TGT = re.compile(r"\btgt (\S+)")
+PD_MAX_PASS = 256
+PD_MAX_DRAW = 16384
 
 
 def load_cfg():
@@ -93,24 +101,198 @@ class Hdc:
 
 
 # --------------------------------------------------------------------------- index 解析
-def load_index(path):
-    passes, cur = [], None
-    for ln in open(path, encoding="utf-8", errors="replace"):
-        ln = ln.strip()
+def parse_index_text(text):
+    """解析 index.txt 文本 → (passes, anomalies)。
+
+    passes: [{"id", "n"(声明), "atts", "fs"(fs 列表，兼容旧用法), "draws", "bad"}]
+    draws:  [{"vs", "fs", "blend", "mask", "count", "vp", "sc", "tgt"}]；旧格式缺 vp/sc/tgt 时为 None（未知，不伪造）。
+    anomalies: 无法归类的行（不属于任何 pass / 在 pass 内但既不是附件也不是合法 draw）。
+    """
+    passes, anomalies, cur = [], [], None
+    for raw in text.splitlines():
+        ln = raw.strip()
+        if not ln:
+            continue
         m = RE_PASS.match(ln)
         if m:
-            cur = {"id": int(m.group(1)), "n": int(m.group(2)), "atts": [], "fs": []}
+            cur = {"id": int(m.group(1)), "n": int(m.group(2)), "atts": [], "fs": [], "draws": [], "bad": []}
             passes.append(cur)
             continue
         if cur is None:
+            anomalies.append(ln)
             continue
         if ln.startswith("c") or ln.startswith("depth"):
             cur["atts"].append(re.sub(r"\s+", " ", ln))
+            continue
+        dm = RE_DRAW.search(ln)
+        if dm:
+            vp, sc, tgt = RE_VP.search(ln), RE_SC.search(ln), RE_TGT.search(ln)
+            d = {"vs": dm.group(1), "fs": dm.group(2), "blend": dm.group(3), "mask": dm.group(4),
+                 "count": int(dm.group(5)),
+                 "vp": vp.group(1) if vp else None, "sc": sc.group(1) if sc else None,
+                 "tgt": tgt.group(1) if tgt else None}
+            cur["draws"].append(d)
+            cur["fs"].append(d["fs"])
         else:
-            dm = RE_DRAW.search(ln)
-            if dm:
-                cur["fs"].append(dm.group(2))
+            cur["bad"].append(ln)
+            anomalies.append(ln)
+    return passes, anomalies
+
+
+def load_index(path):
+    """旧接口：只返回 passes 列表（summary / diff 用）。"""
+    with open(path, encoding="utf-8", errors="replace") as f:
+        passes, _ = parse_index_text(f.read())
     return passes
+
+
+# --------------------------------------------------------------------------- D-2：按完整 FS key 聚合比较
+def assess_index(path):
+    """检查一份 index 是否可比：声明/解析数、截断（256 pass / 16384 draw 上限）、格式异常。
+    返回 (info, passes)。info["ok"] 为 False 时主比较应拒收。"""
+    info = {"path": path, "name": os.path.basename(path), "passes": 0, "declared": 0, "parsed": 0,
+            "reject": [], "trunc": [], "ok": False}
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            text = f.read()
+    except OSError as e:
+        info["reject"].append("读不到文件: %s" % e)
+        return info, None
+    passes, anomalies = parse_index_text(text)
+    info["passes"] = len(passes)
+    info["declared"] = sum(p["n"] for p in passes)
+    info["parsed"] = sum(len(p["draws"]) for p in passes)
+    if not passes:
+        info["reject"].append("空文件/无 pass 行")
+    for p in passes:
+        got = len(p["draws"])
+        if got != p["n"]:
+            info["reject"].append("p%d 声明 %d 解析 %d（缺 %d）" % (p["id"], p["n"], got, p["n"] - got))
+        if p["bad"]:
+            info["reject"].append("p%d 有 %d 行无法解析" % (p["id"], len(p["bad"])))
+    if anomalies and not any(p["bad"] for p in passes):
+        info["reject"].append("有 %d 行不在任何 pass 内" % len(anomalies))
+    if len(passes) >= PD_MAX_PASS:
+        info["trunc"].append("pass 数达到上限 %d（疑似截断）" % PD_MAX_PASS)
+    if max(info["declared"], info["parsed"]) >= PD_MAX_DRAW:
+        info["trunc"].append("draw 数达到上限 %d（疑似截断）" % PD_MAX_DRAW)
+    info["ok"] = not info["reject"] and not info["trunc"]
+    return info, passes
+
+
+def _side_agg(paths):
+    """单侧（1 或多帧）聚合：逐文件计数、pass 集合、VS 集合、几何签名。"""
+    files, counts, pids, vss, geos = [], [], [], [], []
+    for p in paths:
+        info, passes = assess_index(p)
+        files.append(info)
+        c, pid, vs, g = {}, {}, {}, {}
+        for ps in (passes or []):
+            for d in ps["draws"]:
+                k = d["fs"]
+                c[k] = c.get(k, 0) + 1
+                pid.setdefault(k, set()).add(ps["id"])
+                vs.setdefault(k, set()).add(d["vs"])
+                g.setdefault(k, []).append((d["vs"], d["count"], d["vp"], d["sc"], d["tgt"]))
+        for k in g:
+            g[k] = sorted(g[k], key=repr)
+        counts.append(c)
+        pids.append(pid)
+        vss.append(vs)
+        geos.append(g)
+    return {"files": files, "ok": all(f["ok"] for f in files), "counts": counts, "pids": pids,
+            "vss": vss, "geos": geos}
+
+
+def _fmt_set(vals):
+    return ",".join(str(v) for v in sorted(vals)) if vals else "-"
+
+
+def agg_report(a_paths, b_paths):
+    """D-2：按完整 FS key 聚合比较。返回 (lines, code)；code=0 比较完成，2 拒收（输入不可比）。"""
+    A, B = _side_agg(a_paths), _side_agg(b_paths)
+    L = ["== 1. 输入可比性 =="]
+    for tag, S in (("A", A), ("B", B)):
+        for f in S["files"]:
+            if f["ok"]:
+                st = "OK"
+            else:
+                st = "拒收: " + "；".join(f["reject"] + f["trunc"])
+            L.append("%s: %s | passes=%d 声明=%d 解析=%d | %s" %
+                     (tag, f["name"], f["passes"], f["declared"], f["parsed"], st))
+    rej = [t for t, S in (("A", A), ("B", B)) if not S["ok"]]
+    if rej:
+        L.append("主比较拒收（%s 侧不可比）：先解决上面的缺口/截断/格式问题再比较。" % "/".join(rej))
+        return L, 2
+
+    na, nb = len(A["counts"]), len(B["counts"])
+    keys = set()
+    for c in A["counts"] + B["counts"]:
+        keys.update(c)
+    rows = []
+    for k in keys:
+        al = [c.get(k, 0) for c in A["counts"]]
+        bl = [c.get(k, 0) for c in B["counts"]]
+        va = len(set(al)) > 1
+        vb = len(set(bl)) > 1
+        vary = va or vb
+        if vary:
+            delta = "需复核"
+        else:
+            delta = "%+d" % (bl[0] - al[0])
+        only = "both" if (any(al) and any(bl)) else ("仅A" if any(al) else "仅B")
+        a_pid, b_pid = set(), set()
+        for m in A["pids"]:
+            a_pid |= m.get(k, set())
+        for m in B["pids"]:
+            b_pid |= m.get(k, set())
+        a_vs, b_vs = set(), set()
+        for m in A["vss"]:
+            a_vs |= m.get(k, set())
+        for m in B["vss"]:
+            b_vs |= m.get(k, set())
+        notes = []
+        if vary:
+            notes.append("波动/需复核(A=%s B=%s)" % ("/".join(map(str, al)), "/".join(map(str, bl))))
+        if a_vs != b_vs:
+            notes.append("VS变化")
+        if not vary:
+            ga = A["geos"][0].get(k)
+            gb = B["geos"][0].get(k)
+            if ga != gb:
+                notes.append("几何信息不同")
+        # 同侧多帧内部几何不一致也标波动
+        for tag, S in (("A", A), ("B", B)):
+            if len(S["geos"]) > 1:
+                gs = [g.get(k) for g in S["geos"]]
+                if any(x != gs[0] for x in gs[1:]):
+                    notes.append("%s 侧多帧几何波动/需复核" % tag)
+        rows.append((k, al, bl, delta, only, a_pid, b_pid, a_vs, b_vs, notes))
+    try:
+        rows.sort(key=lambda r: (-abs(int(r[3])), r[0]))
+    except ValueError:
+        rows.sort(key=lambda r: (0 if r[3] != "需复核" else 1, r[0]))
+
+    L.append("== 2. 按完整 FS key 的绘制次数（到达探针；count 为几何数、不计入次数）==")
+    L.append("%d 个 FS key：A 帧数=%d，B 帧数=%d" % (len(rows), na, nb))
+    for k, al, bl, delta, only, a_pid, b_pid, a_vs, b_vs, notes in rows:
+        L.append("FS %s | A=%s | B=%s | delta=%s | %s | A_passes=%s | B_passes=%s | A_vs=%s | B_vs=%s | notes=%s" %
+                 (k, "/".join(map(str, al)), "/".join(map(str, bl)), delta, only,
+                  ",".join("p%d" % x for x in sorted(a_pid)) or "-",
+                  ",".join("p%d" % x for x in sorted(b_pid)) or "-",
+                  _fmt_set(a_vs), _fmt_set(b_vs), "; ".join(notes) or "-"))
+    L.append("== 3. 比较限制 ==")
+    L.append("- 索引只代表 draw「到达探针」（passdbg_draw 在停绘过滤与管线检查之前记录），不等于已提交/已发出，也不证明写了像素。")
+    L.append("- 未提交、主动过滤（skipfs/onlyfs/attctl）、管线创建失败与最终画面要分开看。")
+    L.append("- count 是索引/顶点数，不是绘制次数；count 变化只标「几何信息不同」。")
+    L.append("- 多帧（同侧多文件）不一致标「波动/需复核」，跨后端不要直接定性为缺失。")
+    return L, 0
+
+
+def agg(a_paths, b_paths):
+    lines, code = agg_report(a_paths, b_paths)
+    print("\n".join(lines))
+    return code
 
 
 def summary(path):
@@ -167,6 +349,10 @@ def main():
     if cmd == "diff":
         diff(args[0], args[1])
         return 0
+    if cmd == "agg":  # D-2: 按完整 FS key 聚合比较（只读本地 index，不建 HDC 连接）
+        a = [x for x in args[0].split(",") if x]
+        b = [x for x in args[1].split(",") if x]
+        return agg(a, b)
     if cmd == "pipes":
         pipes(args[0], int(args[1]) if len(args) > 1 else 0)
         return 0
