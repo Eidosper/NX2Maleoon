@@ -10,9 +10,9 @@
 ## 0. 本轮对象：第二组存档（新）
 
 - 本地源：`D:\NX2Maleoon\temp\save\save_0`（用户 2026-12-27 23:02 手打的另一组存档；6 个槽 `0..5`，各 `caption.jpg/caption.sav/game_data.sav`，另有 `option.sav`、`tracker\trackblock00.sav`）。点位与第一组（plateau-1226 的 5 槽）**略有不同**，内容以你进档看到的为准。
-- **设备存档点：主 agent 会把它装成设备 save-point `group2`**（整份 `files/save` 副本，6 槽）。开工前先跑：
-  - `backends\BOTW2MaleoonNative\scripts\nx2m.ps1 saves` → 两条输出都要看：`local snapshots` 里应有 `group2`（slots[0,1,2,3,4,5]），`device save-points` 里应有 `group2`。
-  - **若没有 `group2` → 立刻停下告知主 agent/用户**（不要自行往 `files/save` 写东西，不要拿第一组存档顶替）。
+- **设备存档点 `group2` 已装好**（2026-12-28 01:37 主 agent：`hdc file send -b` 直传 `files/save-points/group2/save_0`，20 文件 md5 校验一致，`nx2m.ps1 restore group2` 实测 ok 后已还原 `files/save` 为 `plateau-1226`）。开工前跑一次 `backends\BOTW2MaleoonNative\scripts\nx2m.ps1 saves` 确认：
+  - `local snapshots` 里有 `group2 … 20 files slots[0,1,2,3,4,5]`，`device save-points` 里有 `group2`（和 `_pre-restore`、`plateau-1226` 并列）。
+  - **若看不到 `group2` → 停下告知主 agent/用户**（不要自行往 `files/save` 写东西，不要拿第一组存档顶替）。
 - 进档（与第一组同一模板，只是槽位 1..6 对应 `save_0/0..5`）：`run -Backend nvn|mln -SavePoint group2` → `input "A:10"` → `input "DOWN:2,WAIT:50"` 按 **槽序号−1** 次（槽 6 就是 5 次）→ `input "A:10,WAIT:120,A:10,WAIT:200"` → 等 HUD 全。
   - 每次读到一个槽先拍一张**标题/读档菜单**或进档后 0° 图确认「实际进的是哪个槽、游戏内日期/地点/时间（拍左上或菜单可见信息）」，若 DOWN 次数对不上（例如光标记忆位置不同）以实际读到的槽为准，回单写清「槽号 ↔ 你实际看到的内容/日期」。
   - 若某槽读取失败/卡住/崩溃：记录现象 + 日志尾（`nx2m.ps1 log` 可选），继续下一槽。

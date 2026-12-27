@@ -7,6 +7,7 @@
 #                                   force-stop -> aa start -> (restore save point) -> start game -> wait frames >= MinFrames
 #   nx2m saves                      list local save snapshots (work\saves\<name>) and the device's current save / save-points
 #   nx2m snap <name>                snapshot files/save -> files/save-points/<name> (in the app) + mirror to work\saves\<name>
+#   nx2m pushpoint <name>           PC mirror work\saves\<name> -> device files/save-points/<name> (hdc file send -b, recursive)
 #   nx2m restore <name>             files/save-points/<name> -> files/save (what was there kept as _pre-restore)
 #   nx2m delpoint <name>            delete a save point (device + local mirror)
 #                                   (BOTW autosave cannot be switched off and has 5 auto slots that cycle; a save point is
@@ -233,6 +234,21 @@ switch ($Command.ToLower()) {
     "device current save (files/save/save_0):"
     $o = Invoke-Sh "ls -la $filesDir/save/save_0 2>&1"
     foreach ($l in ($o -split "`r?`n")) { if ($l.Trim()) { '  ' + $l.Trim() } }
+  }
+
+  'pushpoint' {
+    # PC mirror work\saves\<name> -> device files/save-points/<name> (reverse of Mirror-SavePoint).
+    # `hdc shell` is uid 2000 and cannot write the app sandbox, but `hdc file send -b <bundle>` can: the remote path
+    # must use the /data/storage/el2/base/haps/entry/... spelling (not /data/app/el2/100/base/...) and a directory
+    # source is sent recursively, creating the point dir. Verified 2026-12-28 with group2 (6 slots).
+    if (-not $Arg) { throw 'usage: nx2m pushpoint <name>  (source: work\saves\<name>)' }
+    $src = Join-Path (Get-LocalSaveRoot) $Arg
+    if (-not (Test-Path -LiteralPath (Join-Path $src 'save_0'))) { throw "no local snapshot: $src\save_0" }
+    $remote = "/data/storage/el2/base/haps/entry/files/save-points/$($Arg -replace '[^A-Za-z0-9_-]', '_')"
+    $out = Invoke-HdcRaw @('file', 'send', '-b', $bundle, $src, $remote)
+    $o = Invoke-Sh "ls -la $filesDir/save-points/$($Arg -replace '[^A-Za-z0-9_-]', '_')/save_0 2>&1"
+    "pushpoint: $($out.Trim())"
+    $o.Trim()
   }
 
   'snap' {
