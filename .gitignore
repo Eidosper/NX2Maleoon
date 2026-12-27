@@ -25,6 +25,9 @@ doc/签名指南.md
 # 参考项目的源码浅克隆（同路线公开项目，只在本机参考，不进 Git；索引与报告在 参考项目/ 下）
 /参考项目/repos/
 
+# 协作者交接包解压目录（RzdNX-handover-v231.tar.gz → /Cowork/，只读参考，不进 Git）
+/Cowork/
+
 # 本机配置与签名/补丁产物
 nx2m.local.json
 *.hqf
