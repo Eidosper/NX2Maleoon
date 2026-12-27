@@ -617,12 +617,12 @@ int mlnLowerSelftest(void) {
     mlnCmdSetDepthStencilState(cb, &ds);
     mlnCmdDraw(cb, 4, 0, 3, 0, 1);   // draw 2: state B (new pipeline, same scope)
     float clr[4] = {0, 0, 0, 1};
-    mlnCmdClearColor(cb, 0, clr, 0xF);  // closes scope 1
-    mlnCmdDrawIndexed(cb, 4, 1, 0x400000ull, 6, 1, 0, 0);  // draw 3: scope 2, state B (pipeline reuse)
+    mlnCmdClearColor(cb, 0, clr, 0xF);  // in-pass clear: opens the scope if needed, never closes it (MLN_OP_CLEAR_COLOR)
+    mlnCmdDrawIndexed(cb, 4, 1, 0x400000ull, 6, 1, 0, 0);  // draw 3: same scope 1, state B (pipeline reuse)
     mlnCmdBufferEnd(sub);
     mlnCmdBufferBegin(sub);
     mlnCmdSetViewport(sub, 0, 0, 960, 540, 0, 1);
-    mlnCmdDraw(sub, 4, 0, 3, 0, 1);  // sub draw: inherits state B, same scope 2
+    mlnCmdDraw(sub, 4, 0, 3, 0, 1);  // sub draw: inherits state B, same scope 1
     mlnCmdBufferEnd(sub);
     MlnCmdBuffer *snap = mlnCmdBufferTakeSnapshot(cb, sub);  // what CallCommands snapshots: the 1-draw version
     mlnCmdBufferBegin(sub);  // BOTW re-records sub lists before the parent is submitted; the snapshot must not change
@@ -637,19 +637,21 @@ int mlnLowerSelftest(void) {
     CHK(nd == 5);
     CHK(L->stats.draws == 5);
     CHK(L->stats.indexed_draws == 1);
-    CHK(L->stats.scopes == 2);
+    // (b220 / review2 A-4: the first five draws share one begin/end - a clear is an in-pass op now, it does not close
+    // the scope; ids are 1 for both the begin and the end)
+    CHK(L->stats.scopes == 1);
     CHK(L->stats.pipelines == 2);
     CHK(L->stats.clears == 1);
     CHK(L->stats.calls == 1);
-    CHK(m.begin == 2 && m.end == 2);
-    CHK(m.begin_ids[0] == 1 && m.end_ids[0] == 1 && m.begin_ids[1] == 2 && m.end_ids[1] == 2);
+    CHK(m.begin == 1 && m.end == 1);
+    CHK(m.begin_ids[0] == 1 && m.end_ids[0] == 1);
     CHK(m.draws == 5);
     CHK(m.draw_pipe[0] == m.draw_pipe[1]);                 // same state -> same pipeline
     CHK(m.draw_pipe[2] != m.draw_pipe[0]);                 // depth write changed -> new pipeline
     CHK(m.draw_pipe[3] == m.draw_pipe[2]);                 // indexed draw reuses state B pipeline
     CHK(m.draw_pipe[4] == m.draw_pipe[2]);                 // sub buffer inherits state B pipeline
     CHK(m.draw_indexed[3] == 1 && m.draw_indexed[0] == 0);
-    CHK(m.draw_scope[0] == 1 && m.draw_scope[2] == 1 && m.draw_scope[3] == 2 && m.draw_scope[4] == 2);
+    CHK(m.draw_scope[0] == 1 && m.draw_scope[1] == 1 && m.draw_scope[2] == 1 && m.draw_scope[3] == 1 && m.draw_scope[4] == 1);
     const MlnPipeKey *k = mlnLowererPipe(L, m.draw_pipe[0]);
     CHK(k && k->color_count == 2 && k->has_depth == 1 && k->depth_format == 0x2C && k->attrib_count == 2);
     CHK(k && k->stream_count == 1 && k->stream_stride[0] == 20 && k->attrib_offset[1] == 12);
@@ -707,6 +709,11 @@ int mlnLowerSelftest(void) {
     CHK(m.draws == 6);
     const MlnPipeKey *kd = m.draws == 6 ? mlnLowererPipe(L, m.draw_pipe[5]) : NULL;
     CHK(kd && kd->attrib_count == 1 && kd->attrib_format[0] == 0x22 && kd->stream_count == 1 && kd->stream_stride[0] == 28);
+
+    // b220 (review2-B): mip extent helper - the size of the view / render area a mip-level target is drawn through
+    CHK(mln_level_extent(1024, 0) == 1024 && mln_level_extent(1024, 2) == 256);
+    CHK(mln_level_extent(1025, 2) == 256 && mln_level_extent(513, 2) == 128);
+    CHK(mln_level_extent(1, 3) == 1 && mln_level_extent(8, 3) == 1 && mln_level_extent(1024, 20) == 1);
 
     uint32_t f_draws = L->stats.draws, f_scopes = L->stats.scopes, f_pipes = L->stats.pipelines, f_clears = L->stats.clears;
     free(prog); free(c0); free(d0);

@@ -166,6 +166,10 @@ void mlnLowererResetState(MlnLowerer *L);  // new command list / submit: drops e
 uint32_t mlnLowerSubmit(MlnLowerer *L, MlnCmdBuffer *cb);  // returns stats.draws of this submit
 const MlnPipeKey *mlnLowererPipe(const MlnLowerer *L, uint32_t id);
 uint32_t mlnLowererVkTopology(uint32_t nvn_mode);
+// b220 (review2-B): extent of mip level `lv` of an image whose base extent is `v` - same rule as legacy
+// exec.c level_extent(): floor(v >> lv), never 0 (1025 mip2 -> 256, 1x8 mip3 -> 1x1).  Pure arithmetic: no Vulkan,
+// shared by the MLN vk side (render area / attachment dims / pass dump) and the host selftest.
+static inline uint32_t mln_level_extent(uint32_t v, uint32_t lv) { v >>= lv; return v ? v : 1; }
 int mlnLowerSelftest(void);
 
 #ifdef __cplusplus

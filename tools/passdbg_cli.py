@@ -147,11 +147,37 @@ def load_index(path):
 
 
 # --------------------------------------------------------------------------- D-2：按完整 FS key 聚合比较
-def assess_index(path):
+RE_TOTAL = re.compile(r"passdump: frame (\d+) passes=(\d+) draws=(\d+)")
+RE_HEX16 = re.compile(r"^[0-9a-fA-F]{16}$")
+GEO_FIELDS = ("vs", "count", "vp", "sc", "tgt")
+GEO_OPTIONAL = ("vp", "sc", "tgt")  # (旧格式没有这三个字段：缺项按「未知」处理，≠「不同」)
+
+
+def total_sidecar(path):
+    """同帧日志总数旁证：pull 在 f<N>_index.txt 旁写 f<N>_total.txt（passdump: frame N passes P draws D 原始行）。
+    返回 (P, D) 或 None（无旁证 → 尾段未核实）。"""
+    base = os.path.basename(path)
+    m = re.match(r"^(.*)_index\.txt$", base)
+    if not m:
+        return None
+    tp = os.path.join(os.path.dirname(path), m.group(1) + "_total.txt")
+    if not os.path.isfile(tp):
+        return None
+    try:
+        with open(tp, encoding="utf-8", errors="replace") as f:
+            mt = RE_TOTAL.search(f.read())
+    except OSError:
+        return None
+    return (int(mt.group(2)), int(mt.group(3))) if mt else None
+
+
+def assess_index(path, strict=True):
     """检查一份 index 是否可比：声明/解析数、截断（256 pass / 16384 draw 上限）、格式异常。
+    strict（完整帧模式，agg 默认）：pass 编号须从 0 连续、不重复，VS/FS 须为 16 位十六进制；
+    有同帧日志总数旁证（f<N>_total.txt）时还核对 pass/draw 总数，无旁证标「尾段未核实」。
     返回 (info, passes)。info["ok"] 为 False 时主比较应拒收。"""
     info = {"path": path, "name": os.path.basename(path), "passes": 0, "declared": 0, "parsed": 0,
-            "reject": [], "trunc": [], "ok": False}
+            "reject": [], "trunc": [], "note": [], "ok": False}
     try:
         with open(path, encoding="utf-8", errors="replace") as f:
             text = f.read()
@@ -172,12 +198,61 @@ def assess_index(path):
             info["reject"].append("p%d 有 %d 行无法解析" % (p["id"], len(p["bad"])))
     if anomalies and not any(p["bad"] for p in passes):
         info["reject"].append("有 %d 行不在任何 pass 内" % len(anomalies))
+    if strict and passes:
+        ids = [p["id"] for p in passes]
+        dup = sorted(set(x for x in ids if ids.count(x) > 1))
+        if dup:
+            info["reject"].append("pass 编号重复: %s" % ",".join(map(str, dup[:8])))
+        elif ids != list(range(len(ids))):
+            miss = sorted(set(range(max(ids) + 1)) - set(ids))
+            info["reject"].append("pass 编号非从 0 连续: 缺 %s（A=%s）" %
+                                  (",".join(map(str, miss[:8])) or "-", ",".join(map(str, ids[:8]))))
+        short = []
+        for p in passes:
+            for d in p["draws"]:
+                for fld in ("vs", "fs"):
+                    if not RE_HEX16.match(d[fld] or ""):
+                        short.append("p%d %s=%s" % (p["id"], fld.upper(), (d[fld] or "")[:20]))
+                        break
+            if len(short) >= 4:
+                break
+        if short:
+            info["reject"].append("VS/FS 不是 16 位十六进制（严格模式要求完整键）: %s" % "; ".join(short))
+    tot = total_sidecar(path)
+    if tot is not None:
+        tp, td = tot
+        if info["passes"] != tp or info["declared"] != td or info["parsed"] != td:
+            info["reject"].append("索引与同帧日志总数不一致: 日志 passes=%d draws=%d，索引 passes=%d 声明=%d 解析=%d（尾段可能缺失）"
+                                  % (tp, td, info["passes"], info["declared"], info["parsed"]))
+        else:
+            info["note"].append("完整（同帧日志 passes=%d draws=%d）" % (tp, td))
+    elif strict:
+        info["note"].append("尾段未核实（无同帧日志总数旁证）")
     if len(passes) >= PD_MAX_PASS:
         info["trunc"].append("pass 数达到上限 %d（疑似截断）" % PD_MAX_PASS)
     if max(info["declared"], info["parsed"]) >= PD_MAX_DRAW:
         info["trunc"].append("draw 数达到上限 %d（疑似截断）" % PD_MAX_DRAW)
     info["ok"] = not info["reject"] and not info["trunc"]
     return info, passes
+
+
+def _geo_cmp(ga, gb):
+    """逐字段比较两侧几何签名（已排序的 (vs,count,vp,sc,tgt) 列表）。
+    返回 (diff, unknown)：diff=两侧都有该字段且值不同；unknown=至少一侧缺该字段（旧格式/部分帧）。
+    缺项不冒充「不同」——只在共同字段上判不同。"""
+    if ga == gb:
+        return [], []
+    diff, unknown = [], []
+    for fi, name in enumerate(GEO_FIELDS):
+        va = [e[fi] for e in ga]
+        vb = [e[fi] for e in gb]
+        if va == vb:
+            continue
+        if name in GEO_OPTIONAL and (any(x is None for x in va) or any(x is None for x in vb)):
+            unknown.append(name)
+        else:
+            diff.append(name)
+    return diff, unknown
 
 
 def _side_agg(paths):
@@ -218,6 +293,8 @@ def agg_report(a_paths, b_paths):
                 st = "OK"
             else:
                 st = "拒收: " + "；".join(f["reject"] + f["trunc"])
+            if f.get("note"):
+                st += " | " + "；".join(f["note"])
             L.append("%s: %s | passes=%d 声明=%d 解析=%d | %s" %
                      (tag, f["name"], f["passes"], f["declared"], f["parsed"], st))
     rej = [t for t, S in (("A", A), ("B", B)) if not S["ok"]]
@@ -259,8 +336,11 @@ def agg_report(a_paths, b_paths):
         if not vary:
             ga = A["geos"][0].get(k)
             gb = B["geos"][0].get(k)
-            if ga != gb:
-                notes.append("几何信息不同")
+            gdiff, gunknown = _geo_cmp(ga or [], gb or [])
+            if gdiff:
+                notes.append("几何信息不同(%s)" % ",".join(gdiff))
+            if gunknown:
+                notes.append("几何信息未知(缺项: %s)" % ",".join(gunknown))
         # 同侧多帧内部几何不一致也标波动
         for tag, S in (("A", A), ("B", B)):
             if len(S["geos"]) > 1:
@@ -383,8 +463,9 @@ def main():
         os.makedirs(outdir, exist_ok=True)
         ok, raw = h.recv("botw-native.log")
         fr, text = None, raw.decode("utf-8", "replace") if ok else ""
-        for m in re.finditer(r"passdump: frame (\d+)", text):
-            fr = int(m.group(1))
+        tot_line = None
+        for m in RE_TOTAL.finditer(text):
+            fr = int(m.group(1)); tot_line = m.group(0)
         print("latest frame", fr)
         if fr is None:
             return 2
@@ -396,6 +477,20 @@ def main():
         with open(fn, "wb") as f:
             f.write(raw)
         print("saved", fn)
+        # 同帧日志总数旁证（尾段完整性的唯一外证）：落 f<N>_total.txt，agg 的 assess_index 会读它核对
+        if tot_line:
+            tp = os.path.join(outdir, f"f{fr}_total.txt")
+            with open(tp, "w", encoding="utf-8") as f:
+                f.write(tot_line + "\n")
+            mt = RE_TOTAL.search(tot_line)
+            ps, _ = parse_index_text(raw.decode("utf-8", "replace"))
+            got_p, got_d = len(ps), sum(len(p["draws"]) for p in ps)
+            live = (got_p, got_d) == (int(mt.group(2)), int(mt.group(3)))
+            print("total check: log passes=%s draws=%s | index passes=%d draws=%d -> %s (saved %s)" %
+                  (mt.group(2), mt.group(3), got_p, got_d, "一致" if live else "不一致（尾段可能缺失）",
+                   os.path.basename(tp)))
+        else:
+            print("no same-frame total in botw-native.log -> 尾段未核实（无旁证）")
         summary(fn)
     elif cmd == "pullpng":
         # b94: pull the armed frame's per-pass colour-target PNGs (MLN writes p<id>.png beside index.txt)

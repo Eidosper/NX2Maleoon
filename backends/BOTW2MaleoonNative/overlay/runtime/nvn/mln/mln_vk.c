@@ -99,6 +99,10 @@ static VkImage g_pd_imgs[8];
 static VkFormat g_pd_fmts[8];
 static uint32_t g_pd_ws[8], g_pd_hs[8];
 static int g_pd_natt, g_pd_suffix = -1;
+// b220 (review2-B): the dump copies from the level / layer the pass actually drew through (was always mip 0 layer 0,
+// i.e. the wrong pixels for a mip-level or array-slice target); a 3D texture's slice is a z offset, not a layer
+static uint32_t g_pd_lv, g_pd_ly, g_pd_lvs[8], g_pd_lys[8];
+static uint8_t g_pd_i3_c0, g_pd_i3[8];
 static uint32_t g_tex_new, g_tex_uploads, g_tex_skip_comp, g_tex_skip_fmt, g_tex_skip_size, g_tex_upload_fail;
 static uint32_t g_tex_bc;  // b107: BC textures created (CPU-decoded at upload)
 static uint32_t g_bcdecodes;
@@ -1925,7 +1929,9 @@ static void vk_begin_render(void *u, const MlnRenderTargets *rt, uint32_t scope_
     uint32_t nc = rt->color_count < MLN_MAX_COLOR_ATTACH ? rt->color_count : MLN_MAX_COLOR_ATTACH;
     while (nc > 0 && !rt->color[nc - 1]) nc--;
     prt_probe(rt, nc);  // b150 probe
-    uint32_t rw = 0, rh = 0;
+    // b220 (review2-B): the pass renders at the common extent of the views it is given (legacy exec.c pass_w/pass_h =
+    // min over the attachments' level extents), not at the base extent of the first attachment's image.
+    uint32_t minw = UINT32_MAX, minh = UINT32_MAX;
     PassdbgAtt pd_col[MLN_MAX_COLOR_ATTACH], pd_dep;  // (pass debugger: the attachments as passdbg lists them)
     memset(pd_col, 0, sizeof pd_col);
     memset(&pd_dep, 0, sizeof pd_dep);
@@ -1982,27 +1988,41 @@ static void vk_begin_render(void *u, const MlnRenderTargets *rt, uint32_t scope_
             att_view = vk_tex_slice_view(t, vlv, vly, wfmt);
             fmts[i] = wfmt;
         }
+        // b220 (review2-B): the extent of the view drawn through = level elv of the image: max(1, base >> lv).  The
+        // slice view clamps an out-of-range level to 0 and an out-of-range layer to 0 (a 3D slice is clamped to its
+        // depth by vk_tex_slice_view itself); the passdump listing and the dump copy use the same numbers.
+        uint32_t elv = vlv < t->levels ? vlv : 0;
+        uint32_t ely = vly;
+        if (!t->is3d && ely >= t->layers) ely = 0;
+        uint32_t ew = mln_level_extent(t->w, elv), eh = mln_level_extent(t->h, elv);
+        if (att_view && fmts[i] != VK_FORMAT_UNDEFINED) {
+            if (ew < minw) minw = ew;
+            if (eh < minh) minh = eh;
+        }
         // b199: top-level colour target -> GPU owns it; write back at pass end if eligible
         if (!vlv && !vly) {
             t->gpu_owned = 1;
             mln_wb_scope_add_idx((uint32_t)(t - g_tex));
         }
-        if (!rw) { rw = t->w; rh = t->h; }
         if (i == 0 && g_rtv_probe < 600 && t->w >= 1900 && rt->color_has_view[0] && rt->color_view[0].setmask) {
             g_rtv_probe++;
             const MlnTextureView *cv = &rt->color_view[0];
             LOG("[mln] rtprobe %ux%u hv0=%u sm0=%x vfmt0=%x texfmt0=%x att=%d\n", t->w, t->h, rt->color_has_view[0],
                 cv->setmask, cv->format, mt->format, (int)fmts[i]);
         }
-        if (i == 0 && passdbg_armed()) { g_pd_img = t->img; g_pd_fmt = fmts[i]; g_pd_w = t->w; g_pd_h = t->h; }
+        if (i == 0 && passdbg_armed()) {
+            g_pd_img = t->img; g_pd_fmt = fmts[i]; g_pd_w = ew; g_pd_h = eh;
+            g_pd_lv = elv; g_pd_ly = ely; g_pd_i3_c0 = t->is3d ? 1 : 0;
+        }
         if (passdbg_armed() && i < 8) {
-            g_pd_imgs[i] = t->img; g_pd_fmts[i] = fmts[i]; g_pd_ws[i] = t->w; g_pd_hs[i] = t->h;
+            g_pd_imgs[i] = t->img; g_pd_fmts[i] = fmts[i]; g_pd_ws[i] = ew; g_pd_hs[i] = eh;
+            g_pd_lvs[i] = elv; g_pd_lys[i] = ely; g_pd_i3[i] = t->is3d ? 1 : 0;
             if ((int)i + 1 > g_pd_natt) g_pd_natt = (int)i + 1;
         }
         if (passdbg_armed()) {
             pd_col[i].tex = mt;
-            pd_col[i].w = t->w;
-            pd_col[i].h = t->h;
+            pd_col[i].w = ew;
+            pd_col[i].h = eh;
             pd_col[i].fmt = att_fmt;
             pd_col[i].vk = (uint32_t)fmts[i];
         }
@@ -2025,26 +2045,31 @@ static void vk_begin_render(void *u, const MlnRenderTargets *rt, uint32_t scope_
         if (!t) { MISS(MS_BR_NODEPTH); }
         else {
             t->gpu_owned = 1;
-            if (!rw) { rw = t->w; rh = t->h; }
-            if (passdbg_armed()) {
-                pd_dep.tex = rt->depth;
-                pd_dep.w = t->w;
-                pd_dep.h = t->h;
-                pd_dep.fmt = rt->depth->format;
-                pd_dep.vk = (uint32_t)t->fmt;
-                pd_has_dep = 1;
+            // b152: a depth view that selects a layer (shadow-map cascades in a 3-array) / level draws into that slice
+            uint32_t dlv = 0, dly = 0;
+            if (rt->depth_has_view) {
+                const MlnTextureView *dv = &rt->depth_view;
+                if ((dv->setmask & 2) && dv->layer_min >= 0) dly = (uint32_t)dv->layer_min;
+                if ((dv->setmask & 1) && dv->level_min >= 0) dlv = (uint32_t)dv->level_min;
             }
+            // b220 (review2-B): effective extent of the depth view's level (same rule as the colour slots above)
+            uint32_t dew = mln_level_extent(t->w, dlv < t->levels ? dlv : 0);
+            uint32_t deh = mln_level_extent(t->h, dlv < t->levels ? dlv : 0);
             VkRenderingAttachmentInfo a;
             memset(&a, 0, sizeof a);
             a.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
-            {   // b152: a depth view that selects a layer (shadow-map cascades in a 3-array) / level draws into that slice
-                uint32_t dlv = 0, dly = 0;
-                if (rt->depth_has_view) {
-                    const MlnTextureView *dv = &rt->depth_view;
-                    if ((dv->setmask & 2) && dv->layer_min >= 0) dly = (uint32_t)dv->layer_min;
-                    if ((dv->setmask & 1) && dv->level_min >= 0) dlv = (uint32_t)dv->level_min;
-                }
-                a.imageView = (dlv || dly || t->layers > 1 || t->levels > 1 || t->is3d) ? vk_tex_slice_view(t, dlv, dly, t->fmt) : t->view;
+            a.imageView = (dlv || dly || t->layers > 1 || t->levels > 1 || t->is3d) ? vk_tex_slice_view(t, dlv, dly, t->fmt) : t->view;
+            if (a.imageView) {
+                if (dew < minw) minw = dew;
+                if (deh < minh) minh = deh;
+            }
+            if (passdbg_armed()) {
+                pd_dep.tex = rt->depth;
+                pd_dep.w = dew;
+                pd_dep.h = deh;
+                pd_dep.fmt = rt->depth->format;
+                pd_dep.vk = (uint32_t)t->fmt;
+                pd_has_dep = 1;
             }
             a.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
             a.loadOp = t->has_content ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
@@ -2058,6 +2083,7 @@ static void vk_begin_render(void *u, const MlnRenderTargets *rt, uint32_t scope_
             t->has_content = 1;
         }
     }
+    uint32_t rw = minw == UINT32_MAX ? 0 : minw, rh = minh == UINT32_MAX ? 0 : minh;  // (b220: common extent)
     if (!rw || !rh) { MISS(MS_BR_NOSIZE); return; }
     g_ra_w = rw; g_ra_h = rh; g_ra_ncolor = nc;
     memcpy(g_ra_cf, fmts, sizeof g_ra_cf);
@@ -4416,7 +4442,9 @@ static VkDeviceSize g_pd_buf_size;
 
 static float pd_ldexp(float x, int e) { while (e > 0) { x *= 2.0f; e--; } while (e < 0) { x *= 0.5f; e++; } return x; }
 static uint8_t pd_f2b(float v) { return (uint8_t)(v <= 0.0f ? 0 : (v >= 1.0f ? 255 : (int)(v * 255.0f + 0.5f))); }
-static void mln_pass_img_dump_one(int id, VkImage img, VkFormat fmt, uint32_t w, uint32_t h) {
+// b220 (review2-B): lv/ly/is3d = the level / layer (3D: depth slice) the open pass draws through - the copy used to
+// read mip 0 layer 0 at the base extent, which is not the attachment's view once a slice view is in use.
+static void mln_pass_img_dump_one(int id, VkImage img, VkFormat fmt, uint32_t w, uint32_t h, uint32_t lv, uint32_t ly, int is3d) {
     if (id < 0 || !img || !w || !h || !have_device()) return;
     int srgb6 = fmt == VK_FORMAT_R8G8B8A8_SRGB || fmt == VK_FORMAT_R8G8B8A8_UNORM || fmt == VK_FORMAT_B8G8R8A8_UNORM ||
                 fmt == VK_FORMAT_B8G8R8A8_SRGB;
@@ -4452,7 +4480,10 @@ static void mln_pass_img_dump_one(int id, VkImage img, VkFormat fmt, uint32_t w,
     VkBufferImageCopy reg;
     memset(&reg, 0, sizeof reg);
     reg.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    reg.imageSubresource.mipLevel = lv;
+    reg.imageSubresource.baseArrayLayer = is3d ? 0 : ly;
     reg.imageSubresource.layerCount = 1;
+    reg.imageOffset.z = is3d ? (int32_t)ly : 0;
     reg.imageExtent.width = w; reg.imageExtent.height = h; reg.imageExtent.depth = 1;
     vkCmdCopyImageToBuffer(cb, img, VK_IMAGE_LAYOUT_GENERAL, g_pd_buf, 1, &reg);
     renderer_flush();
@@ -4529,10 +4560,12 @@ static void mln_pass_img_dump(void) {
     g_pd_id = -1;
     VkImage img = g_pd_img;
     VkFormat fmt = g_pd_fmt;
-    uint32_t w = g_pd_w, h = g_pd_h;
-    VkImage imgs[8]; VkFormat fmts2[8]; uint32_t ws[8], hs[8]; int natt = g_pd_natt;
+    uint32_t w = g_pd_w, h = g_pd_h, lv = g_pd_lv, ly = g_pd_ly;
+    int i3 = g_pd_i3_c0;
+    VkImage imgs[8]; VkFormat fmts2[8]; uint32_t ws[8], hs[8], lvs[8], lys[8]; uint8_t i3s[8]; int natt = g_pd_natt;
     memcpy(imgs, g_pd_imgs, sizeof imgs); memcpy(fmts2, g_pd_fmts, sizeof fmts2);
     memcpy(ws, g_pd_ws, sizeof ws); memcpy(hs, g_pd_hs, sizeof hs);
+    memcpy(lvs, g_pd_lvs, sizeof lvs); memcpy(lys, g_pd_lys, sizeof lys); memcpy(i3s, g_pd_i3, sizeof i3s);
     g_pd_natt = 0;
     g_pd_img = VK_NULL_HANDLE;
     if (id < 0) return;
@@ -4561,13 +4594,14 @@ static void mln_pass_img_dump(void) {
         for (int i = 0; i < natt && i < 8; i++) {
             g_pd_suffix = i;
             mln_pass_img_dump_one(id, i < 8 && imgs[i] ? imgs[i] : (i == 0 ? img : VK_NULL_HANDLE), i < 8 ? fmts2[i] : fmt,
-                                  i < 8 ? ws[i] : w, i < 8 ? hs[i] : h);
+                                  i < 8 ? ws[i] : w, i < 8 ? hs[i] : h, i < 8 ? lvs[i] : lv, i < 8 ? lys[i] : ly,
+                                  i < 8 ? (int)i3s[i] : i3);
         }
         g_pd_suffix = -1;
         return;
     }
     g_pd_suffix = -1;
-    mln_pass_img_dump_one(id, img, fmt, w, h);
+    mln_pass_img_dump_one(id, img, fmt, w, h, lv, ly, i3);
 }
 
 // ================================================================ other hooks

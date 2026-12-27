@@ -242,5 +242,89 @@ class AggTest(unittest.TestCase):
         pcl.diff(p, p)
 
 
+class AggStrictTest(unittest.TestCase):
+    """b220 / review2 D-2：严格模式边界（编号连续性/重复/16 位键/缺项/同帧总数旁证）。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="pd_strict_")
+        self.n = 0
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def w(self, text, name=None):
+        self.n += 1
+        p = os.path.join(self.tmp.name, name or ("s%02d.txt" % self.n))
+        with open(p, "wb") as f:
+            f.write(text.replace("\n", os.linesep).encode("utf-8"))
+        return p
+
+    def test_pass_id_gap_rejected(self):
+        K = "123456780000000a"
+        a = self.w(idx((0, None, [dl(K)]), (2, None, [dl(K)])))
+        b = self.w(idx((0, None, [dl(K)])))
+        lines, code = pcl.agg_report([a], [b])
+        self.assertEqual(code, 2)
+        self.assertIn("pass 编号非从 0 连续", "\n".join(lines))
+        self.assertFalse(any(l.startswith("FS ") for l in lines))
+
+    def test_duplicate_pass_id_rejected(self):
+        K = "123456780000000a"
+        a = self.w(idx((0, None, [dl(K)]), (0, None, [dl(K)])))
+        b = self.w(idx((0, None, [dl(K)])))
+        lines, code = pcl.agg_report([a], [b])
+        self.assertEqual(code, 2)
+        self.assertIn("pass 编号重复", "\n".join(lines))
+
+    def test_short_fs_rejected(self):
+        K = "123456780000000a"
+        a = self.w(idx((0, None, [dl(K[:8])])))
+        b = self.w(idx((0, None, [dl(K)])))
+        lines, code = pcl.agg_report([a], [b])
+        self.assertEqual(code, 2)
+        self.assertIn("16 位十六进制", "\n".join(lines))
+
+    def test_missing_geometry_is_unknown_not_different(self):
+        K = "123456780000000a"
+        a = self.w(idx((0, None, [dl(K, modern=False)])))
+        b = self.w(idx((0, None, [dl(K)])))
+        lines, code = pcl.agg_report([a], [b])
+        self.assertEqual(code, 0)
+        row = next(l for l in lines if l.startswith("FS %s |" % K))
+        self.assertIn("delta=+0", row)
+        self.assertNotIn("几何信息不同", row)
+        self.assertIn("几何信息未知(缺项: vp,sc,tgt)", row)
+
+    def test_common_field_count_difference_kept(self):
+        K = "123456780000000a"
+        a = self.w(idx((0, None, [dl(K, count=3)])))
+        b = self.w(idx((0, None, [dl(K, count=7)])))
+        lines, code = pcl.agg_report([a], [b])
+        self.assertEqual(code, 0)
+        row = next(l for l in lines if l.startswith("FS %s |" % K))
+        self.assertIn("几何信息不同(count)", row)
+
+    def test_total_sidecar(self):
+        K = "123456780000000a"
+        body = idx((0, None, [dl(K)]))
+        a = self.w(body, "f7_index.txt")
+        # 无旁证：注明尾段未核实
+        info, _ = pcl.assess_index(a)
+        self.assertTrue(info["ok"])
+        self.assertTrue(any("尾段未核实" in x for x in info["note"]))
+        # 旁证一致 → 完整
+        with open(os.path.join(self.tmp.name, "f7_total.txt"), "w", encoding="utf-8") as f:
+            f.write("passdump: frame 7 passes=1 draws=1\n")
+        info, _ = pcl.assess_index(a)
+        self.assertTrue(info["ok"])
+        self.assertTrue(any("完整" in x for x in info["note"]))
+        # 旁证总数更大（尾段缺失）→ 拒收
+        with open(os.path.join(self.tmp.name, "f7_total.txt"), "w", encoding="utf-8") as f:
+            f.write("passdump: frame 7 passes=2 draws=5\n")
+        info, _ = pcl.assess_index(a)
+        self.assertFalse(info["ok"])
+        self.assertTrue(any("同帧日志总数不一致" in x for x in info["reject"]))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
