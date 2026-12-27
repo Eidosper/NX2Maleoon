@@ -324,6 +324,73 @@ class AggStrictTest(unittest.TestCase):
         info, _ = pcl.assess_index(a)
         self.assertFalse(info["ok"])
         self.assertTrue(any("同帧日志总数不一致" in x for x in info["reject"]))
+        # b223 (review3): 旁证必须恰好一行且帧号与文件名一致，否则按无旁证（尾段未核实）
+        with open(os.path.join(self.tmp.name, "f7_total.txt"), "w", encoding="utf-8") as f:
+            f.write("passdump: frame 7 passes=1 draws=1\npassdump: frame 7 passes=9 draws=9\n")
+        self.assertIsNone(pcl.total_sidecar(a))
+        info, _ = pcl.assess_index(a)
+        self.assertTrue(info["ok"])
+        self.assertTrue(any("尾段未核实" in x for x in info["note"]))
+        with open(os.path.join(self.tmp.name, "f7_total.txt"), "w", encoding="utf-8") as f:
+            f.write("passdump: frame 8 passes=1 draws=1\n")
+        self.assertIsNone(pcl.total_sidecar(a))
+        info, _ = pcl.assess_index(a)
+        self.assertTrue(info["ok"])
+        self.assertTrue(any("尾段未核实" in x for x in info["note"]))
+
+
+class CliFailureTest(unittest.TestCase):
+    """b223 (review3): CLI 传输失败 / 缺指定图 / 索引与同帧总数不一致 → 非零退出；带槽后缀 png 能被拉取。"""
+
+    class FakeHdc:
+        def __init__(self, log="", files=None, send_ok=True):
+            self.log = log
+            self.files = files or {}
+            self.send_ok = send_ok
+
+        def recv(self, name):
+            if name == "botw-native.log":
+                return True, self.log.encode("utf-8")
+            if name in self.files:
+                return True, self.files[name]
+            return False, b"missing"
+
+        def send_bytes(self, data, name):
+            return self.send_ok, ("ok" if self.send_ok else "fail")
+
+    def _run(self, argv, fake):
+        from unittest import mock
+        with mock.patch.object(pcl, "Hdc", lambda b=None: fake), mock.patch.object(sys, "argv", argv):
+            return pcl.main()
+
+    def test_send_failure_nonzero(self):
+        for argv in (["passdbg_cli.py", "req_next"], ["passdbg_cli.py", "req", "12"],
+                     ["passdbg_cli.py", "skipfs", "c93c9179"], ["passdbg_cli.py", "onlyfs", "c93c9179"],
+                     ["passdbg_cli.py", "attctl", "c93c9179:01"]):
+            self.assertEqual(self._run(argv, self.FakeHdc(send_ok=False)), 1, argv)
+
+    def test_pullpng_slot_suffix(self):
+        index = idx((0, None, [dl("123456780000000a")]), (1, None, [dl("123456780000000b")])).encode("utf-8")
+        files = {"passdump/f7/index.txt": index,
+                 "passdump/f7/p000_c0.png": b"\x89PNG0a", "passdump/f7/p000_c1.png": b"\x89PNG0b",
+                 "passdump/f7/p001_c0.png": b"\x89PNG1a"}
+        with tempfile.TemporaryDirectory(prefix="pd_png_") as td:
+            c = self._run(["passdbg_cli.py", "pullpng", td, "0"],
+                          self.FakeHdc(log="passdump: frame 7 passes=2 draws=2\n", files=files))
+            self.assertEqual(c, 0)
+            self.assertEqual(sorted(os.listdir(td)), ["p000_c0.png", "p000_c1.png"])
+            # 明确指定但缺失 → 非零
+            c = self._run(["passdbg_cli.py", "pullpng", td, "0,1"], self.FakeHdc(log="passdump: frame 7 passes=2 draws=2\n", files={
+                "passdump/f7/index.txt": index, "passdump/f7/p000_c0.png": b"x"}))
+            self.assertEqual(c, 1)
+
+    def test_pull_total_mismatch_nonzero(self):
+        index = idx((0, None, [dl("123456780000000a")])).encode("utf-8")
+        log = "passdump: frame 7 passes=1 draws=1\npassdump: frame 7 passes=1 draws=3\n"  # 最后一条与索引不符
+        with tempfile.TemporaryDirectory(prefix="pd_pull_") as td:
+            c = self._run(["passdbg_cli.py", "pull", td],
+                          self.FakeHdc(log=log, files={"passdump/f7/index.txt": index}))
+            self.assertNotEqual(c, 0)
 
 
 if __name__ == "__main__":

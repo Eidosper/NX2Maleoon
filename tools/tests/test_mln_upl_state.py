@@ -292,6 +292,41 @@ static void t_linear(void) {
     check(copy_calls == c0 + 1 && g_tex[0].upl_state == MLN_UPL_FULL, "linear refresh", "re-copy", (unsigned)copy_calls, c0 + 1);
 }
 
+/* b223 (review3): row-pitched linear upload checks the readable guest storage BEFORE copying.
+   row 16 B, pitch 32 B, 4 rows -> span 112 B; storage 64 B -> rows 0..1 copied, rows 2..3 zeroed, track 64 B. */
+static void t_linear_short_storage(void) {
+    reset_all();
+    memset(g_store[0], 0xAB, 1 << 16);
+    memset(g_tbuf, 0xEE, sizeof g_tbuf);
+    mk(0, 4, 4, 1, 1, 0x10, 64);  /* 4x4 RGBA8: row 16 B, 4 rows */
+    tex[0].stride = 32;
+    vk_tex_upload(&g_tex[0]);
+    MlnVkTex *e = &g_tex[0];
+    check(e->upl_state == MLN_UPL_FULL, "lin short", "state", e->upl_state, MLN_UPL_FULL);
+    check(e->track_bytes == 64, "lin short", "track = readable span", (unsigned)e->track_bytes, 64);
+    check(e->up_pitch == 32 && e->up_row == 16 && e->up_hb == 4, "lin short", "pitch kept", (unsigned)e->up_pitch, 32);
+    check(e->upload_bytes == 64, "lin short", "packed upload bytes", (unsigned)e->upload_bytes, 64);
+    check(memcmp(g_tbuf, g_store[0], 16) == 0, "lin short", "row0 copied", 0, 0);
+    check(memcmp(g_tbuf + 16, g_store[0] + 32, 16) == 0, "lin short", "row1 copied", 0, 0);
+    int z = 1;
+    for (int i = 32; i < 64; i++) if (g_tbuf[i] != 0) z = 0;
+    check(z, "lin short", "rows 2..3 zeroed", (unsigned)z, 1);
+}
+
+/* full readable storage: span 112 B tracked, all 4 rows packed from pitch 32 (only the 64 data bytes written) */
+static void t_linear_span_full(void) {
+    reset_all();
+    memset(g_store[0], 0x5A, 1 << 16);
+    memset(g_tbuf, 0xEE, sizeof g_tbuf);
+    mk(0, 4, 4, 1, 1, 0x10, 1 << 16);
+    tex[0].stride = 32;
+    vk_tex_upload(&g_tex[0]);
+    MlnVkTex *e = &g_tex[0];
+    check(e->track_bytes == 112, "lin span", "track = 112", (unsigned)e->track_bytes, 112);
+    check(memcmp(g_tbuf + 48, g_store[0] + 96, 16) == 0, "lin span", "last row from +96", 0, 0);
+    check(g_tbuf[64] == 0xEE, "lin span", "dst beyond packed rows untouched", g_tbuf[64], 0xEE);
+}
+
 static void t_partial_layers(void) {
     reset_all();
     uint64_t one = full_size(8, 8, 3, 2) / 3;
@@ -414,6 +449,8 @@ int main(void) {
     t_unsupported();
     t_never();
     t_linear();
+    t_linear_span_full();
+    t_linear_short_storage();
     t_partial_layers();
     t_inject_level2();
     t_inject_linear_first();

@@ -148,6 +148,7 @@ def load_index(path):
 
 # --------------------------------------------------------------------------- D-2：按完整 FS key 聚合比较
 RE_TOTAL = re.compile(r"passdump: frame (\d+) passes=(\d+) draws=(\d+)")
+RE_TOTAL_LINE = re.compile(r"^passdump: frame (\d+) passes=(\d+) draws=(\d+)$", re.M)  # b223 (review3): full-line, frame N
 RE_HEX16 = re.compile(r"^[0-9a-fA-F]{16}$")
 GEO_FIELDS = ("vs", "count", "vp", "sc", "tgt")
 GEO_OPTIONAL = ("vp", "sc", "tgt")  # (旧格式没有这三个字段：缺项按「未知」处理，≠「不同」)
@@ -155,20 +156,28 @@ GEO_OPTIONAL = ("vp", "sc", "tgt")  # (旧格式没有这三个字段：缺项�
 
 def total_sidecar(path):
     """同帧日志总数旁证：pull 在 f<N>_index.txt 旁写 f<N>_total.txt（passdump: frame N passes P draws D 原始行）。
+    b223 (review3): 旁证只接受「恰好一行完整 total 行 且 帧号 == 文件名里的 N」；多行/追加冲突记录/帧号不符/
+    读不到都按无旁证据处理（返回 None → 尾段未核实），不再拿第一条匹配就标「完整」。
     返回 (P, D) 或 None（无旁证 → 尾段未核实）。"""
     base = os.path.basename(path)
-    m = re.match(r"^(.*)_index\.txt$", base)
+    m = re.match(r"^f(\d+)_index\.txt$", base)
     if not m:
         return None
-    tp = os.path.join(os.path.dirname(path), m.group(1) + "_total.txt")
+    frame = int(m.group(1))
+    tp = os.path.join(os.path.dirname(path), "f%d_total.txt" % frame)
     if not os.path.isfile(tp):
         return None
     try:
         with open(tp, encoding="utf-8", errors="replace") as f:
-            mt = RE_TOTAL.search(f.read())
+            lines = [ln.strip() for ln in f.read().splitlines() if ln.strip()]
     except OSError:
         return None
-    return (int(mt.group(2)), int(mt.group(3))) if mt else None
+    if len(lines) != 1:
+        return None
+    mt = RE_TOTAL_LINE.match(lines[0])
+    if not mt or int(mt.group(1)) != frame:
+        return None
+    return (int(mt.group(2)), int(mt.group(3)))
 
 
 def assess_index(path, strict=True):
@@ -438,19 +447,30 @@ def main():
         return 0
 
     h = Hdc(load_cfg())
+    # b223 (review3): a failed transfer is a failure - every control write below exits non-zero when send_bytes failed
     if cmd == "req_next":
-        print("req_next", h.send_bytes(b"next", "passdump_req")[0])
+        ok = h.send_bytes(b"next", "passdump_req")[0]
+        print("req_next", ok)
+        return 0 if ok else 1
     elif cmd == "req":
-        print("req", args[0], h.send_bytes(args[0].encode("ascii"), "passdump_req")[0])
+        ok = h.send_bytes(args[0].encode("ascii"), "passdump_req")[0]
+        print("req", args[0], ok)
+        return 0 if ok else 1
     elif cmd == "skipfs":
         data = ",".join(x for x in (args[0] if args else "").split(",") if x).encode("ascii")
-        print("skipfs", repr(data), h.send_bytes(data, "skipfs")[0])
+        ok = h.send_bytes(data, "skipfs")[0]
+        print("skipfs", repr(data), ok)
+        return 0 if ok else 1
     elif cmd == "onlyfs":  # b133: keep-list - draw only these fs key prefixes, skip everything else ("" clears)
         data = ",".join(x for x in (args[0] if args else "").split(",") if x).encode("ascii")
-        print("onlyfs", repr(data), h.send_bytes(data, "onlyfs")[0])
+        ok = h.send_bytes(data, "onlyfs")[0]
+        print("onlyfs", repr(data), ok)
+        return 0 if ok else 1
     elif cmd == "attctl":
         data = ",".join(x for x in (args[0] if args else "").split(",") if x).encode("ascii")
-        print("attctl", repr(data), h.send_bytes(data, "attctl")[0])
+        ok = h.send_bytes(data, "attctl")[0]
+        print("attctl", repr(data), ok)
+        return 0 if ok else 1
     elif cmd == "status":
         ok, raw = h.recv("botw-native.log")
         if not ok:
@@ -464,7 +484,7 @@ def main():
         ok, raw = h.recv("botw-native.log")
         fr, text = None, raw.decode("utf-8", "replace") if ok else ""
         tot_line = None
-        for m in RE_TOTAL.finditer(text):
+        for m in RE_TOTAL_LINE.finditer(text):
             fr = int(m.group(1)); tot_line = m.group(0)
         print("latest frame", fr)
         if fr is None:
@@ -478,20 +498,24 @@ def main():
             f.write(raw)
         print("saved", fn)
         # 同帧日志总数旁证（尾段完整性的唯一外证）：落 f<N>_total.txt，agg 的 assess_index 会读它核对
+        rc = 0
         if tot_line:
             tp = os.path.join(outdir, f"f{fr}_total.txt")
             with open(tp, "w", encoding="utf-8") as f:
                 f.write(tot_line + "\n")
-            mt = RE_TOTAL.search(tot_line)
+            mt = RE_TOTAL_LINE.match(tot_line)
             ps, _ = parse_index_text(raw.decode("utf-8", "replace"))
             got_p, got_d = len(ps), sum(len(p["draws"]) for p in ps)
             live = (got_p, got_d) == (int(mt.group(2)), int(mt.group(3)))
             print("total check: log passes=%s draws=%s | index passes=%d draws=%d -> %s (saved %s)" %
                   (mt.group(2), mt.group(3), got_p, got_d, "一致" if live else "不一致（尾段可能缺失）",
                    os.path.basename(tp)))
+            if not live:
+                rc = 3  # b223 (review3): index vs same-frame log total mismatch -> non-zero exit
         else:
             print("no same-frame total in botw-native.log -> 尾段未核实（无旁证）")
         summary(fn)
+        return rc
     elif cmd == "pullpng":
         # b94: pull the armed frame's per-pass colour-target PNGs (MLN writes p<id>.png beside index.txt)
         outdir = args[0]
@@ -512,22 +536,49 @@ def main():
             return 1
         ids = [int(RE_PASS.match(ln.strip()).group(1))
                for ln in raw.decode("utf-8", "replace").splitlines() if RE_PASS.match(ln.strip())]
+        if not ids:
+            print("f%d index has no passes" % fr)
+            return 1
         okn = 0
+        missing = []
         for i in ids:
             if want is not None and i not in want:
                 continue
+            got = 0
             ok, data = h.recv(f"passdump/f{fr}/p{i:03d}.png")
             if ok:
-                fn = os.path.join(outdir, f"p{i:03d}.png")
-                with open(fn, "wb") as f:
+                with open(os.path.join(outdir, f"p{i:03d}.png"), "wb") as f:
                     f.write(data)
                 okn += 1
+                got += 1
             else:
+                # b223 (review3): also pull slot-suffixed dumps (p<id>_c<slot>.png, LARECOMP_MLN_PDPNG_PASSES mode)
+                for suf in range(8):
+                    ok, data = h.recv(f"passdump/f{fr}/p{i:03d}_c{suf}.png")
+                    if not ok:
+                        break
+                    with open(os.path.join(outdir, f"p{i:03d}_c{suf}.png"), "wb") as f:
+                        f.write(data)
+                    okn += 1
+                    got += 1
+            if got == 0:
+                missing.append(i)
                 print("p%03d: missing" % i)
         print("frame %d: pulled %d png(s) -> %s" % (fr, okn, outdir))
+        if want is not None:
+            absent = sorted(set(want) - set(ids))
+            if absent:
+                print("requested pass ids not in index: %s" % ",".join(map(str, absent)))
+                return 1
+            if missing:
+                return 1  # b223 (review3): a requested pass image that is absent is an error
+        elif okn == 0:
+            return 1
     elif cmd == "read":
         ok, raw = h.recv(args[0])
         print("read", args[0], ok, raw[:400] if ok else raw)
+        if not ok:
+            return 1
     else:
         print("unknown cmd:", cmd)
         return 1

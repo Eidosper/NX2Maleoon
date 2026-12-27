@@ -60,13 +60,22 @@ typedef struct {
 static unsigned long long g_upl_partial_miss;
 static unsigned g_upl_partial_log;
 
-static MlnVkTex g_tex[4];
+/* b223 (review3 #1): model a realloc relocation with two live arrays (no freed memory is touched): when the
+   move_at-th vk_tex_get runs, the table is copied to g_tex_b and the active pointer switches to it. */
+static MlnVkTex g_tex_a[4], g_tex_b[4];
+static MlnVkTex *g_tex = g_tex_a;
+static unsigned g_ntex = 4;
+static int move_at;
 static MlnTexture tex[4];
 
 static unsigned mip, layer, initw, inith, reopenw, reopenh;
 static int active, begins, ends, errors, loadok, lookups, slice_fail, slice_calls;
 
-static MlnVkTex *vk_tex_get(MlnTexture *t) { lookups++; return g_tex + (t - tex); }
+static MlnVkTex *vk_tex_get(MlnTexture *t) {
+    lookups++;
+    if (move_at && lookups == move_at) { memcpy(g_tex_b, g_tex_a, sizeof g_tex_a); g_tex = g_tex_b; }
+    return g_tex + (t - tex);
+}
 static unsigned initcalls, initimgs[8];
 static int wbq_calls, wbrst_calls, fail_next_begin;
 static void vk_image_init_layout(VkCommandBuffer cb, VkImage img, VkImageAspectFlags asp) {
@@ -74,12 +83,15 @@ static void vk_image_init_layout(VkCommandBuffer cb, VkImage img, VkImageAspectF
     if (initcalls < 8) initimgs[initcalls] = img;
     initcalls++;
 }
-static VkImageView vk_tex_slice_view(MlnVkTex *t, unsigned lv, unsigned ly, VkFormat f) {
+static VkImageView vk_tex_slice_view_ex(MlnVkTex *t, unsigned lv, unsigned ly, VkFormat f, int fallback) {
     (void)f;
     slice_calls++;
     if (t == &g_tex[0]) { mip = lv; layer = ly; }
-    if (slice_fail) return VK_NULL_HANDLE;
+    if (slice_fail) return fallback ? t->view : VK_NULL_HANDLE;  /* b223 (review3): RT path is strict */
     return t->view;
+}
+static VkImageView vk_tex_slice_view(MlnVkTex *t, unsigned lv, unsigned ly, VkFormat f) {
+    return vk_tex_slice_view_ex(t, lv, ly, f, 1);
 }
 static void vk_end_rendering(VkCommandBuffer cb) { (void)cb; if (!active) errors++; active = 0; ends++; }
 static int vk_begin_rendering(VkCommandBuffer cb, const VkRenderingInfo *r, const VkFormat *fs, VkFormat ds,
@@ -143,7 +155,9 @@ static void trial(const char *name, unsigned c0w, unsigned c0h, unsigned c0lv, i
                   int expect_no_begin) {
     MlnRenderTargets rt;
     memset(&rt, 0, sizeof rt);
-    memset(g_tex, 0, sizeof g_tex);
+    g_tex = g_tex_a; move_at = 0;
+    memset(g_tex_a, 0, sizeof g_tex_a);
+    memset(g_tex_b, 0, sizeof g_tex_b);
     memset(tex, 0, sizeof tex);
     for (int i = 0; i < 4; i++) {
         g_tex[i].view = (VkImageView)(uintptr_t)(i + 1);
@@ -232,7 +246,9 @@ static void trial(const char *name, unsigned c0w, unsigned c0h, unsigned c0lv, i
 static void fail_reopen_trial(void) {
     MlnRenderTargets rt;
     memset(&rt, 0, sizeof rt);
-    memset(g_tex, 0, sizeof g_tex);
+    g_tex = g_tex_a; move_at = 0;
+    memset(g_tex_a, 0, sizeof g_tex_a);
+    memset(g_tex_b, 0, sizeof g_tex_b);
     memset(tex, 0, sizeof tex);
     for (int i = 0; i < 4; i++) {
         g_tex[i].view = (VkImageView)(uintptr_t)(i + 1);
@@ -258,12 +274,117 @@ static void fail_reopen_trial(void) {
     free(st);
 }
 
+/* b223 (review3 #1): the depth (or C1) lookup relocates g_tex inside vk_tex_get - the first-use layout init must
+   mark the live table (index+1 resolved after all lookups), never the stale copy. */
+static void reloc_trial(int with_depth) {
+    const char *nm = with_depth ? "reloc C0+D" : "reloc C0+C1";
+    MlnRenderTargets rt;
+    memset(&rt, 0, sizeof rt);
+    g_tex = g_tex_a; move_at = 0;
+    memset(g_tex_a, 0, sizeof g_tex_a);
+    memset(g_tex_b, 0, sizeof g_tex_b);
+    memset(tex, 0, sizeof tex);
+    for (int i = 0; i < 4; i++) {
+        g_tex[i].view = (VkImageView)(uintptr_t)(i + 1);
+        g_tex[i].img = (VkImage)(uintptr_t)(0x1000 + i);
+        g_tex[i].fmt = i == 2 ? VK_FORMAT_D32_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM;
+        g_tex[i].w = g_tex[i].h = 128; g_tex[i].levels = 1; g_tex[i].layers = 1;
+        g_tex[i].has_content = 1;
+    }
+    active = begins = ends = errors = lookups = slice_calls = slice_fail = 0;
+    initcalls = 0; memset(initimgs, 0, sizeof initimgs);
+    rt.color_count = with_depth ? 1 : 2;
+    rt.color[0] = &tex[0];
+    if (with_depth) rt.depth = &tex[2]; else rt.color[1] = &tex[1];
+    move_at = 2;  /* the second lookup (C1 or depth) relocates the table */
+    vk_begin_render(NULL, &rt, 1);
+    check(errors == 0 && begins == 1, nm, "begin ok", (unsigned)begins, 1);
+    check(lookups == 2 && g_tex == g_tex_b, nm, "relocated at 2nd lookup", (unsigned)(g_tex == g_tex_b), 1);
+    check(initcalls == 2, nm, "inits on live table", (unsigned)initcalls, 2);
+    check(g_tex_b[0].layout_ok == 1, nm, "live C0 layout_ok", g_tex_b[0].layout_ok, 1);
+    check(g_tex_b[with_depth ? 2 : 1].layout_ok == 1, nm, "live second layout_ok", g_tex_b[with_depth ? 2 : 1].layout_ok, 1);
+    check(g_tex_a[0].layout_ok == 0 && g_tex_a[with_depth ? 2 : 1].layout_ok == 0, nm, "stale table untouched",
+          g_tex_a[0].layout_ok, 0);
+    check(initimgs[0] == (VkImage)(uintptr_t)0x1000 && initimgs[1] == (VkImage)(uintptr_t)(with_depth ? 0x1002 : 0x1001),
+          nm, "init imgs", 0, 0);
+    vk_end_rendering(NULL);
+    /* second pass on the same images: nothing new to initialise */
+    move_at = 0;
+    vk_begin_render(NULL, &rt, 2);
+    check(errors == 0 && begins == 2, nm, "second begin", (unsigned)begins, 2);
+    check(initcalls == 2, nm, "no re-init on second pass", (unsigned)initcalls, 2);
+    vk_end_rendering(NULL);
+}
+static void pd_record_trial(void) {
+    MlnRenderTargets rt;
+    memset(&rt, 0, sizeof rt);
+    g_tex = g_tex_a; move_at = 0;
+    memset(g_tex_a, 0, sizeof g_tex_a); memset(g_tex_b, 0, sizeof g_tex_b); memset(tex, 0, sizeof tex);
+    for (int i = 0; i < 4; i++) {
+        g_tex[i].view = (VkImageView)(uintptr_t)(i + 1);
+        g_tex[i].img = (VkImage)(uintptr_t)(0x2000 + i);
+        g_tex[i].fmt = VK_FORMAT_R8G8B8A8_UNORM;
+        g_tex[i].w = g_tex[i].h = 64; g_tex[i].levels = 1; g_tex[i].layers = 1;
+        g_tex[i].has_content = 1;
+    }
+    active = begins = ends = errors = lookups = slice_calls = slice_fail = 0;
+    initcalls = 0;
+    /* pass 1: three colours */
+    rt.color_count = 3; rt.color[0] = &tex[0]; rt.color[1] = &tex[1]; rt.color[2] = &tex[3];
+    vk_begin_render(NULL, &rt, 1);
+    check(g_pd_natt == 3 && g_pd_imgs[1] == (VkImage)(uintptr_t)0x2001, "pd record", "3-colour pass", g_pd_natt, 3);
+    vk_end_rendering(NULL);
+    /* pass 2: C0, empty C1, C2 -> slot 1 must be cleared, not the previous pass's image */
+    rt.color[0] = &tex[0]; rt.color[1] = NULL; rt.color[2] = &tex[3];
+    vk_begin_render(NULL, &rt, 2);
+    check(g_pd_natt == 3 && g_pd_imgs[1] == VK_NULL_HANDLE, "pd record", "null slot cleared",
+          (unsigned)(g_pd_imgs[1] == VK_NULL_HANDLE), 1);
+    check(g_pd_imgs[2] == (VkImage)(uintptr_t)(0x2003) && g_pd_ws[2] == 64, "pd record", "slot 2 kept", g_pd_ws[2], 64);
+    vk_end_rendering(NULL);
+    /* pass 3: depth only -> no stale C0 from the previous pass */
+    rt.color_count = 0; rt.color[0] = NULL; rt.color[1] = NULL; rt.color[2] = NULL; rt.depth = &tex[2];
+    vk_begin_render(NULL, &rt, 3);
+    check(g_pd_natt == 0 && g_pd_img == VK_NULL_HANDLE && g_pd_w == 0, "pd record", "depth-only clears C0", g_pd_w, 0);
+    vk_end_rendering(NULL);
+}
+/* b223 (review3 #3): a failed vk_begin_rendering leaves has_content / gpu_owned untouched; a successful one sets them */
+static void fail_begin_flags_trial(void) {
+    MlnRenderTargets rt;
+    memset(&rt, 0, sizeof rt);
+    g_tex = g_tex_a; move_at = 0;
+    memset(g_tex_a, 0, sizeof g_tex_a); memset(g_tex_b, 0, sizeof g_tex_b); memset(tex, 0, sizeof tex);
+    for (int i = 0; i < 4; i++) {
+        g_tex[i].view = (VkImageView)(uintptr_t)(i + 1);
+        g_tex[i].img = (VkImage)(uintptr_t)(0x3000 + i);
+        g_tex[i].fmt = VK_FORMAT_R8G8B8A8_UNORM;
+        g_tex[i].w = g_tex[i].h = 64; g_tex[i].levels = 1; g_tex[i].layers = 1;
+    }
+    active = begins = ends = errors = lookups = slice_calls = slice_fail = 0; initcalls = 0;
+    rt.color_count = 1; rt.color[0] = &tex[0]; rt.depth = &tex[2];
+    fail_next_begin = 1;
+    vk_begin_render(NULL, &rt, 1);
+    check(begins == 0 && active == 0, "fail-begin flags", "no begin on failure", (unsigned)begins, 0);
+    check(g_tex[0].has_content == 0 && g_tex[0].gpu_owned == 0, "fail-begin flags", "colour not marked written",
+          g_tex[0].has_content, 0);
+    check(g_tex[2].has_content == 0 && g_tex[2].gpu_owned == 0, "fail-begin flags", "depth not marked written",
+          g_tex[2].has_content, 0);
+    errors = 0;  /* (the failed begin counted one MISS) */
+    vk_begin_render(NULL, &rt, 2);
+    check(begins == 1 && errors == 0, "fail-begin flags", "retry begins", (unsigned)begins, 1);
+    check(g_tex[0].has_content == 1 && g_tex[0].gpu_owned == 1, "fail-begin flags", "colour marked after success",
+          g_tex[0].has_content, 1);
+    check(g_tex[2].has_content == 1 && g_tex[2].gpu_owned == 1, "fail-begin flags", "depth marked after success",
+          g_tex[2].has_content, 1);
+    vk_end_rendering(NULL);
+}
 static void span_trials(void) {
     check(mln_linear_track_bytes(1024, 2048, 4) == 7168, "span 1024/2048x4", "span", (unsigned)mln_linear_track_bytes(1024, 2048, 4), 7168);
     check(mln_linear_track_bytes(1024, 1024, 4) == 4096, "span 1024/1024x4", "span", (unsigned)mln_linear_track_bytes(1024, 1024, 4), 4096);
     check(mln_linear_track_bytes(1024, 2048, 1) == 1024, "span single row", "span", (unsigned)mln_linear_track_bytes(1024, 2048, 1), 1024);
     check(mln_linear_track_bytes(1024, 512, 4) == 4096, "span pitch<row", "span", (unsigned)mln_linear_track_bytes(1024, 512, 4), 4096);
     check(mln_linear_track_bytes(256, 640, 3) == 1536, "span 256/640x3", "span", (unsigned)mln_linear_track_bytes(256, 640, 3), 1536);
+    check(mln_linear_track_bytes(16, 32, 4) == 112, "span 16/32x4 (review3)", "span",
+          (unsigned)mln_linear_track_bytes(16, 32, 4), 112);
 }
 
 int main(void) {
@@ -281,6 +402,10 @@ int main(void) {
     trial("oob mip -> level 0",       1024, 1024, 4, 9, 0, 0,   0,   0, 0, 0,  1024, 1024, 0);
     trial("slice view fail",          1024, 1024, 4, 2, 0, 0,   0,   0, 1, 0,     0,    0, 1);
     fail_reopen_trial();
+    reloc_trial(0);
+    reloc_trial(1);
+    pd_record_trial();
+    fail_begin_flags_trial();
     if (failures) { printf("view-extent: %d failure(s)\n", failures); return 1; }
     printf("view-extent: all trials PASS\n");
     return 0;

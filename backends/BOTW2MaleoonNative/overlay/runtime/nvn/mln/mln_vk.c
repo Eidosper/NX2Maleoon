@@ -898,8 +898,11 @@ static VkImageView vk_tex_fmt_view(MlnVkTex *vt, VkFormat want) {
 // Before this the layer / level was ignored: every such draw went to layer 0 / level 0 (only the last cascade of the
 // shadow map existed -> the black terrain shadows).  The legacy path renders through a 2D view of exactly (lv0, ly0)
 // too (upstream textures.c vk_view, render=true: vk_image_view(2D, fmt, lv0, 1, ly0, 1)).
-static uint32_t g_rtslice_views;
-static VkImageView vk_tex_slice_view(MlnVkTex *vt, uint32_t lv, uint32_t ly, VkFormat fmt) {
+static uint32_t g_rtslice_views, g_rtslice_fail_log;
+// b223 (review3): fallback=0 (render targets / clears) returns VK_NULL_HANDLE when the slice view cannot be created
+// instead of silently handing back the parent view (which would draw the base level/layer at the slice's extent);
+// fallback=1 (sampling binds) keeps the old parent-view fallback (a null descriptor view is not an option there).
+static VkImageView vk_tex_slice_view_ex(MlnVkTex *vt, uint32_t lv, uint32_t ly, VkFormat fmt, int fallback) {
     if (!fmt) fmt = vt->fmt;
     if (lv == 0 && ly == 0 && !vt->is3d && vt->layers <= 1 && vt->levels <= 1 && fmt == vt->fmt) return vt->view;
     if (lv >= vt->levels) lv = 0;
@@ -927,7 +930,12 @@ static VkImageView vk_tex_slice_view(MlnVkTex *vt, uint32_t lv, uint32_t ly, VkF
                                VK_COMPONENT_SWIZZLE_IDENTITY};
     vci.components = (vci.subresourceRange.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT) ? mln_swz_map(t, NULL, 0, &sig) : ide;
     VkImageView v = VK_NULL_HANDLE;
-    if (vkCreateImageView(g_vk.dev, &vci, NULL, &v) != VK_SUCCESS) return vt->view;
+    if (vkCreateImageView(g_vk.dev, &vci, NULL, &v) != VK_SUCCESS) {
+        if (g_rtslice_fail_log++ < 8)
+            LOG("[mln] slice view FAILED fmt=0x%x %ux%u lv=%u ly=%u -> %s\n", t->format, vt->w, vt->h, lv, ly,
+                fallback ? "parent view (sampling)" : "pass/clear refused");
+        return fallback ? vt->view : VK_NULL_HANDLE;
+    }
     if (vt->nslice >= 128) return v;  // (cap; rare)
     if (vt->nslice == vt->cslice) {
         uint32_t nc = vt->cslice ? vt->cslice * 2 : 8;
@@ -942,6 +950,10 @@ static VkImageView vk_tex_slice_view(MlnVkTex *vt, uint32_t lv, uint32_t ly, VkF
     if (g_rtslice_views <= 16)
         LOG("[mln] rt slice view fmt=0x%x %ux%u%s%u lv=%u ly=%u (#%u)\n", t->format, vt->w, vt->h, vt->is3d ? "x" : "L", vt->is3d ? vt->d3 : vt->layers, lv, ly, g_rtslice_views);
     return v;
+}
+// (b223 review3): sampling binds keep the parent-view fallback; render targets / clears use vk_tex_slice_view_ex(..., 0)
+static VkImageView vk_tex_slice_view(MlnVkTex *vt, uint32_t lv, uint32_t ly, VkFormat fmt) {
+    return vk_tex_slice_view_ex(vt, lv, ly, fmt, 1);
 }
 
 // b98: the view for a texture sampled through an array sampler (sampler2DArray / samplerCubeArray).  A texture with
@@ -1128,15 +1140,31 @@ static int vk_tex_upload_now_ex(MlnVkTex *e, int reload) {
         if (pitch < row) pitch = (uint32_t)row;
         uint32_t up_pitch = pitch;
         const uint8_t *src = (const uint8_t *)(uintptr_t)t->storage_addr;
-        if (pitch == row) memcpy(dst, src, (size_t)(layer_bytes * layers));
-        else for (uint32_t y = 0; y < hb; y++) memcpy(dst + (uint64_t)y * row, src + (uint64_t)y * pitch, (size_t)row);
+        // b223 (review3): check the readable guest length BEFORE copying.  Row-pitched span = (hb-1)*pitch + row; when
+        // the storage is shorter, copy only the rows wholly inside storage_size into a zeroed staging buffer and track
+        // exactly that readable span - never read past the end and shrink the tracking range after the fact.
+        uint64_t span = layers == 1 ? mln_linear_track_bytes(row, pitch, hb) : (uint64_t)layer_bytes * layers;
+        uint64_t readable = span;
+        if (t->storage_size && readable > t->storage_size) readable = t->storage_size;
+        uint64_t dst_bytes = (uint64_t)layer_bytes * layers;
+        if (pitch == row) {
+            uint64_t n = readable < dst_bytes ? readable : dst_bytes;
+            if (n < dst_bytes) memset(dst, 0, (size_t)dst_bytes);
+            if (n) memcpy(dst, src, (size_t)n);
+        } else {
+            memset(dst, 0, (size_t)dst_bytes);
+            for (uint32_t y = 0; y < hb; y++) {
+                uint64_t ro = (uint64_t)y * pitch;
+                if (ro >= readable || ro + row > readable) break;
+                memcpy(dst + (uint64_t)y * row, src + ro, (size_t)row);
+            }
+        }
         if (!reload) mln_tex_dump_bin(dst, w, h, t->format, layer_bytes, layers);  // b105: LARECOMP_MLN_TEXDUMP
         e->linear_up = 1;
         e->up_row = (uint32_t)row; e->up_pitch = up_pitch; e->up_hb = hb; e->up_layers = layers;
         e->up_stride = 0;
-        e->upload_bytes = (uint64_t)layer_bytes * layers * d3;
-        e->track_bytes = layers == 1 ? mln_linear_track_bytes(row, pitch, hb) : e->upload_bytes;  // b221 (review2-2)
-        if (t->storage_size && e->track_bytes > t->storage_size) e->track_bytes = t->storage_size;
+        e->upload_bytes = dst_bytes * d3;
+        e->track_bytes = readable;  // b221 span, b223: already bounded by storage_size before the copy
         e->data_hash = mln_fnv(1469598103934665603ull, dst, (size_t)e->upload_bytes);
         {   // page-tracking baseline for the dynamic refresh (b96)
             uint32_t now = 0;
@@ -2019,14 +2047,27 @@ static void vk_begin_render(void *u, const MlnRenderTargets *rt, uint32_t scope_
     // b220 (review2-B): the pass renders at the common extent of the views it is given (legacy exec.c pass_w/pass_h =
     // min over the attachments' level extents), not at the base extent of the first attachment's image.
     uint32_t minw = UINT32_MAX, minh = UINT32_MAX;
-    MlnVkTex *att_tex[MLN_MAX_COLOR_ATTACH], *dtex = NULL;  // b221 (review2-3): for the first-use layout init
+    // b223 (review3 #1): store index+1 (0 = none) instead of MlnVkTex*: the depth lookup (or a later colour slot)
+    // can realloc g_tex inside vk_tex_get, and a pointer saved earlier would then mark layout_ok on the stale table.
+    uint32_t att_tex[MLN_MAX_COLOR_ATTACH], dtex = 0;
     memset(att_tex, 0, sizeof att_tex);
     PassdbgAtt pd_col[MLN_MAX_COLOR_ATTACH], pd_dep;  // (pass debugger: the attachments as passdbg lists them)
     memset(pd_col, 0, sizeof pd_col);
     memset(&pd_dep, 0, sizeof pd_dep);
     int pd_has_dep = 0;
     g_ra_addr0 = 0;
-    if (passdbg_armed()) g_pd_natt = 0;
+    uint32_t att_top = 0;  // b223 (review3 #3): colour slots whose top level/layer is the attachment (gpu_owned after begin)
+    if (passdbg_armed()) {
+        // b223 (review3): a new armed pass starts from an empty record - no stale slot of an earlier multi-attachment
+        // pass (a null colour slot keeps the dump entry NULL) and no stale C0 for a depth-only pass.
+        g_pd_natt = 0;
+        g_pd_img = VK_NULL_HANDLE; g_pd_fmt = VK_FORMAT_UNDEFINED; g_pd_w = g_pd_h = 0; g_pd_lv = g_pd_ly = 0;
+        g_pd_i3_c0 = 0;
+        memset(g_pd_imgs, 0, sizeof g_pd_imgs); memset(g_pd_fmts, 0, sizeof g_pd_fmts);
+        memset(g_pd_ws, 0, sizeof g_pd_ws); memset(g_pd_hs, 0, sizeof g_pd_hs);
+        memset(g_pd_lvs, 0, sizeof g_pd_lvs); memset(g_pd_lys, 0, sizeof g_pd_lys);
+        memset(g_pd_i3, 0, sizeof g_pd_i3);
+    }
     for (uint32_t i = 0; i < nc; i++) {
         fmts[i] = VK_FORMAT_UNDEFINED;
         MlnTexture *mt = rt->color[i];
@@ -2049,7 +2090,7 @@ static void vk_begin_render(void *u, const MlnRenderTargets *rt, uint32_t scope_
             continue;
         }
         fmts[i] = t->fmt;
-        att_tex[i] = t;
+        att_tex[i] = (uint32_t)(t - g_tex) + 1;  // b223: index+1, resolved again below (g_tex may move)
         if (i == 0) g_ra_addr0 = (uint64_t)mt->storage_addr;
         { int tw; if (i == 0 && mt->storage_addr && mln_twatch_hit((uint64_t)mt->storage_addr, &tw)) {
             static uint32_t twrt[8];
@@ -2075,8 +2116,10 @@ static void vk_begin_render(void *u, const MlnRenderTargets *rt, uint32_t scope_
             if ((cvv->setmask & 1) && cvv->level_min >= 0) vlv = (uint32_t)cvv->level_min;
         }
         if (vlv || vly || wfmt != t->fmt || t->layers > 1 || t->levels > 1 || t->is3d) {
-            att_view = vk_tex_slice_view(t, vlv, vly, wfmt);
-            fmts[i] = wfmt;
+            // b223 (review3): strict - a failed slice view leaves this slot unused (fmts UNDEFINED) instead of silently
+            // rendering the parent view (level 0 / layer 0) into this view's extent.
+            att_view = vk_tex_slice_view_ex(t, vlv, vly, wfmt, 0);
+            fmts[i] = att_view ? wfmt : VK_FORMAT_UNDEFINED;
         }
         // b220 (review2-B): the extent of the view drawn through = level elv of the image: max(1, base >> lv).  The
         // slice view clamps an out-of-range level to 0 and an out-of-range layer to 0 (a 3D slice is clamped to its
@@ -2102,7 +2145,7 @@ static void vk_begin_render(void *u, const MlnRenderTargets *rt, uint32_t scope_
         }
         // b199: top-level colour target -> GPU owns it; write back at pass end if eligible
         if (!vlv && !vly) {
-            t->gpu_owned = 1;
+            att_top |= 1u << i;  // b223 (review3 #3): gpu_owned is set only after vk_begin_rendering succeeded
             mln_wb_scope_add_idx((uint32_t)(t - g_tex));
         }
         if (i == 0 && g_rtv_probe < 600 && t->w >= 1900 && rt->color_has_view[0] && rt->color_view[0].setmask) {
@@ -2133,7 +2176,7 @@ static void vk_begin_render(void *u, const MlnRenderTargets *rt, uint32_t scope_
         if (t->has_content) mln_load_check(t, i);  // b208: CPU-edited LOAD target -> probe / re-upload (legacy upload_for_load)
         ca[i].loadOp = t->has_content ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
         ca[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-        t->has_content = 1;
+        // b223 (review3 #3): has_content is set after the pass really began (see below) - a failed begin writes nothing.
     }
     VkRenderingAttachmentInfo da, sa;
     memset(&da, 0, sizeof da);
@@ -2145,8 +2188,8 @@ static void vk_begin_render(void *u, const MlnRenderTargets *rt, uint32_t scope_
         MlnVkTex *t = vk_tex_get(rt->depth);
         if (!t) { MISS(MS_BR_NODEPTH); }
         else {
-            dtex = t;
-            t->gpu_owned = 1;
+            dtex = (uint32_t)(t - g_tex) + 1;  // b223: index+1, resolved after every vk_tex_get of this begin
+            // (b223 review3 #3: gpu_owned / has_content are set after vk_begin_rendering succeeded, below)
             // b152: a depth view that selects a layer (shadow-map cascades in a 3-array) / level draws into that slice
             uint32_t dlv = 0, dly = 0;
             if (rt->depth_has_view) {
@@ -2160,7 +2203,11 @@ static void vk_begin_render(void *u, const MlnRenderTargets *rt, uint32_t scope_
             VkRenderingAttachmentInfo a;
             memset(&a, 0, sizeof a);
             a.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
-            a.imageView = (dlv || dly || t->layers > 1 || t->levels > 1 || t->is3d) ? vk_tex_slice_view(t, dlv, dly, t->fmt) : t->view;
+            // b223 (review3): strict slice view - on failure the depth attachment is dropped (no parent-view fallback)
+            a.imageView = (dlv || dly || t->layers > 1 || t->levels > 1 || t->is3d)
+                              ? vk_tex_slice_view_ex(t, dlv, dly, t->fmt, 0)
+                              : t->view;
+            if (!a.imageView) MISS(MS_BR_NODEPTH);
             if (a.imageView) {
                 if (dew < minw) minw = dew;
                 if (deh < minh) minh = deh;
@@ -2180,9 +2227,10 @@ static void vk_begin_render(void *u, const MlnRenderTargets *rt, uint32_t scope_
             a.clearValue.depthStencil.stencil = 0;
             VkImageAspectFlags asp = tex_aspect(rt->depth);
             g_ra_depth_asp = asp;
+            if (a.imageView && asp) {
             if (asp & VK_IMAGE_ASPECT_DEPTH_BIT) { da = a; has_d = true; dsf = t->fmt; }
             if (asp & VK_IMAGE_ASPECT_STENCIL_BIT) { sa = a; has_s = true; ssf = t->fmt; }
-            t->has_content = 1;
+            }
         }
     }
     uint32_t rw = minw == UINT32_MAX ? 0 : minw, rh = minh == UINT32_MAX ? 0 : minh;  // (b220: common extent)
@@ -2247,16 +2295,18 @@ static void vk_begin_render(void *u, const MlnRenderTargets *rt, uint32_t scope_
     // before the pass (the classic path declares initialLayout GENERAL; depth images never upload, so nothing did it).
     {
         VkCommandBuffer cb0 = vk_cmd();
+        // b223 (review3 #1): no vk_tex_get runs below - g_tex is final here, so resolve the saved indices now.
         for (uint32_t i = 0; i < nc && i < MLN_MAX_COLOR_ATTACH; i++) {
-            MlnVkTex *t = att_tex[i];
+            MlnVkTex *t = (att_tex[i] && att_tex[i] <= g_ntex) ? &g_tex[att_tex[i] - 1] : NULL;
             if (t && !t->layout_ok && ca[i].imageView) {
                 vk_image_init_layout(cb0, t->img, VK_IMAGE_ASPECT_COLOR_BIT);
                 t->layout_ok = 1;
             }
         }
-        if (dtex && !dtex->layout_ok && (has_d || has_s) && g_ra_depth_asp) {
-            vk_image_init_layout(cb0, dtex->img, g_ra_depth_asp);
-            dtex->layout_ok = 1;
+        MlnVkTex *dt = (dtex && dtex <= g_ntex) ? &g_tex[dtex - 1] : NULL;
+        if (dt && !dt->layout_ok && (has_d || has_s) && g_ra_depth_asp) {
+            vk_image_init_layout(cb0, dt->img, g_ra_depth_asp);
+            dt->layout_ok = 1;
         }
     }
     if (!vk_begin_rendering(vk_cmd(), &ri, fmts, dsf != VK_FORMAT_UNDEFINED ? dsf : ssf, VK_SAMPLE_COUNT_1_BIT)) {
@@ -2264,6 +2314,22 @@ static void vk_begin_render(void *u, const MlnRenderTargets *rt, uint32_t scope_
         return;
     }
     g_rb_valid = 1;
+    // b223 (review3 #3): the pass really began - only now record the attachments as written (has_content) / GPU-owned.
+    // A failed begin above leaves both flags alone: nothing was written, so a retry still clears an invalid image and a
+    // previously valid one still loads.  Layout tracking (layout_ok) is independent: the init transition did happen.
+    for (uint32_t i = 0; i < nc && i < MLN_MAX_COLOR_ATTACH; i++) {
+        MlnVkTex *t = (att_tex[i] && att_tex[i] <= g_ntex) ? &g_tex[att_tex[i] - 1] : NULL;
+        if (!t || !ca[i].imageView || fmts[i] == VK_FORMAT_UNDEFINED) continue;
+        t->has_content = 1;
+        if (att_top & (1u << i)) t->gpu_owned = 1;
+    }
+    {
+        MlnVkTex *dt = (dtex && dtex <= g_ntex) ? &g_tex[dtex - 1] : NULL;
+        if (dt && (has_d || has_s) && g_ra_depth_asp && (da.imageView || sa.imageView)) {
+            dt->has_content = 1;
+            dt->gpu_owned = 1;
+        }
+    }
     passdbg_pass_begin((int)nc, pd_col, pd_has_dep ? &pd_dep : NULL);  // (pass debugger: no-op unless armed)
     g_pd_id = passdbg_cur_id();  // (b94: armed frame only; -1 otherwise)
     VDBG("begin_render ok\n");
@@ -2388,7 +2454,10 @@ static void vk_clear_texture(void *u, MlnTexture *t, const MlnTextureView *v, bo
     VkRenderingAttachmentInfo ca;
     memset(&ca, 0, sizeof ca);
     ca.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
-    ca.imageView = (clv || cly || vt->layers > 1 || vt->levels > 1 || vt->is3d) ? vk_tex_slice_view(vt, clv, cly, vt->fmt) : vt->view;
+    ca.imageView = (clv || cly || vt->layers > 1 || vt->levels > 1 || vt->is3d)
+                       ? vk_tex_slice_view_ex(vt, clv, cly, vt->fmt, 0)  // b223 (review3): strict - no parent fallback
+                       : vt->view;
+    if (!ca.imageView) { MISS(MS_CLRTEX); return; }
     ca.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
     ca.loadOp = vt->has_content ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
     ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
@@ -4580,7 +4649,13 @@ static void mln_pass_img_dump_one(int id, VkImage img, VkFormat fmt, uint32_t w,
     // target (33 MB) exceed the 32 MB dump cap and silently skip the dump.
     uint32_t esz = f16 ? 8u : f32 ? (fmt == VK_FORMAT_R32_SFLOAT ? 4u : 16u) : 4u;
     VkDeviceSize bytes = (VkDeviceSize)w * h * esz;
-    if (bytes > (32ull << 20)) return;
+    if (bytes > (32ull << 20)) {
+        static uint32_t big_log;  // b223 (review3): say why a pass image was skipped instead of returning silently
+        if (big_log++ < 8)
+            LOG("[mln] passpng p%03d: %ux%u fmt=%d needs %llu bytes > 32 MiB cap - skipped\n", id, w, h, (int)fmt,
+                (unsigned long long)bytes);
+        return;
+    }
     if (!g_pd_buf || g_pd_buf_size < bytes) {
         if (g_pd_buf) { vmaDestroyBuffer(g_vk.vma, g_pd_buf, g_pd_alloc); g_pd_buf = VK_NULL_HANDLE; g_pd_alloc = NULL; }
         VkBufferCreateInfo bci;
@@ -4647,6 +4722,7 @@ static void mln_pass_img_dump_one(int id, VkImage img, VkFormat fmt, uint32_t w,
                 uint16_t hv = s16[i * 4 + c];
                 uint32_t e = (uint32_t)(hv >> 10) & 31u, m = (uint32_t)hv & 1023u;
                 float v = (e == 0) ? (float)m * (1.0f / 16777216.0f) : (e == 31 ? 0.0f : pd_ldexp(1.0f + (float)m / 1024.0f, (int)e - 15));
+                if (hv & 0x8000u) v = -v;  // b223 (review3): sign bit (0xb800 and 0x3800 are no longer the same preview)
                 rgba[i * 4 + c] = pd_f2b(v);
             }
         }
