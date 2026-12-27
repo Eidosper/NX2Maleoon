@@ -55,7 +55,10 @@ typedef struct {
     VkImage img; VkImageView view; VkFormat fmt;
     unsigned w, h, levels, layers, is3d, gpu_owned, has_content, wgen, layout_ok;
     unsigned long long data_hash;
+    unsigned upl_state, upl_levels, upl_layers;  /* b222 (review2-2 #1) */
 } MlnVkTex;
+static unsigned long long g_upl_partial_miss;
+static unsigned g_upl_partial_log;
 
 static MlnVkTex g_tex[4];
 static MlnTexture tex[4];
@@ -65,6 +68,7 @@ static int active, begins, ends, errors, loadok, lookups, slice_fail, slice_call
 
 static MlnVkTex *vk_tex_get(MlnTexture *t) { lookups++; return g_tex + (t - tex); }
 static unsigned initcalls, initimgs[8];
+static int wbq_calls, wbrst_calls, fail_next_begin;
 static void vk_image_init_layout(VkCommandBuffer cb, VkImage img, VkImageAspectFlags asp) {
     (void)cb; (void)asp;
     if (initcalls < 8) initimgs[initcalls] = img;
@@ -81,6 +85,7 @@ static void vk_end_rendering(VkCommandBuffer cb) { (void)cb; if (!active) errors
 static int vk_begin_rendering(VkCommandBuffer cb, const VkRenderingInfo *r, const VkFormat *fs, VkFormat ds,
                               VkSampleCountFlagBits samples) {
     (void)cb; (void)fs; (void)ds; (void)samples;
+    if (fail_next_begin) { fail_next_begin = 0; return 0; }
     if (active) errors++;
     active = 1;
     if (begins++ == 0) { initw = r->renderArea.extent.width; inith = r->renderArea.extent.height; }
@@ -95,14 +100,20 @@ static int vk_begin_rendering(VkCommandBuffer cb, const VkRenderingInfo *r, cons
 }
 #undef LOG
 #define LOG(...) ((void)0)
+/* b222 (review2-2 #1): same values as mln_vk.c's upload state defines */
+#define MLN_UPL_NEVER 0
+#define MLN_UPL_FULL 1
+#define MLN_UPL_PARTIAL 2
+#define MLN_UPL_TEMPORARY 3
+#define MLN_UPL_UNSUPPORTED 4
 #define MISS(x) (errors++)
 #define vk_on() 1
 #define have_device() 1
 #define vk_rendering_active() active
 #define vk_cmd() VK_NULL_HANDLE
 #define vk_full_barrier(...) ((void)0)
-#define mln_wb_queue_scope(...) ((void)0)
-#define mln_wb_scope_reset() ((void)0)
+static void mln_wb_queue_scope(VkCommandBuffer cb) { (void)cb; wbq_calls++; }
+static void mln_wb_scope_reset(void) { wbrst_calls++; }
 #define VDBG(...) ((void)0)
 #define vk_tex_flush_pending() ((void)0)
 #define prt_probe(...) ((void)0)
@@ -217,6 +228,36 @@ static void trial(const char *name, unsigned c0w, unsigned c0h, unsigned c0lv, i
     free(st);
 }
 
+/* b222 (review2-2 #1): a failed pass-break re-begin closes the half pass out: write-back scope queued + reset */
+static void fail_reopen_trial(void) {
+    MlnRenderTargets rt;
+    memset(&rt, 0, sizeof rt);
+    memset(g_tex, 0, sizeof g_tex);
+    memset(tex, 0, sizeof tex);
+    for (int i = 0; i < 4; i++) {
+        g_tex[i].view = (VkImageView)(uintptr_t)(i + 1);
+        g_tex[i].img = (VkImage)(uintptr_t)(0x1000 + i);
+        g_tex[i].fmt = VK_FORMAT_R8G8B8A8_UNORM;
+        g_tex[i].w = g_tex[i].h = 1024; g_tex[i].levels = 1; g_tex[i].layers = 1;
+        g_tex[i].has_content = 1;
+    }
+    MlnLowerState *st = (MlnLowerState *)calloc(1, sizeof *st);
+    active = begins = ends = errors = loadok = lookups = slice_fail = slice_calls = 0;
+    initcalls = 0; wbq_calls = wbrst_calls = 0; fail_next_begin = 0;
+    rt.color_count = 1; rt.color[0] = &tex[0];
+    vk_begin_render(NULL, &rt, 1);
+    check(begins == 1 && active == 1, "reopen fail", "begin ok", (unsigned)begins, 1);
+    int r0 = wbrst_calls, q0 = wbq_calls;
+    fail_next_begin = 1;
+    st->tex[1][0].valid = 1; st->tex[1][0].texture = &tex[3];
+    vk_pass_break_for_upload(st);
+    check(q0 == 0 && wbq_calls == 1, "reopen fail", "wb scope queued on failed re-begin", (unsigned)wbq_calls, 1);
+    check(wbrst_calls == r0 + 1, "reopen fail", "wb scope reset on failed re-begin", (unsigned)wbrst_calls, r0 + 1);
+    check(active == 0 && ends == 1 && begins == 1, "reopen fail", "rendering closed", (unsigned)ends, 1);
+    vk_end_rendering(NULL);  /* no-op when inactive */
+    free(st);
+}
+
 static void span_trials(void) {
     check(mln_linear_track_bytes(1024, 2048, 4) == 7168, "span 1024/2048x4", "span", (unsigned)mln_linear_track_bytes(1024, 2048, 4), 7168);
     check(mln_linear_track_bytes(1024, 1024, 4) == 4096, "span 1024/1024x4", "span", (unsigned)mln_linear_track_bytes(1024, 1024, 4), 4096);
@@ -239,6 +280,7 @@ int main(void) {
     trial("null tail slot",           1024, 1024, 4, 0, 0, 0,   0,   1, 0, 0,  1024, 1024, 0);
     trial("oob mip -> level 0",       1024, 1024, 4, 9, 0, 0,   0,   0, 0, 0,  1024, 1024, 0);
     trial("slice view fail",          1024, 1024, 4, 2, 0, 0,   0,   0, 1, 0,     0,    0, 1);
+    fail_reopen_trial();
     if (failures) { printf("view-extent: %d failure(s)\n", failures); return 1; }
     printf("view-extent: all trials PASS\n");
     return 0;

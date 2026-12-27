@@ -522,6 +522,12 @@ typedef struct MlnVkTex {
     // UNDEFINED -> GENERAL transition before the pass declares initialLayout GENERAL.
     uint8_t layout_ok;
     uint8_t upload_tried, upload_pending;
+    // b222 (review2-2 #1): the upload outcome is its own state - `upload_tried` only says an attempt was made.  The
+    // five states (see MLN_UPL_*): never attempted / full / partial (tail levels or layers missing) / temporary failure
+    // (retry-limited) / unsupported (never retried).  Only TEMPORARY is ever retried, and never over GPU-written
+    // content.  upl_levels/upl_layers = how many levels/layers the last full or partial upload actually copied.
+    uint8_t upl_state, upl_retry;
+    uint16_t upl_levels, upl_layers;
     // b76: NVN texture component swizzle (legacy textures.c vk_view): the view carries it as a VkComponentMapping.
     uint32_t swz_sig;       // signature of the mapping vt->view has (0 = identity)
     VkImageView alt[4];     // views of the same image under a bound-view swizzle (setmask & 8)
@@ -685,12 +691,33 @@ static void mln_bc_decode(VkFormat bc, const uint8_t *blocks, uint32_t wb, uint3
         }
 }
 
+// b222 (review2-2 #1): five upload states (MlnVkTex.upl_state).  `upload_tried` stays "an attempt happened".
+#define MLN_UPL_NEVER 0        // never attempted (no storage yet / deferred)
+#define MLN_UPL_FULL 1         // every level and layer is in the image
+#define MLN_UPL_PARTIAL 2      // some levels or layers copied (legacy partial-layer / level-0-only linear paths)
+#define MLN_UPL_TEMPORARY 3    // transient failure (transient/malloc alloc): retried while retries remain
+#define MLN_UPL_UNSUPPORTED 4  // format/size/layout not uploadable: never retried
+#define MLN_UPL_MAX_RETRY 2    // extra attempts after the first transient failure
+static uint64_t g_upl_partial_miss;  // views asking for a level/layer a partial upload does not cover (b222)
+static uint32_t g_upl_partial_log;
+
+// b222: does this texture still want an upload attempt?  Never tried -> yes.  Temporary failure -> yes while retries
+// remain and the image holds nothing the GPU wrote (a retry must never overwrite rendered content - gpu_owned /
+// has_content).  Full / partial / unsupported -> no: the state, not upload_tried, decides usability.
+static int mln_tex_needs_upload(const MlnVkTex *e) {
+    if (e->upl_state == MLN_UPL_NEVER) return 1;
+    if (e->upl_state != MLN_UPL_TEMPORARY) return 0;
+    if (e->upl_retry >= MLN_UPL_MAX_RETRY) return 0;
+    if (e->gpu_owned || e->has_content) return 0;
+    return 1;
+}
+
 static MlnVkTex *vk_tex_get(MlnTexture *t) {
     if (!t || !have_device() || t->width <= 0 || t->height <= 0) return NULL;
     for (uint32_t i = 0; i < g_ntex; i++)
         if (g_tex[i].src == t) {
             MlnVkTex *e = &g_tex[i];
-            if (!e->upload_tried && !e->upload_pending && t->storage_addr && !e->depth) {
+            if (!e->upload_pending && t->storage_addr && !e->depth && mln_tex_needs_upload(e)) {
                 if (vk_rendering_active()) e->upload_pending = 1;  // deferred: copies are not allowed inside a pass
                 else vk_tex_upload(e);
             }
@@ -1048,16 +1075,28 @@ static inline uint64_t mln_linear_track_bytes(uint64_t row, uint64_t pitch, uint
 // (the length every vk_pages_changed query on this texture watches; hash/data_hash keep using upload_bytes)
 static inline uint64_t mln_track_len(const MlnVkTex *e) { return e->track_bytes ? e->track_bytes : e->upload_bytes; }
 
+// b222 (review2-2 #1): record an upload outcome on the texture and return it.  A reload (CPU-edited GPU-owned target
+// re-upload) that fails leaves the previous state alone - the image still holds what the GPU wrote.
+static int mln_upl_result(MlnVkTex *e, int reload, int state, uint32_t lv, uint32_t ly) {
+    if (state == MLN_UPL_NEVER) return state;
+    if (reload && state != MLN_UPL_FULL && state != MLN_UPL_PARTIAL) return state;
+    e->upl_state = (uint8_t)state;
+    e->upl_levels = (uint16_t)(lv > 0xFFFFu ? 0xFFFFu : lv);
+    e->upl_layers = (uint16_t)(ly > 0xFFFFu ? 0xFFFFu : ly);
+    return state;
+}
+
 // b208: reload=1 is the "CPU wrote this GPU-owned target again" re-upload (legacy upload_for_load): the image already
 // lives in GENERAL and is in use by earlier recorded draws, so no UNDEFINED->GENERAL layout op (that would discard and
 // is a WAR hazard) - an all-commands barrier in program order instead, then the copies (same buffers/paths).
-static void vk_tex_upload_now_ex(MlnVkTex *e, int reload) {
+// b222 (review2-2 #1): returns the upload state (MLN_UPL_*), see mln_upl_result.
+static int vk_tex_upload_now_ex(MlnVkTex *e, int reload) {
     MlnTexture *t = e->src;
-    if (e->depth || !t->storage_addr || !t->storage_size) return;
+    if (e->depth || !t->storage_addr || !t->storage_size) return mln_upl_result(e, reload, MLN_UPL_NEVER, 0, 0);
     const FormatInfo *fi = nvn_format_info(t->format);
-    if (!fi || !fi->bpb) { g_tex_skip_fmt++; return; }
+    if (!fi || !fi->bpb) { g_tex_skip_fmt++; return mln_upl_result(e, reload, MLN_UPL_UNSUPPORTED, 0, 0); }
     uint32_t w = e->w, h = e->h, bpb = fi->bpb;
-    if (t->format == 0x19 || t->format == 0x98) { g_tex_skip_fmt++; return; }  // 3-byte texels expanded to 4 in vk_format
+    if (t->format == 0x19 || t->format == 0x98) { g_tex_skip_fmt++; return mln_upl_result(e, reload, MLN_UPL_UNSUPPORTED, 0, 0); }  // 3-byte texels expanded to 4 in vk_format
     // b72: block-compressed textures (BC1-7 / ASTC) are uploaded compressed, as the legacy textures.c path does on
     // OHOS (the device samples BC natively; before this the image stayed undefined: title background and the menu
     // font textures - BC1/BC4 - sampled garbage). The texel block is fi->bw x fi->bh with fi->bpb bytes; the tegra
@@ -1067,13 +1106,13 @@ static void vk_tex_upload_now_ex(MlnVkTex *e, int reload) {
     uint32_t layers = e->layers ? e->layers : 1;
     uint32_t levels = e->levels ? e->levels : 1;
     uint32_t d3 = e->d3 ? e->d3 : 1;
-    if (layers > 1 && (((t->flags & 0x50) != 0) || t->target == 10)) { g_tex_skip_fmt++; return; }  // linear arrays: not handled
+    if (layers > 1 && (((t->flags & 0x50) != 0) || t->target == 10)) { g_tex_skip_fmt++; return mln_upl_result(e, reload, MLN_UPL_UNSUPPORTED, 0, 0); }  // linear arrays: not handled
     uint64_t row = (uint64_t)wb * bpb;
     uint64_t layer_bytes = row * hb;
     if (layer_bytes * layers * d3 > (256ull << 20)) {
         g_tex_skip_size++;  // b150 probe
         if (g_texskip_log < 32) { g_texskip_log++; LOG("[mln] texskip-big fmt=0x%x %dx%u bpb=%u layers=%u levels=%u flags=%x target=%u bytes=%llu\n", t->format, w, h, bpb, layers, levels, t->flags, t->target, (unsigned long long)(layer_bytes * layers)); }
-        return;
+        return mln_upl_result(e, reload, MLN_UPL_UNSUPPORTED, 0, 0);
     }
     VkCommandBuffer cb = vk_cmd();
     // b148: flag 0x40 too - BOTW's terrain height tiles (256x256 R16, rows packed at their width; the stride field does
@@ -1083,7 +1122,7 @@ static void vk_tex_upload_now_ex(MlnVkTex *e, int reload) {
          linear, t->stride);
     if (linear && !e->is3d) {  // CPU-written rows (flag 0x10, target 10): level 0 only, as before
         VkSpan st = vk_transient(layer_bytes * layers, 256);
-        if (!st.buf || !st.ptr) { g_tex_upload_fail++; return; }
+        if (!st.buf || !st.ptr) { g_tex_upload_fail++; return mln_upl_result(e, reload, MLN_UPL_TEMPORARY, 0, 0); }
         uint8_t *dst = (uint8_t *)st.ptr;
         uint32_t pitch = ((t->flags & 0x10) && t->stride) ? t->stride : (uint32_t)row;
         if (pitch < row) pitch = (uint32_t)row;
@@ -1119,7 +1158,8 @@ static void vk_tex_upload_now_ex(MlnVkTex *e, int reload) {
         e->has_content = 1;
         g_tex_uploads++;
         { int tw; if (mln_twatch_hit(t->storage_addr, &tw)) LOG("[mln] twatch up%d lin=1 %ux%u fmt=%x flags=%x bytes=%llu hash=%016llx wgen=%u reload=%d\n", tw, w, h, t->format, t->flags, (unsigned long long)e->upload_bytes, (unsigned long long)e->data_hash, e->wgen, reload); }
-        return;
+        // b222: the linear path copies level 0 only; with levels > 1 the tail levels stay undefined -> partial.
+        return mln_upl_result(e, reload, levels <= 1 ? MLN_UPL_FULL : MLN_UPL_PARTIAL, 1, layers);
     }
     TexLayout tl;
     memset(&tl, 0, sizeof tl);
@@ -1132,7 +1172,7 @@ static void vk_tex_upload_now_ex(MlnVkTex *e, int reload) {
     if (!lsize) {
         g_tex_skip_size++;  // b150 probe
         if (g_texskip_log < 32) { g_texskip_log++; LOG("[mln] texskip-lsize0 fmt=0x%x %dx%u layers=%u levels=%u flags=%x target=%u storage=%llu\n", t->format, w, h, layers, levels, t->flags, t->target, (unsigned long long)t->storage_size); }
-        return;
+        return mln_upl_result(e, reload, MLN_UPL_UNSUPPORTED, 0, 0);
     }
     uint32_t use_layers = layers;
     if ((uint64_t)use_layers * lsize > t->storage_size) {
@@ -1140,7 +1180,7 @@ static void vk_tex_upload_now_ex(MlnVkTex *e, int reload) {
         if (!use_layers) {
             g_tex_skip_size++;  // b150 probe
             if (g_texskip_log < 32) { g_texskip_log++; LOG("[mln] texskip-layers0 fmt=0x%x %dx%u layers=%u levels=%u flags=%x target=%u storage=%llu lsize=%llu\n", t->format, w, h, layers, levels, t->flags, t->target, (unsigned long long)t->storage_size, (unsigned long long)lsize); }
-            return;
+            return mln_upl_result(e, reload, MLN_UPL_UNSUPPORTED, 0, 0);
         }
         if (g_texskip_log < 32) { g_texskip_log++; LOG("[mln] texskip-partial fmt=0x%x %dx%u layers=%u use_layers=%u levels=%u flags=%x target=%u storage=%llu lsize=%llu\n", t->format, w, h, layers, use_layers, levels, t->flags, t->target, (unsigned long long)t->storage_size, (unsigned long long)lsize); }
     }
@@ -1163,14 +1203,19 @@ static void vk_tex_upload_now_ex(MlnVkTex *e, int reload) {
         // b153: a 3D level is ll.d slices deep, tegra-tiled in depth blocks (block_depth_log2); deswizzled + copied
         // as one depth range (vkCmdCopyBufferToImage imageExtent.depth).  2D: lvd = 1.
         uint32_t lvd = e->is3d ? (ll.d ? ll.d : 1) : 1;
-        if (!ll.wb || !ll.hb || !lbytes || ll.offset >= lsize || lbytes * lvd > lsize - ll.offset) break;
-        if (e->bc_bpp && lvd > 1) break;  // (BC 3D: not handled)
+        if (!ll.wb || !ll.hb || !lbytes || ll.offset >= lsize || lbytes * lvd > lsize - ll.offset) {
+            // b222: level 0 does not fit the guest storage -> nothing is copyable (unsupported, not a retryable failure);
+            // a later level breaking leaves the earlier ones copied -> partial.
+            if (lv == 0) return mln_upl_result(e, reload, MLN_UPL_UNSUPPORTED, 0, 0);
+            break;
+        }
+        if (e->bc_bpp && lvd > 1) { if (lv == 0) return mln_upl_result(e, reload, MLN_UPL_UNSUPPORTED, 0, 0); break; }  // (BC 3D: not handled)
         uint32_t dw = ll.wb * 4, dh = ll.hb * 4;
         uint64_t plain_layer = e->bc_bpp ? (uint64_t)dw * dh * e->bc_bpp : lbytes;  // one slice
         VkSpan st = vk_transient(plain_layer * lvd * use_layers, 256);
-        if (!st.buf || !st.ptr) { g_tex_upload_fail++; return; }
+        if (!st.buf || !st.ptr) { g_tex_upload_fail++; return mln_upl_result(e, reload, MLN_UPL_TEMPORARY, 0, 0); }
         uint8_t *blocks = e->bc_bpp ? (uint8_t *)malloc((size_t)lbytes) : NULL;
-        if (e->bc_bpp && !blocks) { g_tex_upload_fail++; return; }
+        if (e->bc_bpp && !blocks) { g_tex_upload_fail++; return mln_upl_result(e, reload, MLN_UPL_TEMPORARY, 0, 0); }
         for (uint32_t l = 0; l < use_layers; l++) {
             const uint8_t *src = (const uint8_t *)(uintptr_t)t->storage_addr + (uint64_t)l * lsize + ll.offset;
             if (!blocks) {
@@ -1216,15 +1261,21 @@ static void vk_tex_upload_now_ex(MlnVkTex *e, int reload) {
             LOG("[mln] tex upload fmt=#%x %ux%u levels=%u/%u layers=%u/%u bc=%u\n", t->format, w, h, lv_done, levels,
                 use_layers, layers, e->bc_bpp);
     }
+    // b222: fewer levels or layers than the image has = partial usability (no retry; the copied part is kept).
+    return mln_upl_result(e, reload, (lv_done >= levels && use_layers >= layers) ? MLN_UPL_FULL : MLN_UPL_PARTIAL,
+                          lv_done, use_layers);
 }
 
-static void vk_tex_upload_now(MlnVkTex *e) { vk_tex_upload_now_ex(e, 0); }
+static void vk_tex_upload_now(MlnVkTex *e) { (void)vk_tex_upload_now_ex(e, 0); }
 
+// b222 (review2-2 #1): the upload entry.  upload_pending is always cleared here; the attempt happens only when the
+// state machine says so (never tried, or a transient failure with retries left over a not-GPU-written image).
 static void vk_tex_upload(MlnVkTex *e) {
-    if (e->upload_tried) return;
-    e->upload_tried = 1;
     e->upload_pending = 0;
-    vk_tex_upload_now(e);
+    if (!mln_tex_needs_upload(e)) return;
+    if (e->upl_state == MLN_UPL_TEMPORARY) e->upl_retry++;
+    e->upload_tried = 1;
+    (void)vk_tex_upload_now_ex(e, 0);
 }
 
 // b96: dynamic (CPU-written) texture refresh.  Legacy re-checks linear (flag 0x10) textures every frame and re-uploads
@@ -1256,7 +1307,8 @@ static void vk_tex_refresh_dyn(void) {
                 static uint64_t th[8]; static uint32_t twg[8], tbits[8]; static int tinit[8], tcnt[8];
                 uint32_t bits = (e->depth ? 1u : 0u) | (e->upload_tried ? 2u : 0u) | (e->has_content ? 4u : 0u) |
                                 (e->upload_bytes ? 8u : 0u) | (e->gpu_owned ? 16u : 0u) | (e->is3d ? 32u : 0u) |
-                                (e->linear_up ? 64u : 0u) | (e->wgen ? 128u : 0u) | (dynall ? 256u : 0u) | (off ? 512u : 0u);
+                                (e->linear_up ? 64u : 0u) | (e->wgen ? 128u : 0u) | (dynall ? 256u : 0u) | (off ? 512u : 0u) |
+                                ((uint32_t)e->upl_state << 10);  // b222: 0 never / 1 full / 2 partial / 3 temporary / 4 unsupported
                 uint32_t wg = e->wgen ? e->wgen : 0;
                 if (!tinit[tw] || th[tw] != e->data_hash || twg[tw] != wg || tbits[tw] != bits) {
                     tinit[tw] = 1; th[tw] = e->data_hash; twg[tw] = wg; tbits[tw] = bits;
@@ -1269,6 +1321,7 @@ static void vk_tex_refresh_dyn(void) {
             }
         }
         if (!t || e->depth || !e->upload_tried || !e->has_content || !e->upload_bytes || !t->storage_addr) continue;
+        if (e->upl_state != MLN_UPL_FULL && e->upl_state != MLN_UPL_PARTIAL) continue;  // b222: only usable uploads refresh
         // b199: legacy behaviour (textures.c upload_texture_impl): every CPU-writable texture is re-checked, not only
         // the linear flag 0x50 ones - BOTW rewrites non-linear tiled textures on the CPU too (terrain height tiles
         // use the linear 0x40 path already; other dynamic ones did not refresh before).  A texture MLN rendered
@@ -1335,8 +1388,11 @@ static void vk_tex_refresh_dyn(void) {
 static void vk_tex_flush_pending(void) {
     if (vk_rendering_active()) return;
     VDBG("tex_flush enter ntex=%u\n", g_ntex);
-    for (uint32_t i = 0; i < g_ntex; i++)
-        if (g_tex[i].upload_pending && !g_tex[i].upload_tried) vk_tex_upload(&g_tex[i]);
+    for (uint32_t i = 0; i < g_ntex; i++) {
+        if (!g_tex[i].upload_pending) continue;
+        if (mln_tex_needs_upload(&g_tex[i])) vk_tex_upload(&g_tex[i]);  // b222: retries a TEMPORARY failure too
+        else g_tex[i].upload_pending = 0;
+    }
     VDBG("tex_flush ok\n");
 }
 
@@ -1350,6 +1406,8 @@ static VkRenderingAttachmentInfo g_rb_ca[MLN_MAX_COLOR_ATTACH], g_rb_da, g_rb_sa
 static VkFormat g_rb_fmts[MLN_MAX_COLOR_ATTACH], g_rb_dsf, g_rb_ssf;
 static uint32_t g_rb_nc;
 static int g_rb_has_d, g_rb_has_s, g_rb_valid, g_rb_breaks;
+static void mln_wb_queue_scope(VkCommandBuffer cb);  // b222 (review2-2 #1): used on a failed pass-break re-begin
+static void mln_wb_scope_reset(void);
 static void vk_pass_break_for_upload(const MlnLowerState *st) {
     if (!g_rb_valid || !vk_rendering_active()) return;
     VkCommandBuffer cb = vk_cmd();
@@ -1372,6 +1430,13 @@ static void vk_pass_break_for_upload(const MlnLowerState *st) {
                             VK_SAMPLE_COUNT_1_BIT)) {
         LOG("[mln] pass-break: re-begin failed %ux%u nc=%u dsf=%x\n", g_rb_ri.renderArea.extent.width,
             g_rb_ri.renderArea.extent.height, g_rb_nc, (unsigned)g_rb_dsf);
+        // b222 (review2-2 #1): the pass was closed for the upload break and cannot be reopened.  The half pass that
+        // did render must still be closed out: queue the write-back scope it recorded (the copies see its writes after
+        // a full barrier) and reset the scope, so the next begin_render starts clean instead of silently dropping the
+        // recorded targets.  vk_rendering_active() is false now, so every draw until then hits the MS_DRAW_NOREND guard.
+        vk_full_barrier(cb);
+        mln_wb_queue_scope(cb);
+        mln_wb_scope_reset();
         return;
     }
     g_rb_valid = 1;
@@ -2020,6 +2085,17 @@ static void vk_begin_render(void *u, const MlnRenderTargets *rt, uint32_t scope_
         uint32_t ely = vly;
         if (!t->is3d && ely >= t->layers) ely = 0;
         uint32_t ew = mln_level_extent(t->w, elv), eh = mln_level_extent(t->h, elv);
+        // b222 (review2-2 #1): a PARTIAL upload (fewer levels or layers than the image has) must cover the view's level
+        // and layer - report the gap instead of silently drawing through undefined texels.
+        if (t->upl_state == MLN_UPL_PARTIAL && (elv >= t->upl_levels || (!t->is3d && ely >= t->upl_layers))) {
+            g_upl_partial_miss++;
+            if (g_upl_partial_log < 16) {
+                g_upl_partial_log++;
+                LOG("[mln] upl-partial miss: lv=%u/%u ly=%u/%u %ux%u fmt=%#x flags=%#x miss=%llu\n", elv,
+                    (unsigned)t->upl_levels, ely, (unsigned)t->upl_layers, t->w, t->h, mt->format, mt->flags,
+                    (unsigned long long)g_upl_partial_miss);
+            }
+        }
         if (att_view && fmts[i] != VK_FORMAT_UNDEFINED) {
             if (ew < minw) minw = ew;
             if (eh < minh) minh = eh;
@@ -3335,7 +3411,7 @@ static void vk_draw(void *u, const MlnLowerDraw *d, const MlnLowerState *st) {
                 if (vf2 == VK_FORMAT_UNDEFINED || vf_is_depth(vf2)) continue;
                 MlnVkTex *vt2 = NULL;
                 for (uint32_t i2 = 0; i2 < g_ntex; i2++) if (g_tex[i2].src == tx2) { vt2 = &g_tex[i2]; break; }
-                if (vt2 && vt2->upload_tried) continue;
+                if (vt2 && !mln_tex_needs_upload(vt2)) continue;  // b222: also retries a TEMPORARY upload failure
                 need = 1; break;
             }
         if (need) vk_pass_break_for_upload(st);
@@ -4500,7 +4576,9 @@ static void mln_pass_img_dump_one(int id, VkImage img, VkFormat fmt, uint32_t w,
         LOG("[mln] passpng p%03d: vkfmt %d %ux%u not dumped\n", id, (int)fmt, w, h);
         return;
     }
-    uint32_t esz = f16 ? 8 : f32 ? 16 : 4;
+    // b222: R32_SFLOAT is 4 bytes per texel (esz 16 is only right for RGBA32F); the old 16 made a 1080p R32_SFLOAT
+    // target (33 MB) exceed the 32 MB dump cap and silently skip the dump.
+    uint32_t esz = f16 ? 8u : f32 ? (fmt == VK_FORMAT_R32_SFLOAT ? 4u : 16u) : 4u;
     VkDeviceSize bytes = (VkDeviceSize)w * h * esz;
     if (bytes > (32ull << 20)) return;
     if (!g_pd_buf || g_pd_buf_size < bytes) {
