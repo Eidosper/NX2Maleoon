@@ -1,0 +1,83 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>NX2Maleoon · 第二轮代码评审</title>
+<style>
+@page{size:A4;margin:0}
+*{box-sizing:border-box} body{margin:0;color:#172e40;background:#e6edef;font:15px/1.66 "Microsoft YaHei","PingFang SC",sans-serif;-webkit-print-color-adjust:exact;print-color-adjust:exact}
+section{position:relative;margin:20px auto;width:210mm;padding:11mm 15mm 10mm;background:white;box-shadow:0 5px 30px #122e4314;min-height:297mm;display:flex;flex-direction:column;page-break-after:always}
+section:last-child{page-break-after:auto}header,footer,.line{display:flex;align-items:center;justify-content:space-between;gap:12px}
+header{border-bottom:1px solid #bfd0d7;padding-bottom:11px;color:#496372;font-size:13px;letter-spacing:.7px}
+.brand{font:bold 17px/1.35 "Segoe UI",Arial;color:#16374c;letter-spacing:.3px}.brand:before{content:'';display:inline-block;width:12px;height:12px;background:#007d76;border-radius:2px;margin-right:10px}
+footer{font:12px/1.5 "Segoe UI","Microsoft YaHei",sans-serif;border-top:1px solid #cbd8dc;padding-top:10px;color:#54707f;margin-top:auto}
+footer b{letter-spacing:1px;color:#12605d}
+main{padding-bottom:15px}.label{font-weight:700;font-size:13px;letter-spacing:2px;color:#00756e;margin:24px 0 6px}h1,h2,h3,p{margin:0}
+h1{font-size:30px;line-height:1.35;letter-spacing:-.4px;color:#102f45;margin-bottom:12px}
+h2{font-size:18px;margin:20px 0 6px;color:#12364c;line-height:1.5}h3{font-size:15.5px;color:#143d50}
+p+p{margin-top:5px}strong{color:#0e3c53}.lead{font-size:16px;line-height:1.72;color:#395365}
+a{color:#006b66;text-decoration:none;border-bottom:1px solid #9ec7c2}code,.num{font:600 .96em "Consolas","Courier New",monospace;color:#075d5a;overflow-wrap:anywhere}
+.call{border-left:4px solid #06796f;padding:13px 16px;background:#e8f5f1;margin:16px 0 12px}.alert{background:#fdf2e5;border-color:#c36a29}.alert b,.hot{color:#974414}
+.ref{color:#506b78;font-size:12.3px;line-height:1.83;margin-top:10px}
+table{border-collapse:collapse;width:100%;margin:9px 0;font-size:14px;line-height:1.62;text-align:left}th,td{padding:8px 9px;vertical-align:top;border-bottom:1px solid #dbe5e7}th{font-size:13px;color:#406273;background:#eef4f5}td:first-child{font-weight:700;color:#173949}td.num{font-size:15px}tr:last-child td{border-bottom:1px solid #c9d9de}
+.cols{display:grid;grid-template-columns:1fr 1fr;gap:15px;margin:13px 0}.cols>div{border-top:3px solid #89b8b5;background:#f3f7f7;padding:12px 14px 14px;font-size:14px}
+.block{display:flex;align-items:flex-start;gap:14px;border-bottom:1px solid #d9e4e6;padding:13px 0}.no{font:600 18px "Consolas",monospace;background:#e6f4f0;color:#006c65;min-width:38px;text-align:center;padding:6px 0;border-radius:3px}
+.banner{padding:19px 21px;margin:17px 0;background:#13364b;color:#e1f1f0}.banner h2{color:#fff;margin:0 0 6px}.banner strong,.banner code{color:#8ee0cf}
+.tag{font-size:12px;font-weight:700;letter-spacing:1px}.diagram{display:grid;grid-template-columns:1fr 28px 1fr 28px 1fr;margin:17px 0;align-items:center;text-align:center}.diagram div{background:#e7f5f1;padding:12px 4px;color:#17665f;border-radius:3px;font-size:13px}.diagram b{display:block;font-size:20px;font-family:"Consolas","Microsoft YaHei",monospace}.diagram i{color:#6f8995;font-style:normal}.diagram .bad{color:#9b471d;background:#fff0df}
+.dense{font-size:14.4px}.dense h2{margin:16px 0 5px}.dense table{font-size:13.8px}.dense .ref{font-size:12px} .tight td{padding:7px 9px}
+@media print{body{background:white}section{margin:0;height:297mm;min-height:0;box-shadow:none}}
+@media screen and (max-width:810px){body{font-size:15px}section{margin:0 auto 10px;padding:22px 5%;width:100%;min-height:0}h1{font-size:25px}.cols{grid-template-columns:1fr}.diagram{grid-template-columns:1fr 14px 1fr 14px 1fr}.diagram b{font-size:16px}header,footer{font-size:11px}.brand{font-size:15px}td,th,.tight td{padding:7px 4px;overflow-wrap:anywhere}table,.dense table{font-size:13px;table-layout:fixed}main{overflow-wrap:anywhere}td.num{font-size:12px}h2{font-size:17px}.block>div{min-width:0}}
+</style></head><body><section><header><div class="brand">NX2Maleoon</div><div>第二轮代码评审　/　结论与优先级</div></header><main class=""><div class="label">01　增量评审　 /　 f081035 → d8df0be</div><h1>保留首次采样修复，先核对附件尺寸</h1><p class="lead">本轮比较了 15 个提交。作者已将上轮报告归档，并落实了缓存签名修复、回写开关注释和按完整片段着色器标识聚合的工具。上轮的缺草假设也有了更直接的证据。</p>
+<div class="banner"><h2>新发现　｜　256 × 256 的视图收到了 1024 × 1024 的渲染范围</h2><p>把新版的开始与重开函数接到本机记录器，4 组用例中有 <strong>3 组尺寸超过附件范围</strong>。建议优先修正范围计算。存档 4 的蓝灰带是否经过这些路径，仍需真机确认。</p></div>
+<h2>先做这三件事</h2>
+<div class="block"><span class="no">B</span><div><h3>确认每个附件实际绑定的 mip 和层</h3><p>按视图尺寸确定渲染区域，并让上传后重开使用同一结果。保留 b215 的先上传、再采样顺序。详见第 2 页。</p></div></div>
+<div class="block"><span class="no">D</span><div><h3>修正实验 0211 的判读，再定位存档 4</h3><p><code>cm=3f</code> 代表六个槽都有视图。当前抓图只导出部分格式的第一个颜色附件。先核对每槽写掩码，再做单槽对照。详见第 3 页。</p></div></div>
+<div class="block"><span class="no">R</span><div><h3>R-10 先建立同一口径的稳态帧率</h3><p>分别量纹理查找、回写内容校验、CPU 等待和 GPU 时间。先保留正确画面，再逐项改动。离线可并行修复 A-4 与 D-2。详见第 4、5 页。</p></div></div>
+<h2>上轮判断如何更新</h2>
+<p>上轮优先考虑 CPU 读到旧高度数据。作者在 0206–0207 和 S-043 中追到更早的环节，首次绘制采样后，源纹理才上传。b215 将上传提前，存档 1 两块关键高度瓦片与 NVN 对齐。0208 补测后，五个点位的主体画面均已恢复。</p>
+<p class="ref">作者记录　<a href="https://github.com/Eidosper/NX2Maleoon/blob/d8df0befcda0d4e49cf64f18dea4f0ce43e79c70/doc/%E5%AE%9E%E9%AA%8C%E8%AE%B0%E5%BD%95.md#L1483-L1491">0195a 上轮反馈</a>　<a href="https://github.com/Eidosper/NX2Maleoon/blob/d8df0befcda0d4e49cf64f18dea4f0ce43e79c70/doc/%E5%AE%9E%E9%AA%8C%E8%AE%B0%E5%BD%95.md#L1493-L1518">0206–0208</a>　<a href="https://github.com/Eidosper/NX2Maleoon/blob/d8df0befcda0d4e49cf64f18dea4f0ce43e79c70/doc/%E6%88%90%E5%8A%9F%E7%BB%8F%E9%AA%8C.md#L384-L390">S-043</a>　<a href="https://github.com/Eidosper/NX2Maleoon/blob/d8df0befcda0d4e49cf64f18dea4f0ce43e79c70/doc/%E5%A4%B1%E8%B4%A5%E7%BB%8F%E9%AA%8C.md#L431-L435">F-055</a><br>本次实测仅含宿主 C 和 Python。未运行完整鸿蒙应用，文中设备画面与性能数字均引自作者记录。</p></main><footer><span>2026.12.27　 /　 d8df0be　 ·　 b215　 /　 0211</span><b>01　/　05</b></footer></section>
+<section><header><div class="brand">NX2Maleoon</div><div>第二轮代码评审　/　图形层</div></header><main class="dense"><div class="label">02　模块 B　 /　 宿主已复现</div><h1>渲染范围跟着选中的视图走</h1><p class="lead">主绘制路径正确选择了纹理层和 mip，但宽高沿用第一个附件的底图尺寸。后续附件即使更小，也不会收紧范围。b215 的重开会再次使用这份范围。</p>
+<div class="diagram"><div>原图尺寸<b>1024 × 1024</b></div><i>→</i><div>选中 mip 2<b>256 × 256</b></div><i>→</i><div class="bad">实际传给渲染接口<b>1024 × 1024</b></div></div>
+<h2>用原函数记录首次开始和重开的参数</h2>
+<p>从当前提交提取 <code>vk_begin_render</code> 和 <code>vk_pass_break_for_upload</code>。模拟纹理查找、视图创建及 GPU 调用，在接口处记录宽高与 LOAD。四组均选颜色层 3，表中只列正方形边长，单位为像素。</p>
+<table class="tight"><tr><th style="width:42%">输入，C0 底图均为 1024</th><th>共同上限</th><th>首次 / 重开</th><th>结果</th></tr>
+<tr><td>mip 0，单颜色附件</td><td>1024</td><td>1024 / 1024</td><td class="num">通过</td></tr>
+<tr><td>mip 2，单颜色附件</td><td>256</td><td>1024 / 1024</td><td class="hot">超出范围</td></tr>
+<tr><td>mip 2，另绑 128 深度附件</td><td>128</td><td>1024 / 1024</td><td class="hot">超出范围</td></tr>
+<tr><td>mip 0，另绑 512 颜色附件</td><td>512</td><td>1024 / 1024</td><td class="hot">超出范围</td></tr></table>
+<p class="ref">四组重开均为 LOAD。用例只核对 CPU 传参，没有执行附件读写。旧版也按底图取宽高。</p>
+<h2>建议的最小改法</h2>
+<p><strong>① 先统一视图信息。</strong> 视图选择完成后，返回实际 mip、层和尺寸。每轴按 <code>max(1, base &gt;&gt; level)</code> 计算。视图创建失败要显式报告，避免把整图回退当成切片成功。</p>
+<p><strong>② 同时核对所有有效附件。</strong> 当前偏移为零，按颜色、深度和模板视图的共同宽高限制范围。同步更新渲染区、裁剪边界、重开快照及调试信息。保留应用自身的视口意图。</p>
+<div class="call"><b>验收</b>　四例应分别得到 1024、256、128、512。真机先记录异常帧实际的 mip、层和尺寸。0210 的 512 / 256 / 128 是视口线索，单凭视口无法确定所选 mip。</div>
+<p class="ref">源码　<a href="https://github.com/Eidosper/NX2Maleoon/blob/d8df0befcda0d4e49cf64f18dea4f0ce43e79c70/backends/BOTW2MaleoonNative/overlay/runtime/nvn/mln/mln_vk.c#L858-L886">视图选择</a>　<a href="https://github.com/Eidosper/NX2Maleoon/blob/d8df0befcda0d4e49cf64f18dea4f0ce43e79c70/backends/BOTW2MaleoonNative/overlay/runtime/nvn/mln/mln_vk.c#L1969-L2056">附件宽高</a>　<a href="https://github.com/Eidosper/NX2Maleoon/blob/d8df0befcda0d4e49cf64f18dea4f0ce43e79c70/backends/BOTW2MaleoonNative/overlay/runtime/nvn/mln/mln_vk.c#L1322-L1347">重开</a>　<a href="https://github.com/Eidosper/NX2Maleoon/blob/d8df0befcda0d4e49cf64f18dea4f0ce43e79c70/backends/BOTW2MaleoonNative/overlay/runtime/nvn/mln/mln_vk.c#L2229-L2247">ClearTexture 对照</a>　<a href="https://github.com/Eidosper/NX2Maleoon/blob/d8df0befcda0d4e49cf64f18dea4f0ce43e79c70/backends/BOTW2MaleoonNative/overlay/runtime/nvn/vulkan/rpcompat.c#L476-L493">兼容层</a><br>规范　<a href="https://docs.vulkan.org/refpages/latest/refpages/source/VkRenderingInfo.html#VUID-VkRenderingInfo-pNext-06079">Khronos · VkRenderingInfo 06079 / 06080</a>　<a href="https://docs.vulkan.org/refpages/latest/refpages/source/VkFramebufferCreateInfo.html#VUID-VkFramebufferCreateInfo-flags-04533">VkFramebufferCreateInfo 04533 / 04534</a></p></main><footer><span>2026.12.27　 /　 d8df0be　 ·　 b215　 /　 0211</span><b>02　/　05</b></footer></section>
+<section><header><div class="brand">NX2Maleoon</div><div>第二轮代码评审　/　画面定位</div></header><main class="dense"><div class="label">03　存档 4　 /　 0211 复核</div><h1>先查六个槽，找出蓝灰带从哪一步出现</h1><p class="lead">作者停绘 <code>b481157a</code> 后，目标区蓝灰像素从 33,141 降到 1,945，地面和山体也接近全黑。该结果能确认画面依赖这一步。异常可能来自输入、这一笔的输出，或后续合成。</p>
+<h2>三种记录分别能说明什么</h2>
+<table><tr><th style="width:27%">证据</th><th>可确认的范围</th></tr>
+<tr><td><code>fknew · cm=3f</code></td><td>六个颜色槽都有格式和视图。日志按 FS 前缀记首次出现，目标帧的实际写掩码还要另查。</td></tr>
+<tr><td><code>index.txt</code></td><td>索引在过滤和管线检查前记录，颜色掩码只打包 C0–C3。仅凭它无法判断 C4、C5 是否写入。</td></tr>
+<tr><td><code>pNNN.png</code></td><td>只导出支持格式的 C0，取 mip 0、layer 0，时间在整个逻辑 pass 结束。后续绘制可能已覆盖目标像素。</td></tr></table>
+<h2>用已有工具缩小范围</h2>
+<div class="block"><span class="no">1</span><div><h3>先核对目标绘制</h3><p>在基准运行取 <code>dfsk pipe wm</code> 八槽掩码与 <code>dfsk rt</code>，筛选 800×450、六附件、几何计数 3 的候选。用完整 FS 和 VS、同视角、目标尺寸交叉核对。每个前缀最多输出六次。</p></div></div>
+<div class="block"><span class="no">2</span><div><h3>逐槽停写，恢复后再测下一槽</h3><p>只测原本有写权限的槽。<code>attctl</code> 的十六进制掩码按 C0–C5 依次为 <code>01 / 02 / 04 / 08 / 10 / 20</code>。每组保留基线、干预和恢复三张图，同时看蓝带与正常地面区域。</p></div></div>
+<div class="block"><span class="no">3</span><div><h3>只对有局部影响的槽补充取证</h3><p>若全地面都暗，只记录依赖。若蓝带连续变化且正常地面稳定，优先对照该槽的真实子资源、目标绘制前后及下游首次采样。缺少独立输出时保留未知。</p></div></div>
+<p class="ref">依据　<a href="https://github.com/Eidosper/NX2Maleoon/blob/d8df0befcda0d4e49cf64f18dea4f0ce43e79c70/doc/%E5%AE%9E%E9%AA%8C%E8%AE%B0%E5%BD%95.md#L1528-L1547">0210–0211</a>　<a href="https://github.com/Eidosper/NX2Maleoon/blob/d8df0befcda0d4e49cf64f18dea4f0ce43e79c70/backends/BOTW2MaleoonNative/overlay/runtime/nvn/mln/mln_vk.c#L2052-L2057">视图掩码</a>　<a href="https://github.com/Eidosper/NX2Maleoon/blob/d8df0befcda0d4e49cf64f18dea4f0ce43e79c70/backends/BOTW2MaleoonNative/overlay/runtime/nvn/mln/mln_vk.c#L3426-L3449">索引与过滤</a>　<a href="https://github.com/Eidosper/NX2Maleoon/blob/d8df0befcda0d4e49cf64f18dea4f0ce43e79c70/backends/BOTW2MaleoonNative/overlay/runtime/nvn/mln/mln_vk.c#L3071-L3103">八槽日志</a>　<a href="https://github.com/Eidosper/NX2Maleoon/blob/d8df0befcda0d4e49cf64f18dea4f0ce43e79c70/backends/BOTW2MaleoonNative/overlay/runtime/nvn/mln/mln_vk.c#L4404-L4448">PNG 格式与复制</a>　<a href="https://github.com/Eidosper/NX2Maleoon/blob/d8df0befcda0d4e49cf64f18dea4f0ce43e79c70/doc/%E5%A4%B1%E8%B4%A5%E7%BB%8F%E9%AA%8C.md#L421-L429">F-054 更正</a><br>命令见 02 真机复核卡。抓图可能改变提交顺序与等待时间，性能轮单独采集。</p></main><footer><span>2026.12.27　 /　 d8df0be　 ·　 b215　 /　 0211</span><b>03　/　05</b></footer></section>
+<section><header><div class="brand">NX2Maleoon</div><div>第二轮代码评审　/　性能基线</div></header><main class="dense"><div class="label">04　R-10　 /　 真机待测</div><h1>先测稳态，再决定该改哪段代码</h1><p class="lead">0208 记下 MLN 约 3.0–3.3 帧/秒，来自呈现日志间隔。NVN 约 26–30 帧/秒来自浮层。两组口径不同，旧版 0166 的 7.65 帧/秒也不能直接用来计算 b215 的回退幅度。</p>
+<div class="call"><b>建议先做一轮无抓图基线</b>　同设备、分辨率、存档、视角与热状态，预热后各测三个 60 秒窗口。按 <code>Δframes / Δelapsed</code> 报告每个窗口与中位数。分别记录进程、后端和场景。此数表示运行时计数率，屏幕实际显示率需另测。</div>
+<h2>值得分别计时的三处代码</h2>
+<div class="block"><span class="no">1</span><div><h3>首次采样预查与描述符查找</h3><p>每笔绘制最多检查两个阶段共 64 个槽，合格纹理逐一线性查表。即使没有中断重开，也会付出查找成本。记录每帧的有效槽数、比较步数、耗时、实际中断次数及上传字节。</p><p><strong>若占比高</strong>，先用纹理对象到下标的索引加速，命中时验证身份，失效就回到原查找。数组会重新分配，避免长期保存元素指针。保留原扫描顺序和上传时机。</p></div></div>
+<div class="block"><span class="no">2</span><div><h3>回写后的内容校验和 LOAD 检测</h3><p>即使关闭重传，LOAD 仍会检查页变化，回写后仍可能在锁内计算纹理摘要。分开量字节数、计算时间和持锁时间。0209 已见强制重传会让画面变暗，保持默认关闭。</p></div></div>
+<div class="block"><span class="no">3</span><div><h3>诊断路径重复计算着色器标识</h3><p><code>passdbg_key</code> 每次遍历 512 字节。多个诊断点对同一笔绘制重复请求同一标识。先计实际次数，再试单笔内复用，避免跨帧缓存可能被改写的地址。</p></div></div>
+<h2>判断是否有效</h2>
+<p>同一轮只改一个变量。计时与截图分开，复核高度瓦片、五点位画面、异常计数和 NVN 对照。若 CPU 时间下降但整体帧率不变，转查 GPU 时间及提交等待。横幅淡出同时比较帧数和秒数。</p>
+<p class="ref">依据　<a href="https://github.com/Eidosper/NX2Maleoon/blob/d8df0befcda0d4e49cf64f18dea4f0ce43e79c70/backends/BOTW2MaleoonNative/overlay/runtime/nvn/mln/mln_vk.c#L3245-L3261">预查</a>　<a href="https://github.com/Eidosper/NX2Maleoon/blob/d8df0befcda0d4e49cf64f18dea4f0ce43e79c70/backends/BOTW2MaleoonNative/overlay/runtime/nvn/mln/mln_vk.c#L671-L694">纹理表</a>　<a href="https://github.com/Eidosper/NX2Maleoon/blob/d8df0befcda0d4e49cf64f18dea4f0ce43e79c70/backends/BOTW2MaleoonNative/overlay/runtime/nvn/mln/mln_vk.c#L1713-L1724">回写摘要</a>　<a href="https://github.com/Eidosper/NX2Maleoon/blob/d8df0befcda0d4e49cf64f18dea4f0ce43e79c70/backends/BOTW2MaleoonNative/overlay/runtime/nvn/mln/mln_vk.c#L1378-L1412">LOAD 判定</a>　<a href="https://github.com/Eidosper/NX2Maleoon/blob/d8df0befcda0d4e49cf64f18dea4f0ce43e79c70/backends/BOTW2MaleoonNative/overlay/runtime/nvn/vulkan/passdbg.c#L106-L115">标识计算</a>　<a href="https://github.com/Eidosper/NX2Maleoon/blob/d8df0befcda0d4e49cf64f18dea4f0ce43e79c70/backends/BOTW2MaleoonNative/overlay/runtime/nvn/vulkan/device.c#L2297-L2302">帧计数</a>　<a href="https://github.com/Eidosper/NX2Maleoon/blob/d8df0befcda0d4e49cf64f18dea4f0ce43e79c70/doc/%E5%A4%B1%E8%B4%A5%E7%BB%8F%E9%AA%8C.md#L350-L355">F-045</a></p></main><footer><span>2026.12.27　 /　 d8df0be　 ·　 b215　 /　 0211</span><b>04　/　05</b></footer></section>
+<section><header><div class="brand">NX2Maleoon</div><div>第二轮代码评审　/　离线验收</div></header><main class="dense"><div class="label">05　A-4 与 D-2　 /　 Windows x64</div><h1>两项可以直接交给远程协作者的工作</h1><h2>A-4　更新清屏自测，保留真正的边界检查</h2>
+<p>原始 C 自测中，命令 72 项、对象 25 项通过。<code>mlnLowerSelftest</code> 在第 640、644、645、652 行失败。普通颜色清屏保留当前渲染范围，但旧断言仍要求先结束再重开。</p>
+<div class="cols"><div><h3>原样运行</h3>首批五笔绘制在同一范围。四条旧断言要求两个范围，返回 <code>lower=1</code>。</div><div><h3>仅改临时副本中四条断言</h3>同一批要求一次开始、一次结束，五笔绘制都属于范围 1，返回 <code>lower=0</code>。</div></div>
+<p>新增五组回调顺序对照均通过。颜色清屏、深度清屏维持当前范围，换目标、独立清纹理和计算调度都正确分段。建议只更新测试预期和旧注释。末尾汇总包含后续提交，不能据汇总中的两段反推首批。</p>
+<h2>D-2　让不完整的输入在比较前停下来</h2>
+<p>仓库现有 12 项测试全部通过。另用合成输入补测，发现以下四组结果。没有证据说明旧实验实际用了这些异常样本。</p>
+<table class="tight"><tr><th style="width:31%">合成输入</th><th style="width:29%">当前结果</th><th>建议验收</th></tr>
+<tr><td>缺失中间段 p1</td><td>通过，差值 +1</td><td>完整帧模式拒收跳号</td></tr>
+<tr><td>p0 重复两次</td><td>通过，差值 −1</td><td>拒收重复编号</td></tr>
+<tr><td>8 位短键对 16 位全键</td><td>分成两侧独有</td><td>严格检查 16 位十六进制键</td></tr>
+<tr><td>旧格式缺少几何字段</td><td>报告几何信息不同</td><td>缺项标未知，保留计数比较</td></tr></table>
+<p>完整尾段丢失仍可能保持连续编号。拉取时应把同一帧日志里的 pass 和 draw 总数与索引核对。旧版浏览命令保留宽松解析。</p>
+<div class="call"><b>复核入口</b>　附件 03 给出命令与预期输出。随包工具只在临时目录编译，当前提交出现失败是预期结果。图形接口由记录器代替，测试没有调用 GPU。</div>
+<p class="ref">源码　<a href="https://github.com/Eidosper/NX2Maleoon/blob/d8df0befcda0d4e49cf64f18dea4f0ce43e79c70/backends/BOTW2MaleoonNative/overlay/runtime/nvn/mln/mln_lower.c#L483-L508">清屏语义</a>　<a href="https://github.com/Eidosper/NX2Maleoon/blob/d8df0befcda0d4e49cf64f18dea4f0ce43e79c70/backends/BOTW2MaleoonNative/overlay/runtime/nvn/mln/mln_lower.c#L614-L652">原断言</a>　<a href="https://github.com/Eidosper/NX2Maleoon/blob/d8df0befcda0d4e49cf64f18dea4f0ce43e79c70/backends/BOTW2MaleoonNative/overlay/runtime/nvn/vulkan/passdbg.c#L294-L315">索引生成</a>　<a href="https://github.com/Eidosper/NX2Maleoon/blob/d8df0befcda0d4e49cf64f18dea4f0ce43e79c70/tools/passdbg_cli.py#L150-L180">输入校验</a>　<a href="https://github.com/Eidosper/NX2Maleoon/blob/d8df0befcda0d4e49cf64f18dea4f0ce43e79c70/tools/passdbg_cli.py#L253-L269">几何比较</a>　<a href="https://github.com/Eidosper/NX2Maleoon/blob/d8df0befcda0d4e49cf64f18dea4f0ce43e79c70/doc/%E6%88%90%E5%8A%9F%E7%BB%8F%E9%AA%8C.md#L376-L382">S-042</a></p></main><footer><span>2026.12.27　 /　 d8df0be　 ·　 b215　 /　 0211</span><b>05　/　05</b></footer></section></body></html>
