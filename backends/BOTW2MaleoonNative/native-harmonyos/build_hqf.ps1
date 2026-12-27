@@ -17,6 +17,12 @@ param(
     [string]$DevEcoRoot = '',
     [string]$Bundle = '',
     [int]$PatchVersionCode = 0,
+    # Offline build overrides: when the device is unreachable, pass the installed HAP's bundle version
+    # (from the last hqf-patch.json or device) and the currently applied patch code; otherwise the script
+    # discovers both from the device.
+    [int]$AppVersionCode = 0,
+    [string]$AppVersionName = '',
+    [int]$CurrentPatchCode = -1,
     [switch]$Push,
     [switch]$Run
 )
@@ -54,10 +60,14 @@ if ($hdc -and $device) {
 }
 if ($info) {
     $vc = $info.VersionCode; $vn = $info.VersionName; $curPatch = $info.PatchCode
+} elseif ($AppVersionCode -gt 0 -and $CurrentPatchCode -ge 0) {
+    $vc = $AppVersionCode
+    $vn = if ($AppVersionName) { $AppVersionName } else { [string]$vc }
+    $curPatch = $CurrentPatchCode
 } elseif ($cfg -and $cfg.app -and $cfg.app.versionCode) {
     $vc = [int]$cfg.app.versionCode; $vn = [string]$cfg.app.versionName; $curPatch = 0
 } else {
-    throw "cannot determine the version of $Bundle`: device '$device' is unreachable or the bundle is not installed"
+    throw "cannot determine the version of $Bundle`: device '$device' is unreachable or the bundle is not installed (offline build: pass -AppVersionCode and -CurrentPatchCode)"
 }
 if ($PatchVersionCode -le 0) {
     $floor = 3000002
