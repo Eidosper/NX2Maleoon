@@ -202,30 +202,167 @@ static char *glsl_dbg_patch(const char *src, int stage, uint64_t code) {
                     const char *mode = c2 + 1;
                     if (!strcmp(tok, st) && key == want) {
                         if (!strcmp(st, "fs")) {
-                            if (!strcmp(mode, "magenta")) {
+                            if (!strcmp(mode, "dbg")) {
+                                cur = glsl_dbg_chain(cur ? cur : strdup(src), "void main() {",
+                                                     "void main() { { c0 = vec4(clamp(v0.x,0.0,1.0), clamp(v0.y,0.0,1.0), clamp(v0.z,0.0,1.0), 1.0); return; }");
+                            } else if (!strcmp(mode, "magenta")) {
                                 cur = glsl_dbg_chain(cur ? cur : strdup(src), "discard;", ";");
                                 cur = glsl_dbg_chain(cur, "c0[0] = as_f(r0);", "c0[0] = 1.0;");
                                 cur = glsl_dbg_chain(cur, "c0[1] = as_f(r1);", "c0[1] = 0.0;");
                                 cur = glsl_dbg_chain(cur, "c0[2] = as_f(r2);", "c0[2] = 1.0;");
                                 cur = glsl_dbg_chain(cur, "c0[3] = as_f(r3);", "c0[3] = 1.0;");
+                                // b229: FS tail ltint block re-tints c0.rgb after the overrides (916ac5ca water has it; without this magenta turns dark)
+                                cur = glsl_dbg_chain(cur, "if (ltint[0].w > 0.0f)", "if (false)");
                             } else if (!strcmp(mode, "mask")) {
                                 cur = glsl_dbg_chain(cur ? cur : strdup(src), "discard;", ";");
                                 cur = glsl_dbg_chain(cur, "c0[0] = as_f(r0);", "c0[0] = as_f(r3);");
                                 cur = glsl_dbg_chain(cur, "c0[1] = as_f(r1);", "c0[1] = as_f(r3);");
                                 cur = glsl_dbg_chain(cur, "c0[2] = as_f(r2);", "c0[2] = as_f(r3);");
                                 cur = glsl_dbg_chain(cur, "c0[3] = as_f(r3);", "c0[3] = 1.0;");
+                                cur = glsl_dbg_chain(cur, "if (ltint[0].w > 0.0f)", "if (false)");
                             } else if (!strcmp(mode, "uv")) {
                                 cur = glsl_dbg_chain(cur ? cur : strdup(src), "discard;", ";");
                                 cur = glsl_dbg_chain(cur, "c0[0] = as_f(r0);", "c0[0] = as_f(as_u(v1[0]));");
                                 cur = glsl_dbg_chain(cur, "c0[1] = as_f(r1);", "c0[1] = as_f(as_u(v1[1]));");
                                 cur = glsl_dbg_chain(cur, "c0[2] = as_f(r2);", "c0[2] = as_f(as_u(v1[2]));");
                                 cur = glsl_dbg_chain(cur, "c0[3] = as_f(r3);", "c0[3] = 1.0;");
+                                cur = glsl_dbg_chain(cur, "if (ltint[0].w > 0.0f)", "if (false)");
                             }
                         } else {
                             if (!strcmp(mode, "fullscreen")) {
                                 cur = glsl_dbg_chain(cur ? cur : strdup(src),
                                                      "gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5f;",
                                                      "gl_Position = vec4(0.0, 0.0, 0.0, 1.0);");
+                            } else if (!strcmp(mode, "nocollapse") || !strcmp(mode, "nocvec") || !strcmp(mode, "nocndc") || !strcmp(mode, "nogate") || !strcmp(mode, "zfix") || !strcmp(mode, "zclip")) {
+                                // b229: 9d468ef0 has 3 `if (!p0) { break; }` (lines 133/151/1290). The b228 global replace turned the
+                                // two early-out gates into unconditional breaks, so every vertex fell out before gl_Position was
+                                // computed (nothing ever showed). Now: force the normal path at the early gates, and skip only the
+                                // final r10<=0 collapse block by breaking right before it (normal gl_Position/varyings already set).
+                                cur = glsl_dbg_chain(cur ? cur : strdup(src),
+                                                     "    v9[2] = uintBitsToFloat(r18);\n  if (!p0) { break; }\n",
+                                                     "    v9[2] = uintBitsToFloat(r18);\n  break;\n");
+                                cur = glsl_dbg_chain(cur, "if (!p0) { break; }", "p0 = true;");
+                                if (!strcmp(mode, "nogate") || !strcmp(mode, "zfix") || !strcmp(mode, "zclip")) {
+                                    // b235: also neutralize r4 = 60 - a5.w, which feeds r30 = saturate(r4*100) and scales gl_Position.xyz
+                                    // (water tiles' a5.w grows over time -> r30 becomes 0 -> all vertices collapse to (0,0)). Force r30=1.
+                                    cur = glsl_dbg_chain(cur, "r4 = floatBitsToUint(((-uintBitsToFloat(r4)) + uintBitsToFloat(cb10[2][0])));",
+                                                         "r4 = floatBitsToUint(0.5f);");
+                                }
+                                if (!strcmp(mode, "nocvec") || !strcmp(mode, "nocndc") || !strcmp(mode, "zfix") || !strcmp(mode, "zclip")) {
+                                    // b231: also apply b142 vecfix: gl_Position[k] component writes -> locals + one vec4 store
+                                    cur = glsl_dbg_chain(cur, "  gl_Position = vec4(0, 0, 0, 1);\n",
+                                                         "  gl_Position = vec4(0, 0, 0, 1);\n  float gpx_ = 0.0, gpy_ = 0.0, gpz_ = 0.0, gpw_ = 0.0;\n");
+                                    cur = glsl_dbg_chain(cur, "gl_Position[0] = ", "gpx_ = ");
+                                    cur = glsl_dbg_chain(cur, "gl_Position[1] = ", "gpy_ = ");
+                                    cur = glsl_dbg_chain(cur, "gl_Position[2] = ", "gpz_ = ");
+                                    cur = glsl_dbg_chain(cur, "gl_Position[3] = ", "gpw_ = ");
+                                    if (!strcmp(mode, "nocvec")) {
+                                        cur = glsl_dbg_chain(cur, "gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5f;",
+                                                             "gl_Position = vec4(gpx_, gpy_, gpz_, gpw_);\n  gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5f;");
+                                    } else if (!strcmp(mode, "nocndc")) {  // nocndc: visualize gpx_/gpy_/gpw_ (clamped NDC, z=0) -- is the clip pos sane/finite/in front?
+                                        cur = glsl_dbg_chain(cur, "gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5f;",
+                                                             "gl_Position = vec4(clamp(gpx_ / (abs(gpw_) > 1e-6 ? gpw_ : 1.0), -1.0, 1.0), clamp(gpy_ / (abs(gpw_) > 1e-6 ? gpw_ : 1.0), -1.0, 1.0), 0.0, 1.0);");
+                                    } else if (!strcmp(mode, "zfix")) {  // zfix: normal xy, z clamped to [0,w] and w kept -- only z was clipped/broken?
+                                        cur = glsl_dbg_chain(cur, "gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5f;",
+                                                             "{ float zz_ = (gpw_ > 1e-6 ? clamp(gpz_ / gpw_, 0.0, 1.0) : 0.5); gl_Position = vec4(gpx_, gpy_, zz_ * gpw_, gpw_); }");
+                                    } else {  // zclip: r30 forced 1 + real gpw sign; xy clamped from |gpw|, w=1 -- are the real positions finite and near expected?
+                                        cur = glsl_dbg_chain(cur, "gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5f;",
+                                                             "{ float aw_ = (abs(gpw_) > 1e-6 ? abs(gpw_) : 1.0); gl_Position = vec4(clamp(gpx_ / aw_, -1.0, 1.0), clamp(gpy_ / aw_, -1.0, 1.0), 0.0, 1.0); }");
+                                    }
+                                }
+                            } else if (!strcmp(mode, "state")) {  // b238: per-instance status grid (no r4/gate changes): bad(finite) / w<=0 / offscreen(|ndc|>2) / on-screen-ish
+                                cur = glsl_dbg_chain(cur ? cur : strdup(src), "  gl_Position = vec4(0, 0, 0, 1);\n",
+                                                     "  gl_Position = vec4(0, 0, 0, 1);\n  float gpx_ = 0.0, gpy_ = 0.0, gpz_ = 0.0, gpw_ = 0.0;\n");
+                                cur = glsl_dbg_chain(cur, "gl_Position[0] = ", "gpx_ = ");
+                                cur = glsl_dbg_chain(cur, "gl_Position[1] = ", "gpy_ = ");
+                                cur = glsl_dbg_chain(cur, "gl_Position[2] = ", "gpz_ = ");
+                                cur = glsl_dbg_chain(cur, "gl_Position[3] = ", "gpw_ = ");
+                                cur = glsl_dbg_chain(cur, "gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5f;",
+                                                     "{ bool bad_ = isnan(gpx_) || isnan(gpy_) || isnan(gpz_) || isnan(gpw_) || isinf(gpx_) || isinf(gpy_) || isinf(gpw_); "
+                                                     "float ndx_ = (abs(gpw_) > 1e-6) ? gpx_ / gpw_ : 9.0; float ndy_ = (abs(gpw_) > 1e-6) ? gpy_ / gpw_ : 9.0; "
+                                                     "float cy_ = bad_ ? -0.9 : (gpw_ <= 1e-6 ? -0.45 : ((abs(ndx_) > 2.0 || abs(ndy_) > 2.0) ? 0.0 : 0.45)); "
+                                                     "float cx_ = float(gl_InstanceIndex % 16u) * 0.12 - 0.9; "
+                                                     "gl_Position = vec4(cx_ + a0[0] * 0.09, cy_ + a0[1] * 0.12, 0.0, 1.0); }");
+                            } else if (!strcmp(mode, "state2")) {  // b239: grid tiles colored by log-encoded (ndc_x, ndc_y, w) via v0 -> fs:dbg
+                                cur = glsl_dbg_chain(cur ? cur : strdup(src), "  gl_Position = vec4(0, 0, 0, 1);\n",
+                                                     "  gl_Position = vec4(0, 0, 0, 1);\n  float gpx_ = 0.0, gpy_ = 0.0, gpz_ = 0.0, gpw_ = 0.0;\n");
+                                cur = glsl_dbg_chain(cur, "gl_Position[0] = ", "gpx_ = ");
+                                cur = glsl_dbg_chain(cur, "gl_Position[1] = ", "gpy_ = ");
+                                cur = glsl_dbg_chain(cur, "gl_Position[2] = ", "gpz_ = ");
+                                cur = glsl_dbg_chain(cur, "gl_Position[3] = ", "gpw_ = ");
+                                cur = glsl_dbg_chain(cur, "gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5f;",
+                                                     "{ float aw_ = (abs(gpw_) > 1e-6 ? gpw_ : 1e-6); float ndx_ = gpx_ / aw_; float ndy_ = gpy_ / aw_; "
+                                                     "float ex_ = 0.5 + 0.5 * sign(ndx_) * log(1.0 + abs(ndx_)) / 11.5129; "
+                                                     "float ey_ = 0.5 + 0.5 * sign(ndy_) * log(1.0 + abs(ndy_)) / 11.5129; "
+                                                     "float ew_ = clamp(log(1.0 + abs(gpw_)) / 11.5129, 0.0, 1.0); "
+                                                     "v0 = vec4(ex_, ey_, ew_, 1.0); "
+                                                     "float cx_ = float(gl_InstanceIndex % 16u) * 0.12 - 0.9; "
+                                                     "float cy_ = 0.7 - float(gl_InstanceIndex / 16u) * 0.32; "
+                                                     "gl_Position = vec4(cx_ + a0[0] * 0.07, cy_ + a0[1] * 0.12, 0.0, 1.0); }");
+                            } else if (!strcmp(mode, "state3")) {  // b241: odd instances encode ndc/w via v0; even instances encode raw a0.xyz (sanity: gradient within marker)
+                                cur = glsl_dbg_chain(cur ? cur : strdup(src), "  gl_Position = vec4(0, 0, 0, 1);\n",
+                                                     "  gl_Position = vec4(0, 0, 0, 1);\n  float gpx_ = 0.0, gpy_ = 0.0, gpz_ = 0.0, gpw_ = 0.0;\n");
+                                cur = glsl_dbg_chain(cur, "gl_Position[0] = ", "gpx_ = ");
+                                cur = glsl_dbg_chain(cur, "gl_Position[1] = ", "gpy_ = ");
+                                cur = glsl_dbg_chain(cur, "gl_Position[2] = ", "gpz_ = ");
+                                cur = glsl_dbg_chain(cur, "gl_Position[3] = ", "gpw_ = ");
+                                cur = glsl_dbg_chain(cur, "gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5f;",
+                                                     "{ float aw_ = (abs(gpw_) > 1e-6 ? gpw_ : 1e-6); float ndx_ = gpx_ / aw_; float ndy_ = gpy_ / aw_; "
+                                                     "vec4 enc_ndc_ = vec4(0.5 + 0.5 * sign(ndx_) * log(1.0 + abs(ndx_)) / 11.5129, "
+                                                     "0.5 + 0.5 * sign(ndy_) * log(1.0 + abs(ndy_)) / 11.5129, "
+                                                     "clamp(log(1.0 + abs(gpw_)) / 11.5129, 0.0, 1.0), 1.0); "
+                                                     "vec4 enc_a0_ = vec4(a0[0] + 0.5, a0[1] + 0.5, a0[2] + 0.5, 1.0); "
+                                                     "v0 = ((gl_InstanceIndex & 1u) == 0u) ? enc_a0_ : enc_ndc_; "
+                                                     "float cx_ = float(gl_InstanceIndex % 16u) * 0.12 - 0.9; "
+                                                     "float cy_ = 0.7 - float(gl_InstanceIndex / 16u) * 0.32; "
+                                                     "gl_Position = vec4(cx_ + a0[0] * 0.07, cy_ + a0[1] * 0.12, 0.0, 1.0); }");
+                            } else if (!strcmp(mode, "cap1")) {  // b242: even instances -> gcapA (r1_final, r2_cascade, r14_localx at line293); odd -> gcapB (world' x,y,z before clip at line424)
+                                cur = glsl_dbg_chain(cur ? cur : strdup(src), "  gl_Position = vec4(0, 0, 0, 1);\n",
+                                                     "  gl_Position = vec4(0, 0, 0, 1);\n  float gpx_ = 0.0, gpy_ = 0.0, gpz_ = 0.0, gpw_ = 0.0;\n  vec4 gcapA_ = vec4(0.0); vec4 gcapB_ = vec4(0.0);\n");
+                                cur = glsl_dbg_chain(cur, "void main() {", "vec3 enc_(float v){ return vec3(0.5 + 0.5 * sign(v) * log(1.0 + abs(v)) / 11.5129); }\nvoid main() {");
+                                cur = glsl_dbg_chain(cur, "gl_Position[0] = ", "gpx_ = ");
+                                cur = glsl_dbg_chain(cur, "gl_Position[1] = ", "gpy_ = ");
+                                cur = glsl_dbg_chain(cur, "gl_Position[2] = ", "gpz_ = ");
+                                cur = glsl_dbg_chain(cur, "gl_Position[3] = ", "gpw_ = ");
+                                cur = glsl_dbg_chain(cur, "    r1 = floatBitsToUint((uintBitsToFloat(r1) * uintBitsToFloat(cb10[3][1])));\n",
+                                                     "    r1 = floatBitsToUint((uintBitsToFloat(r1) * uintBitsToFloat(cb10[3][1])));\n    gcapA_ = vec4(uintBitsToFloat(r1), uintBitsToFloat(r2), uintBitsToFloat(r14), 1.0);\n");
+                                cur = glsl_dbg_chain(cur, "    r10 = floatBitsToUint((uintBitsToFloat(r2) * uintBitsToFloat(cb8[0][0])));\n",
+                                                     "    gcapB_ = vec4(uintBitsToFloat(r2), uintBitsToFloat(r3), uintBitsToFloat(r16), 1.0);\n    r10 = floatBitsToUint((uintBitsToFloat(r2) * uintBitsToFloat(cb8[0][0])));\n");
+                                cur = glsl_dbg_chain(cur, "gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5f;",
+                                                     "{ v0 = ((gl_InstanceIndex & 1u) == 0u) ? vec4(enc_(gcapA_.x).x, enc_(gcapA_.y).y, enc_(gcapA_.z).z, 1.0) : vec4(enc_(gcapB_.x).x, enc_(gcapB_.y).y, enc_(gcapB_.z).z, 1.0); "
+                                                     "float cx_ = float(gl_InstanceIndex % 16u) * 0.12 - 0.9; float cy_ = 0.7 - float(gl_InstanceIndex / 16u) * 0.32; "
+                                                     "gl_Position = vec4(cx_ + a0[0] * 0.07, cy_ + a0[1] * 0.12, 0.0, 1.0); }");
+                            } else if (!strcmp(mode, "cap2")) {  // b244: linear-encoded capture. even: (r1_final/20, r2_cascade/2, r14_pre+0.5); odd: world offset from tile center ((r2-r13)/32+0.5, (r3-r6)/32+0.5, (r16-r12)/32+0.5) after line425
+                                cur = glsl_dbg_chain(cur ? cur : strdup(src), "  gl_Position = vec4(0, 0, 0, 1);\n",
+                                                     "  gl_Position = vec4(0, 0, 0, 1);\n  float gpx_ = 0.0, gpy_ = 0.0, gpz_ = 0.0, gpw_ = 0.0;\n  vec4 gcapA_ = vec4(0.0); vec4 gcapB_ = vec4(0.0);\n");
+                                cur = glsl_dbg_chain(cur, "gl_Position[0] = ", "gpx_ = ");
+                                cur = glsl_dbg_chain(cur, "gl_Position[1] = ", "gpy_ = ");
+                                cur = glsl_dbg_chain(cur, "gl_Position[2] = ", "gpz_ = ");
+                                cur = glsl_dbg_chain(cur, "gl_Position[3] = ", "gpw_ = ");
+                                cur = glsl_dbg_chain(cur, "    r1 = floatBitsToUint((uintBitsToFloat(r1) * uintBitsToFloat(cb10[3][1])));\n",
+                                                     "    r1 = floatBitsToUint((uintBitsToFloat(r1) * uintBitsToFloat(cb10[3][1])));\n    gcapA_ = vec4(uintBitsToFloat(r1), uintBitsToFloat(r2), uintBitsToFloat(r14), 1.0);\n");
+                                cur = glsl_dbg_chain(cur, "    r16 = floatBitsToUint(fma(uintBitsToFloat(r9), uintBitsToFloat(r16), uintBitsToFloat(r12)));\n",
+                                                     "    r16 = floatBitsToUint(fma(uintBitsToFloat(r9), uintBitsToFloat(r16), uintBitsToFloat(r12)));\n    gcapB_ = vec4(uintBitsToFloat(r2) - uintBitsToFloat(r13), uintBitsToFloat(r3) - uintBitsToFloat(r6), uintBitsToFloat(r16) - uintBitsToFloat(r12), 1.0);\n");
+                                cur = glsl_dbg_chain(cur, "gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5f;",
+                                                     "{ v0 = ((gl_InstanceIndex & 1u) == 0u) ? vec4(gcapA_.x / 20.0, gcapA_.y / 2.0, gcapA_.z + 0.5, 1.0) : vec4(gcapB_.x / 32.0 + 0.5, gcapB_.y / 32.0 + 0.5, gcapB_.z / 32.0 + 0.5, 1.0); "
+                                                     "float cx_ = float(gl_InstanceIndex % 16u) * 0.12 - 0.9; float cy_ = 0.7 - float(gl_InstanceIndex / 16u) * 0.32; "
+                                                     "gl_Position = vec4(cx_ + a0[0] * 0.07, cy_ + a0[1] * 0.12, 0.0, 1.0); }");
+                            } else if (!strcmp(mode, "clip")) {  // b245: baseline control flow untouched; vecfix component writes; even markers show POST-collapse (gpx_,gpy_,gpw_), odd markers show PRE-collapse snapshot gpre_ taken at line1290; encode NDCxy*12+0.5 and w/500
+                                cur = glsl_dbg_chain(cur ? cur : strdup(src), "  gl_Position = vec4(0, 0, 0, 1);\n",
+                                                     "  gl_Position = vec4(0, 0, 0, 1);\n  float gpx_ = 0.0, gpy_ = 0.0, gpz_ = 0.0, gpw_ = 0.0;\n  vec4 gpre_ = vec4(0.0);\n");
+                                cur = glsl_dbg_chain(cur, "gl_Position[0] = ", "gpx_ = ");
+                                cur = glsl_dbg_chain(cur, "gl_Position[1] = ", "gpy_ = ");
+                                cur = glsl_dbg_chain(cur, "gl_Position[2] = ", "gpz_ = ");
+                                cur = glsl_dbg_chain(cur, "gl_Position[3] = ", "gpw_ = ");
+                                cur = glsl_dbg_chain(cur, "    v9[2] = uintBitsToFloat(r18);\n  if (!p0) { break; }\n",
+                                                     "    v9[2] = uintBitsToFloat(r18);\n    gpre_ = vec4(gpx_, gpy_, gpz_, gpw_);\n  if (!p0) { break; }\n");
+                                cur = glsl_dbg_chain(cur, "gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5f;",
+                                                     "{ float aw_ = (abs(gpw_) > 1e-6 ? gpw_ : 1e-6); float pw_ = (abs(gpre_.w) > 1e-6 ? gpre_.w : 1e-6); "
+                                                     "vec3 post_ = vec3(clamp(gpx_ / aw_, -2.0, 2.0) * 6.0 + 0.5, clamp(gpy_ / aw_, -2.0, 2.0) * 6.0 + 0.5, clamp(gpw_ / 500.0, 0.0, 1.0)); "
+                                                     "vec3 pre_ = vec3(clamp(gpre_.x / pw_, -2.0, 2.0) * 6.0 + 0.5, clamp(gpre_.y / pw_, -2.0, 2.0) * 6.0 + 0.5, clamp(gpre_.w / 500.0, 0.0, 1.0)); "
+                                                     "v0 = vec4(((gl_InstanceIndex & 1u) == 0u) ? post_ : pre_, 1.0); "
+                                                     "float cx_ = float(gl_InstanceIndex % 16u) * 0.12 - 0.9; float cy_ = 0.7 - float(gl_InstanceIndex / 16u) * 0.32; "
+                                                     "gl_Position = vec4(cx_ + a0[0] * 0.07, cy_ + a0[1] * 0.12, 0.0, 1.0); }");
                             } else if (!strcmp(mode, "posn")) {
                                 cur = glsl_dbg_chain(cur ? cur : strdup(src),
                                                      "gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5f;",
@@ -477,7 +614,10 @@ static char *glsl_dbg_patch(const char *src, int stage, uint64_t code) {
         }
         s = ep;
     }
-    if (cur) LOG("[mln] glsldbg: %s key=%08x patched\n", st, want);
+    if (cur) LOG("[mln] glsldbg: %s key=%08x patched len=%zu p0true=%d gpx=%d\n", st, want,
+                 cur ? strlen(cur) : (size_t)0,
+                 (cur && strstr(cur, "p0 = true;")) ? 1 : 0,
+                 (cur && strstr(cur, "gpx_")) ? 1 : 0);
     return cur;
 }
 

@@ -3220,6 +3220,11 @@ static const MlnShaderPair *shader_pair_for(const MlnProgram *pr, const MlnShade
     return sp;
 }
 
+static int bi_off_mode(void) {  // b232: LARECOMP_MLN_BI_OFF=1 -> fold base_instance into instanced stream binding offset + firstInstance=0
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("LARECOMP_MLN_BI_OFF"); v = (e && *e && e[0] != '0') ? 1 : 0; }
+    return v;
+}
 static VkSpan vb_span_for(const MlnPipeKey *k, const MlnLowerDraw *d, const MlnLowerState *st, uint32_t s) {
     const MlnLowerVb *vb = &st->vb[s];
     if (!vb->bound || !vb->addr) return (VkSpan){0};
@@ -3236,7 +3241,7 @@ static VkSpan vb_span_for(const MlnPipeKey *k, const MlnLowerDraw *d, const MlnL
     } else {
         uint32_t ic = d->instance_count ? d->instance_count : 1;
         uint32_t div = k ? k->stream_divisor[s] : 0;
-        uint64_t cnt = div ? (uint64_t)ic : (uint64_t)d->first_vertex + d->vertex_count;
+        uint64_t cnt = div ? (uint64_t)(bi_off_mode() ? d->base_instance : 0) + ic : (uint64_t)d->first_vertex + d->vertex_count;
         sz = cnt * (stride ? stride : 16) + maxoff + 16;
     }
     if (sz < 64) sz = 64;
@@ -3297,6 +3302,26 @@ static void draw_dump_state(const MlnLowerDraw *d, const MlnLowerState *st, cons
         if (fe && *fe && (uint32_t)atoi(fe) > 0 && g_frames < (uint32_t)atoi(fe)) return;
     }
     if (!g_df_on) return;
+    {   // b233: compact line for EVERY matching draw: bi + instanced-stream w values at slot bi (the gate inputs a4.w/a5.w)
+        int ki = -1;
+        for (int j = 0; j < g_df_nkeys; j++) if ((uint32_t)(fskey >> 32) == (uint32_t)g_df_keys[j]) { ki = j; break; }
+        if (ki >= 0) {
+            float a4w = -1.f, a5w = -1.f, a5w0 = -1.f, cbt0 = -1.f, cbt1 = -1.f;
+            if (st->uni[0][7].valid && st->uni[0][7].addr) {
+                memcpy(&cbt0, (const void *)(uintptr_t)(st->uni[0][7].addr + 0x20u), 4);
+                memcpy(&cbt1, (const void *)(uintptr_t)(st->uni[0][7].addr + 0x24u), 4);
+            }
+            if (st->vb[2].bound && st->vb[2].addr && st->vb[2].size >= 16u)
+                memcpy(&a5w0, (const void *)(uintptr_t)(st->vb[2].addr + 12u), 4);
+            if (st->vb[1].bound && st->vb[1].addr && (uint64_t)d->base_instance * 16u + 16u <= (uint64_t)st->vb[1].size)
+                memcpy(&a4w, (const void *)(uintptr_t)(st->vb[1].addr + (uint64_t)d->base_instance * 16u + 12u), 4);
+            if (st->vb[2].bound && st->vb[2].addr && (uint64_t)d->base_instance * 16u + 16u <= (uint64_t)st->vb[2].size)
+                memcpy(&a5w, (const void *)(uintptr_t)(st->vb[2].addr + (uint64_t)d->base_instance * 16u + 12u), 4);
+            LOG("[mln] dfskb key=%08x bi=%u a4w=%.2f a5w=%.2f a5w0=%.2f cbt0=%.2f cbt1=%.2f n=%u inst=%u vb2=%llx/%u vs=%llx\n", (uint32_t)(fskey >> 32), d->base_instance, a4w, a5w, a5w0, cbt0, cbt1,
+                d->indexed ? d->index_count : d->vertex_count, d->instance_count, (unsigned long long)st->vb[2].addr, st->vb[2].size,
+                (unsigned long long)sp->vs_code);
+        }
+    }
     {   // b202: match against the key list; 6 dumps per key, 48 total
         int ki = -1;
         for (int i = 0; i < g_df_nkeys; i++) if ((uint32_t)(fskey >> 32) == (uint32_t)g_df_keys[i]) { ki = i; break; }
@@ -3305,9 +3330,9 @@ static void draw_dump_state(const MlnLowerDraw *d, const MlnLowerState *st, cons
         g_df_cnt[ki]++;
     }
     g_df_n++;
-    LOG("[mln] dfsk #%d key=%08x n=%u inst=%u it=%u fv=%u fi=%u flags=%llx vs=%llx fs=%llx gmem=%x/%x cbsz0=%u/%u cbsz1=%u/%u vsc=%llx+%u fsc=%llx+%u vb0=%llx/%u/%u s0=%u\n",
+    LOG("[mln] dfsk #%d key=%08x n=%u inst=%u it=%u fv=%u fi=%u bi=%u flags=%llx vs=%llx fs=%llx gmem=%x/%x cbsz0=%u/%u cbsz1=%u/%u vsc=%llx+%u fsc=%llx+%u vb0=%llx/%u/%u s0=%u\n",
         g_df_n, (uint32_t)(fskey >> 32), d->indexed ? d->index_count : d->vertex_count, d->instance_count, d->index_type, d->first_vertex,
-        d->first_index, sp->flags, (unsigned long long)sp->vs_code, (unsigned long long)sp->fs_code, sp->vs_gmemf,
+        d->first_index, d->base_instance, sp->flags, (unsigned long long)sp->vs_code, (unsigned long long)sp->fs_code, sp->vs_gmemf,
         sp->fs_gmemf, sp->vs_cbuf_size[0], sp->fs_cbuf_size[0], sp->vs_cbuf_size[1], sp->fs_cbuf_size[1],
         (unsigned long long)sp->vs_const_addr, sp->vs_const_size, (unsigned long long)sp->fs_const_addr, sp->fs_const_size,
         (unsigned long long)st->vb[0].addr, st->vb[0].size, st->vb[0].stride, k ? k->stream_stride[0] : 0);
@@ -3354,7 +3379,7 @@ static void draw_dump_state(const MlnLowerDraw *d, const MlnLowerState *st, cons
         uint64_t off = (st->ssbo[0][0].addr - HEAP_BASE) - (uint64_t)g_gmap_tab[0];
         if (off + 64 <= g_gfast_bytes) df_hex("gfast@ssbo0", (uint64_t)(uintptr_t)g_gfast.ptr + off, g_gfast_bytes - (uint32_t)off < 512 ? g_gfast_bytes - (uint32_t)off : 512);
     }
-    for (int s = 0; s < MLN_MAX_VERTEX_STREAMS && s < 4; s++) {
+    for (int s = 0; s < MLN_MAX_VERTEX_STREAMS; s++) {
         if (!st->vb[s].bound || !st->vb[s].addr) continue;
         char tg[16];
         snprintf(tg, sizeof tg, "vb%d", s);
@@ -3398,6 +3423,14 @@ static void draw_dump_state(const MlnLowerDraw *d, const MlnLowerState *st, cons
     if (st->uni[1][2].valid && st->uni[1][2].addr) df_hex("uni1_2(cb5)", st->uni[1][2].addr, st->uni[1][2].size);
     if (st->uni[1][3].valid && st->uni[1][3].addr) df_hex("uni1_3(cb6)", st->uni[1][3].addr, st->uni[1][3].size);
     if (st->uni[1][4].valid && st->uni[1][4].addr) df_hex("uni1_4(cb7)", st->uni[1][4].addr, st->uni[1][4].size);
+    // b228: cb8/cb9 (VF/fragment projection+water constants) - needed to interpret 916ac5ca water VS r10 depth gate
+    // b229: fix VS indices (cb8=uni[0][5], cb9=uni[0][6], cb10=uni[0][7]); b228 mistakenly used uni[0][8]/[9] (=cb11/cb12)
+    if (st->uni[0][5].valid && st->uni[0][5].addr) df_hex("uni0_5(cb8)", st->uni[0][5].addr, st->uni[0][5].size);
+    if (st->uni[1][5].valid && st->uni[1][5].addr) df_hex("uni1_5(cb8)", st->uni[1][5].addr, st->uni[1][5].size);
+    if (st->uni[0][6].valid && st->uni[0][6].addr) df_hex("uni0_6(cb9)", st->uni[0][6].addr, st->uni[0][6].size);
+    if (st->uni[1][6].valid && st->uni[1][6].addr) df_hex("uni1_6(cb9)", st->uni[1][6].addr, st->uni[1][6].size < 2048 ? st->uni[1][6].size : 2048);
+    if (st->uni[0][7].valid && st->uni[0][7].addr) df_hex("uni0_7(cb10)", st->uni[0][7].addr, st->uni[0][7].size);
+    if (st->uni[0][15].valid && st->uni[0][15].addr) df_hex("uni0_15(cb15)", st->uni[0][15].addr, st->uni[0][15].size);
     const MlnLowerTexBind *tb = &st->tex[1][0];
     if (tb->valid && tb->texture) {
         const MlnTexture *mt = tb->texture;
@@ -3854,10 +3887,15 @@ static void vk_draw(void *u, const MlnLowerDraw *d, const MlnLowerState *st) {
         if (!spn.buf) continue;
         VkBuffer b = spn.buf;
         VkDeviceSize bo = spn.off;
+        if (bi_off_mode() && k->stream_divisor[s] && d->base_instance) {
+            uint64_t stride = k->stream_stride[s] ? k->stream_stride[s] : 16;
+            bo += (VkDeviceSize)d->base_instance * stride;
+        }
         vkCmdBindVertexBuffers(cb, s, 1, &b, &bo);
     }
     if (d->indexed) {
         if (!d->index_count) return;
+        uint32_t fbi = bi_off_mode() ? 0u : d->base_instance;
         uint32_t isz = d->index_type == 0 ? 1 : d->index_type == 1 ? 2 : 4;
         if (d->index_type == 3) isz = 4;
         uint64_t need = ((uint64_t)d->first_index + d->index_count) * isz;
@@ -3874,15 +3912,15 @@ static void vk_draw(void *u, const MlnLowerDraw *d, const MlnLowerState *st) {
             uint16_t *o = (uint16_t *)dst.ptr;
             for (uint32_t i = 0; i < n; i++) o[i] = src[i];
             vkCmdBindIndexBuffer(cb, dst.buf, dst.off, VK_INDEX_TYPE_UINT16);
-            if (!mln_nodraw() && !dskip) vkCmdDrawIndexed(cb, n, d->instance_count ? d->instance_count : 1, 0, d->vertex_offset, d->base_instance);
+            if (!mln_nodraw() && !dskip) vkCmdDrawIndexed(cb, n, d->instance_count ? d->instance_count : 1, 0, d->vertex_offset, fbi);
         } else {
             VkSpan ib = span_copy(d->index_addr, (uint32_t)need, 256);
             if (!ib.buf) { MISS(MS_DRAW_IB); return; }
             vkCmdBindIndexBuffer(cb, ib.buf, ib.off, isz == 2 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
-            if (!mln_nodraw() && !dskip) vkCmdDrawIndexed(cb, d->index_count, d->instance_count ? d->instance_count : 1, d->first_index, d->vertex_offset, d->base_instance);
+            if (!mln_nodraw() && !dskip) vkCmdDrawIndexed(cb, d->index_count, d->instance_count ? d->instance_count : 1, d->first_index, d->vertex_offset, fbi);
         }
     } else if (d->vertex_count) {
-        if (!mln_nodraw() && !dskip) vkCmdDraw(cb, d->vertex_count, d->instance_count ? d->instance_count : 1, d->first_vertex, d->first_instance);
+        if (!mln_nodraw() && !dskip) vkCmdDraw(cb, d->vertex_count, d->instance_count ? d->instance_count : 1, d->first_vertex, bi_off_mode() ? 0u : d->first_instance);
     }
     VDBG("draw issued\n");
 }
