@@ -53,7 +53,7 @@ static unsigned char g_pd_i3_c0, g_pd_i3[8];
 typedef struct { MlnTexture *tex; unsigned w, h, fmt, vk; } PassdbgAtt;
 typedef struct {
     VkImage img; VkImageView view; VkFormat fmt;
-    unsigned w, h, levels, layers, is3d, gpu_owned, has_content, wgen;
+    unsigned w, h, levels, layers, is3d, gpu_owned, has_content, wgen, layout_ok;
     unsigned long long data_hash;
 } MlnVkTex;
 
@@ -64,6 +64,12 @@ static unsigned mip, layer, initw, inith, reopenw, reopenh;
 static int active, begins, ends, errors, loadok, lookups, slice_fail, slice_calls;
 
 static MlnVkTex *vk_tex_get(MlnTexture *t) { lookups++; return g_tex + (t - tex); }
+static unsigned initcalls, initimgs[8];
+static void vk_image_init_layout(VkCommandBuffer cb, VkImage img, VkImageAspectFlags asp) {
+    (void)cb; (void)asp;
+    if (initcalls < 8) initimgs[initcalls] = img;
+    initcalls++;
+}
 static VkImageView vk_tex_slice_view(MlnVkTex *t, unsigned lv, unsigned ly, VkFormat f) {
     (void)f;
     slice_calls++;
@@ -142,6 +148,7 @@ static void trial(const char *name, unsigned c0w, unsigned c0h, unsigned c0lv, i
     g_tex[0].w = c0w; g_tex[0].h = c0h; g_tex[0].levels = c0lv;
     MlnLowerState *st = (MlnLowerState *)calloc(1, sizeof *st);
     active = begins = ends = errors = loadok = lookups = slice_fail = slice_calls = 0;
+    initcalls = 0; memset(initimgs, 0, sizeof initimgs);
     mip = layer = initw = inith = reopenw = reopenh = 0;
     g_pd_w = g_pd_h = 0; g_pd_lv = g_pd_ly = 99;
     memset(g_pd_ws, 0, sizeof g_pd_ws); memset(g_pd_hs, 0, sizeof g_pd_hs); memset(g_pd_lvs, 0, sizeof g_pd_lvs);
@@ -184,6 +191,15 @@ static void trial(const char *name, unsigned c0w, unsigned c0h, unsigned c0lv, i
                               "passdump slot1 dims", g_pd_ws[1], second);
             if (!fail_view) check(slice_calls >= 1, name, "slice view used", slice_calls, 1);
         }
+        {   /* b221 (review2-3): first use of a new attachment image transitions UNDEFINED -> GENERAL once */
+            unsigned want_init = (depth_only ? 0u : 1u) + (second ? 1u : 0u) + (depw ? 1u : 0u);
+            check(initcalls == (int)want_init, name, "first-use layout inits", (unsigned)initcalls, want_init);
+            if (depth_only) check(initimgs[0] == (VkImage)(uintptr_t)0x1002, name, "layout init depth img", 0, 0);
+            else {
+                check(initimgs[0] == (VkImage)(uintptr_t)0x1000, name, "layout init c0 img", 0, 0);
+                if (depw) check(initimgs[want_init - 1] == (VkImage)(uintptr_t)0x1002, name, "layout init depth last", 0, 0);
+            }
+        }
         /* 上传中断重开（b215）：同一 renderArea，全部 LOAD */
         st->tex[1][0].valid = 1;
         st->tex[1][0].texture = &tex[3];
@@ -193,13 +209,24 @@ static void trial(const char *name, unsigned c0w, unsigned c0h, unsigned c0lv, i
         check(begins == 2 && ends == 1 && active, name, "reopen begins", (unsigned)begins, 2);
         check(reopenw == wantw && reopenh == wanth, name, "reopen renderArea", reopenw, wantw);
         check(loadok == 1, name, "reopen LOAD", loadok, 1);
+        check(initcalls == (int)((depth_only ? 0u : 1u) + (second ? 1u : 0u) + (depw ? 1u : 0u)), name,
+              "no re-init on reopen", (unsigned)initcalls, 0);
         vk_end_rendering(NULL);
     }
     (void)pre;
     free(st);
 }
 
+static void span_trials(void) {
+    check(mln_linear_track_bytes(1024, 2048, 4) == 7168, "span 1024/2048x4", "span", (unsigned)mln_linear_track_bytes(1024, 2048, 4), 7168);
+    check(mln_linear_track_bytes(1024, 1024, 4) == 4096, "span 1024/1024x4", "span", (unsigned)mln_linear_track_bytes(1024, 1024, 4), 4096);
+    check(mln_linear_track_bytes(1024, 2048, 1) == 1024, "span single row", "span", (unsigned)mln_linear_track_bytes(1024, 2048, 1), 1024);
+    check(mln_linear_track_bytes(1024, 512, 4) == 4096, "span pitch<row", "span", (unsigned)mln_linear_track_bytes(1024, 512, 4), 4096);
+    check(mln_linear_track_bytes(256, 640, 3) == 1536, "span 256/640x3", "span", (unsigned)mln_linear_track_bytes(256, 640, 3), 1536);
+}
+
 int main(void) {
+    span_trials();
     /*           name                c0w  c0h c0lv lv  ly depw second null fail dep_only wantw wanth nobegin */
     trial("c0 mip0",                  1024, 1024, 4, 0, 0, 0,   0,   0, 0, 0,  1024, 1024, 0);
     trial("c0 mip2",                  1024, 1024, 4, 2, 0, 0,   0,   0, 0, 0,   256,  256, 0);
@@ -264,6 +291,7 @@ class ViewExtentTest(unittest.TestCase):
         try:
             pb = body("static VkRenderingInfo g_rb_ri;", "\n}\n") + "}\n"
             br = body("static void vk_begin_render(void *u, const MlnRenderTargets *rt, uint32_t scope_id) {", "\n}\n") + "}\n"
+            hlp = body("static inline uint64_t mln_linear_track_bytes", "\n}\n") + "}\n"
         except ValueError:
             self.skipTest("mln_vk.c text anchors changed - update test_mln_view_extent.py")
         with tempfile.TemporaryDirectory(prefix="nx2m-extent-") as t:
@@ -280,7 +308,7 @@ class ViewExtentTest(unittest.TestCase):
             with open(os.path.join(t, "hle.h"), "w", encoding="utf-8") as f:
                 f.write(BRIDGE)
             with open(os.path.join(t, "extent.c"), "w", encoding="utf-8") as f:
-                f.write(STUB + "\n" + pb + "\n" + br + "\n" + MAIN)
+                f.write(STUB + "\n" + hlp + "\n" + pb + "\n" + br + "\n" + MAIN)
             if os.name == "nt":
                 bat = os.path.join(t, "run.cmd")
                 with open(bat, "w", encoding="utf-8") as f:

@@ -517,6 +517,10 @@ typedef struct MlnVkTex {
     uint32_t bc_bpp;
     uint8_t depth, stencil;
     uint8_t has_content;    // uploaded from guest memory or rendered into
+    // b221 (review2-3): the image's layout is GENERAL (transitioned from UNDEFINED by the upload, a clear, or the
+    // attachment init below).  A brand-new image first used as a render attachment (depth ones never upload) needs the
+    // UNDEFINED -> GENERAL transition before the pass declares initialLayout GENERAL.
+    uint8_t layout_ok;
     uint8_t upload_tried, upload_pending;
     // b76: NVN texture component swizzle (legacy textures.c vk_view): the view carries it as a VkComponentMapping.
     uint32_t swz_sig;       // signature of the mapping vt->view has (0 = identity)
@@ -539,6 +543,10 @@ typedef struct MlnVkTex {
     uint8_t linear_up;
     uint32_t up_row, up_pitch, up_hb, up_layers;  // (guest row/stride the bytes were taken with)
     uint64_t upload_bytes;
+    // b221 (review2-2): guest address span the page write tracking must watch.  upload_bytes is the packed content
+    // length (the hash covers exactly those bytes); with a row pitch > row the last row sits at (hb-1)*pitch + row,
+    // so checking only upload_bytes misses writes to the tail rows.  Set at upload; 0 = fall back to upload_bytes.
+    uint64_t track_bytes;
     uint64_t data_hash;
     uint32_t wgen;
     uint32_t cpuedit_hits;  // b208: LOAD passes where the guest storage of this GPU-owned target was written since the last look
@@ -1031,6 +1039,15 @@ static int mln_twatch_hit(uint64_t addr, int *which) {
     return 0;
 }
 
+// b221 (review2-2): address span of a row-pitched guest image: rows start at y*pitch and each is `row` bytes, so the
+// last byte touched is at (hb-1)*pitch + row.  With pitch == row (or a single row) it is just the packed length.
+static inline uint64_t mln_linear_track_bytes(uint64_t row, uint64_t pitch, uint32_t hb) {
+    if (pitch <= row || hb < 2) return row * hb;
+    return (uint64_t)(hb - 1) * pitch + row;
+}
+// (the length every vk_pages_changed query on this texture watches; hash/data_hash keep using upload_bytes)
+static inline uint64_t mln_track_len(const MlnVkTex *e) { return e->track_bytes ? e->track_bytes : e->upload_bytes; }
+
 // b208: reload=1 is the "CPU wrote this GPU-owned target again" re-upload (legacy upload_for_load): the image already
 // lives in GENERAL and is in use by earlier recorded draws, so no UNDEFINED->GENERAL layout op (that would discard and
 // is a WAR hazard) - an all-commands barrier in program order instead, then the copies (same buffers/paths).
@@ -1079,12 +1096,15 @@ static void vk_tex_upload_now_ex(MlnVkTex *e, int reload) {
         e->up_row = (uint32_t)row; e->up_pitch = up_pitch; e->up_hb = hb; e->up_layers = layers;
         e->up_stride = 0;
         e->upload_bytes = (uint64_t)layer_bytes * layers * d3;
+        e->track_bytes = layers == 1 ? mln_linear_track_bytes(row, pitch, hb) : e->upload_bytes;  // b221 (review2-2)
+        if (t->storage_size && e->track_bytes > t->storage_size) e->track_bytes = t->storage_size;
         e->data_hash = mln_fnv(1469598103934665603ull, dst, (size_t)e->upload_bytes);
         {   // page-tracking baseline for the dynamic refresh (b96)
             uint32_t now = 0;
-            e->wgen = vk_pages_changed(t->storage_addr, e->upload_bytes, 0xFFFFFFFFu, &now) >= 0 ? now : 0;
+            e->wgen = vk_pages_changed(t->storage_addr, mln_track_len(e), 0xFFFFFFFFu, &now) >= 0 ? now : 0;
         }
         if (reload) vk_full_barrier(cb); else vk_image_init_layout(cb, e->img, VK_IMAGE_ASPECT_COLOR_BIT);  // b208: UNDEFINED -> GENERAL
+        e->layout_ok = 1;  // b221 (review2-3)
         VkBufferImageCopy reg;
         memset(&reg, 0, sizeof reg);
         reg.bufferOffset = st.off;
@@ -1133,7 +1153,9 @@ static void vk_tex_upload_now_ex(MlnVkTex *e, int reload) {
     e->up_layers = use_layers;
     e->up_stride = (uint32_t)lsize;
     e->upload_bytes = (uint64_t)use_layers * lsize;
+    e->track_bytes = e->upload_bytes;  // b221 (review2-2): tiled storage is one contiguous span of use_layers * lsize bytes
     if (reload) vk_full_barrier(cb); else vk_image_init_layout(cb, e->img, VK_IMAGE_ASPECT_COLOR_BIT);  // b208: UNDEFINED -> GENERAL
+    e->layout_ok = 1;  // b221 (review2-3)
     uint32_t lv_done = 0;
     for (uint32_t lv = 0; lv < levels; lv++) {
         LevelLayout ll = tegra_level(&tl, lv);
@@ -1164,7 +1186,7 @@ static void vk_tex_upload_now_ex(MlnVkTex *e, int reload) {
             e->data_hash = mln_guest_hash_layers(t, (uint32_t)lsize, use_layers);
             {   // page-tracking baseline for the dynamic refresh (b96)
                 uint32_t now = 0;
-                e->wgen = vk_pages_changed(t->storage_addr, e->upload_bytes, 0xFFFFFFFFu, &now) >= 0 ? now : 0;
+                e->wgen = vk_pages_changed(t->storage_addr, mln_track_len(e), 0xFFFFFFFFu, &now) >= 0 ? now : 0;
             }
             if (e->bc_bpp && g_bcdecodes++ == 0)
                 LOG("[mln] BC CPU decode: fmt=0x%x vf=%d -> vf=%d bpp=%u %ux%u (tex #%u)\n", t->format, (int)e->src_fmt,
@@ -1281,7 +1303,7 @@ static void vk_tex_refresh_dyn(void) {
         int ch = -2;
         if (e->wgen) {
             uint32_t now = 0;
-            ch = vk_pages_changed(t->storage_addr, e->upload_bytes, e->wgen, &now);
+            ch = vk_pages_changed(t->storage_addr, mln_track_len(e), e->wgen, &now);
             if (ch == 0) { if (dbg && (calls % 120) == 0) LOG("[mln] dyntex %u fmt=%#x %ux%u wgen=%u ch=0\n", i, t->format, e->w, e->h, e->wgen); continue; }
             if (ch > 0) { e->wgen = now; mode = 1; }
             else e->wgen = 0;
@@ -1391,11 +1413,11 @@ static void mln_load_check(MlnVkTex *e, uint32_t slot) {
     if (g_loadupload < 0) { const char *q = getenv("LARECOMP_MLN_LOADUPLOAD"); g_loadupload = !!(q && *q && atoi(q) != 0); }
     uint32_t now = 0;
     if (!e->wgen) {  // (no baseline yet: never uploaded / tracking was not there then) take one, nothing to compare against
-        if (vk_pages_changed(t->storage_addr, e->upload_bytes, 0xFFFFFFFFu, &now) < 0) { e->probe_na = 1; g_load_na++; return; }
+        if (vk_pages_changed(t->storage_addr, mln_track_len(e), 0xFFFFFFFFu, &now) < 0) { e->probe_na = 1; g_load_na++; return; }
         e->wgen = now;
         return;
     }
-    int ch = vk_pages_changed(t->storage_addr, e->upload_bytes, e->wgen, &now);
+    int ch = vk_pages_changed(t->storage_addr, mln_track_len(e), e->wgen, &now);
     if (ch < 0) { e->probe_na = 1; g_load_na++; return; }
     g_load_checks++;
     e->wgen = now;
@@ -1728,7 +1750,7 @@ static void mln_wb_drain_locked(uint64_t done) {
             if (t && !vt->depth && !vt->is3d && vt->upload_tried && vt->upload_bytes && vt->up_row && t->storage_addr) {
                 vt->data_hash = mln_tex_guest_hash(vt);
                 uint32_t now = 0;
-                if (vk_pages_changed(t->storage_addr, vt->upload_bytes, 0xFFFFFFFFu, &now) >= 0) vt->wgen = now;
+                if (vk_pages_changed(t->storage_addr, mln_track_len(vt), 0xFFFFFFFFu, &now) >= 0) vt->wgen = now;
             }
         }
         // b201 (LARECOMP_MLN_DYNOWN=1): the GPU wrote this target's texels into guest memory; let the CPU-write
@@ -1753,7 +1775,7 @@ static void mln_wb_drain_locked(uint64_t done) {
                     }
                     vt->data_hash = h;
                     uint32_t now = 0;
-                    vt->wgen = vk_pages_changed(t->storage_addr, vt->upload_bytes, 0xFFFFFFFFu, &now) >= 0 ? now : 0;
+                    vt->wgen = vk_pages_changed(t->storage_addr, mln_track_len(vt), 0xFFFFFFFFu, &now) >= 0 ? now : 0;
                     vt->gpu_owned = 0;
                     static int nlog;
                     if (nlog++ < 16)
@@ -1932,6 +1954,8 @@ static void vk_begin_render(void *u, const MlnRenderTargets *rt, uint32_t scope_
     // b220 (review2-B): the pass renders at the common extent of the views it is given (legacy exec.c pass_w/pass_h =
     // min over the attachments' level extents), not at the base extent of the first attachment's image.
     uint32_t minw = UINT32_MAX, minh = UINT32_MAX;
+    MlnVkTex *att_tex[MLN_MAX_COLOR_ATTACH], *dtex = NULL;  // b221 (review2-3): for the first-use layout init
+    memset(att_tex, 0, sizeof att_tex);
     PassdbgAtt pd_col[MLN_MAX_COLOR_ATTACH], pd_dep;  // (pass debugger: the attachments as passdbg lists them)
     memset(pd_col, 0, sizeof pd_col);
     memset(&pd_dep, 0, sizeof pd_dep);
@@ -1960,6 +1984,7 @@ static void vk_begin_render(void *u, const MlnRenderTargets *rt, uint32_t scope_
             continue;
         }
         fmts[i] = t->fmt;
+        att_tex[i] = t;
         if (i == 0) g_ra_addr0 = (uint64_t)mt->storage_addr;
         { int tw; if (i == 0 && mt->storage_addr && mln_twatch_hit((uint64_t)mt->storage_addr, &tw)) {
             static uint32_t twrt[8];
@@ -2044,6 +2069,7 @@ static void vk_begin_render(void *u, const MlnRenderTargets *rt, uint32_t scope_
         MlnVkTex *t = vk_tex_get(rt->depth);
         if (!t) { MISS(MS_BR_NODEPTH); }
         else {
+            dtex = t;
             t->gpu_owned = 1;
             // b152: a depth view that selects a layer (shadow-map cascades in a 3-array) / level draws into that slice
             uint32_t dlv = 0, dly = 0;
@@ -2141,6 +2167,22 @@ static void vk_begin_render(void *u, const MlnRenderTargets *rt, uint32_t scope_
     g_rb_da = da; g_rb_sa = sa;
     memcpy(g_rb_fmts, fmts, sizeof fmts);
     g_rb_nc = nc; g_rb_dsf = dsf; g_rb_ssf = ssf; g_rb_has_d = has_d ? 1 : 0; g_rb_has_s = has_s ? 1 : 0; g_rb_valid = 0;
+    // b221 (review2-3): a brand-new image first used as a render attachment must be transitioned UNDEFINED -> GENERAL
+    // before the pass (the classic path declares initialLayout GENERAL; depth images never upload, so nothing did it).
+    {
+        VkCommandBuffer cb0 = vk_cmd();
+        for (uint32_t i = 0; i < nc && i < MLN_MAX_COLOR_ATTACH; i++) {
+            MlnVkTex *t = att_tex[i];
+            if (t && !t->layout_ok && ca[i].imageView) {
+                vk_image_init_layout(cb0, t->img, VK_IMAGE_ASPECT_COLOR_BIT);
+                t->layout_ok = 1;
+            }
+        }
+        if (dtex && !dtex->layout_ok && (has_d || has_s) && g_ra_depth_asp) {
+            vk_image_init_layout(cb0, dtex->img, g_ra_depth_asp);
+            dtex->layout_ok = 1;
+        }
+    }
     if (!vk_begin_rendering(vk_cmd(), &ri, fmts, dsf != VK_FORMAT_UNDEFINED ? dsf : ssf, VK_SAMPLE_COUNT_1_BIT)) {
         MISS(MS_BR_BEGIN);
         return;
@@ -2282,6 +2324,7 @@ static void vk_clear_texture(void *u, MlnTexture *t, const MlnTextureView *v, bo
     ri.colorAttachmentCount = 1;
     ri.pColorAttachments = &ca;
     VkFormat fmt = vt->fmt;
+    if (!vt->layout_ok) { vk_image_init_layout(cb, vt->img, VK_IMAGE_ASPECT_COLOR_BIT); vt->layout_ok = 1; }  // b221 (review2-3)
     if (!vk_begin_rendering(cb, &ri, &fmt, VK_FORMAT_UNDEFINED, VK_SAMPLE_COUNT_1_BIT)) { MISS(MS_CLRTEX); return; }
     vt->has_content = 1;
     int32_t rx = 0, ry = 0, rw = cw, rh = ch;
