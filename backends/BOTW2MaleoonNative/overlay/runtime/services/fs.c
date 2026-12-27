@@ -24,6 +24,7 @@
 #include "../coop_session.h"
 #include "../platform.h"
 #include "../save_journal.h"
+#include "../save_mod.h"
 #include "../settings.h"
 
 #define COOP_OVERLAY_DIR "coop/overlay"  // (relative to the version folder, the data root)
@@ -1480,7 +1481,9 @@ static void filesystem(Service *s, IpcReq *req, IpcResp *resp) {
     }
     case 10:  // Commit
         if (!fs->save) break;
-        if (fs->sj && !sj_commit(fs->sj)) LOG("[save] Commit: the journal couldn't be dropped (the save itself is written)\n");
+        // NX2Maleoon save_mod.h: autosave switch / interval throttle / history archive (rolls the window back or commits it)
+        if (fs->sj ? !save_mod_commit(fs->sj, fs->root) : false)
+            LOG("[save] Commit: the journal couldn't be dropped (the save itself is written)\n");
         __atomic_store_n(&save_dirty_ns, 0, __ATOMIC_RELAXED);
         if (save_game_written) save_game_written = false, save_commits++, save_commit_ns = plat_now_ns();
         break;
