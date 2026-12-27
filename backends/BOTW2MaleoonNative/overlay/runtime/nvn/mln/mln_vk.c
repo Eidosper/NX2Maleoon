@@ -530,6 +530,8 @@ typedef struct MlnVkTex {
     uint64_t upload_bytes;
     uint64_t data_hash;
     uint32_t wgen;
+    uint32_t cpuedit_hits;  // b208: LOAD passes where the guest storage of this GPU-owned target was written since the last look
+    uint8_t probe_na;       // b208: vk_pages_changed unavailable for this texture (no page write tracking / outside the heap)
     uint32_t check_frame;
     // b199: GPU->CPU texture write-back (legacy exec.c wb_*).  MLN images only live in Vulkan memory; colour targets
     // the game reads back on the CPU (terrain height tiles 256x256 R16 flag 0x40, water colour, exposure 1x1 ...)
@@ -998,7 +1000,10 @@ static uint64_t mln_guest_hash_layers(const MlnTexture *t, uint32_t lsize, uint3
     return h;
 }
 
-static void vk_tex_upload_now(MlnVkTex *e) {
+// b208: reload=1 is the "CPU wrote this GPU-owned target again" re-upload (legacy upload_for_load): the image already
+// lives in GENERAL and is in use by earlier recorded draws, so no UNDEFINED->GENERAL layout op (that would discard and
+// is a WAR hazard) - an all-commands barrier in program order instead, then the copies (same buffers/paths).
+static void vk_tex_upload_now_ex(MlnVkTex *e, int reload) {
     MlnTexture *t = e->src;
     if (e->depth || !t->storage_addr || !t->storage_size) return;
     const FormatInfo *fi = nvn_format_info(t->format);
@@ -1038,7 +1043,7 @@ static void vk_tex_upload_now(MlnVkTex *e) {
         const uint8_t *src = (const uint8_t *)(uintptr_t)t->storage_addr;
         if (pitch == row) memcpy(dst, src, (size_t)(layer_bytes * layers));
         else for (uint32_t y = 0; y < hb; y++) memcpy(dst + (uint64_t)y * row, src + (uint64_t)y * pitch, (size_t)row);
-        mln_tex_dump_bin(dst, w, h, t->format, layer_bytes, layers);  // b105: LARECOMP_MLN_TEXDUMP
+        if (!reload) mln_tex_dump_bin(dst, w, h, t->format, layer_bytes, layers);  // b105: LARECOMP_MLN_TEXDUMP
         e->linear_up = 1;
         e->up_row = (uint32_t)row; e->up_pitch = up_pitch; e->up_hb = hb; e->up_layers = layers;
         e->up_stride = 0;
@@ -1048,7 +1053,7 @@ static void vk_tex_upload_now(MlnVkTex *e) {
             uint32_t now = 0;
             e->wgen = vk_pages_changed(t->storage_addr, e->upload_bytes, 0xFFFFFFFFu, &now) >= 0 ? now : 0;
         }
-        vk_image_init_layout(cb, e->img, VK_IMAGE_ASPECT_COLOR_BIT);  // UNDEFINED -> GENERAL
+        if (reload) vk_full_barrier(cb); else vk_image_init_layout(cb, e->img, VK_IMAGE_ASPECT_COLOR_BIT);  // b208: UNDEFINED -> GENERAL
         VkBufferImageCopy reg;
         memset(&reg, 0, sizeof reg);
         reg.bufferOffset = st.off;
@@ -1096,7 +1101,7 @@ static void vk_tex_upload_now(MlnVkTex *e) {
     e->up_layers = use_layers;
     e->up_stride = (uint32_t)lsize;
     e->upload_bytes = (uint64_t)use_layers * lsize;
-    vk_image_init_layout(cb, e->img, VK_IMAGE_ASPECT_COLOR_BIT);  // UNDEFINED -> GENERAL
+    if (reload) vk_full_barrier(cb); else vk_image_init_layout(cb, e->img, VK_IMAGE_ASPECT_COLOR_BIT);  // b208: UNDEFINED -> GENERAL
     uint32_t lv_done = 0;
     for (uint32_t lv = 0; lv < levels; lv++) {
         LevelLayout ll = tegra_level(&tl, lv);
@@ -1123,7 +1128,7 @@ static void vk_tex_upload_now(MlnVkTex *e) {
             mln_bc_decode(e->src_fmt, blocks, ll.wb, ll.hb, bpb, (uint8_t *)st.ptr + (uint64_t)l * plain_layer, e->bc_bpp);
         }
         if (lv == 0) {
-            mln_tex_dump_bin(blocks ? blocks : (const uint8_t *)st.ptr, w, h, t->format, layer_bytes, use_layers * lvd);
+            if (!reload) mln_tex_dump_bin(blocks ? blocks : (const uint8_t *)st.ptr, w, h, t->format, layer_bytes, use_layers * lvd);
             e->data_hash = mln_guest_hash_layers(t, (uint32_t)lsize, use_layers);
             {   // page-tracking baseline for the dynamic refresh (b96)
                 uint32_t now = 0;
@@ -1157,6 +1162,8 @@ static void vk_tex_upload_now(MlnVkTex *e) {
                 use_layers, layers, e->bc_bpp);
     }
 }
+
+static void vk_tex_upload_now(MlnVkTex *e) { vk_tex_upload_now_ex(e, 0); }
 
 static void vk_tex_upload(MlnVkTex *e) {
     if (e->upload_tried) return;
@@ -1258,6 +1265,54 @@ static void vk_tex_flush_pending(void) {
     for (uint32_t i = 0; i < g_ntex; i++)
         if (g_tex[i].upload_pending && !g_tex[i].upload_tried) vk_tex_upload(&g_tex[i]);
     VDBG("tex_flush ok\n");
+}
+
+// b208: legacy parity probe+fix - exec.c:4356 calls vk_tex_upload_for_load() on every colour target of a pass whose loadOp
+// is LOAD; upload_texture_impl(t, b, for_rt_load=true) hashes the guest bytes and, when the CPU has written the storage of
+// a write-back target since the GPU's copy (OS page write tracking vk_pages_changed + hash), re-uploads that copy into
+// the image in program order before the pass draws (upstream textures.c #296: height / water clipmap tiles the CPU edits
+// and the GPU draws into).  MLN never did: gpu_owned targets are skipped by vk_tex_refresh_dyn and a LOAD pass keeps the
+// old image.  Here every gpu_owned LOAD colour target is probed (LOG "[mln] cpuedit#...", page tracking; the write-back
+// drain refreshes the baseline after its own memcpy); LARECOMP_MLN_LOADUPLOAD=1 also re-uploads the edited target.
+static uint64_t g_load_checks, g_load_hits, g_load_na, g_load_reup;
+static int g_loadupload = -1;
+
+static void mln_load_check(MlnVkTex *e, uint32_t slot) {
+    MlnTexture *t = e->src;
+    if (!t || !e->has_content || !e->upload_bytes || !t->storage_addr || e->depth || e->is3d || e->probe_na) return;
+    if (t->storage_addr < HEAP_BASE) return;
+    if (g_loadupload < 0) { const char *q = getenv("LARECOMP_MLN_LOADUPLOAD"); g_loadupload = !!(q && *q && atoi(q) != 0); }
+    uint32_t now = 0;
+    if (!e->wgen) {  // (no baseline yet: never uploaded / tracking was not there then) take one, nothing to compare against
+        if (vk_pages_changed(t->storage_addr, e->upload_bytes, 0xFFFFFFFFu, &now) < 0) { e->probe_na = 1; g_load_na++; return; }
+        e->wgen = now;
+        return;
+    }
+    int ch = vk_pages_changed(t->storage_addr, e->upload_bytes, e->wgen, &now);
+    if (ch < 0) { e->probe_na = 1; g_load_na++; return; }
+    g_load_checks++;
+    e->wgen = now;
+    if ((g_load_checks & 0xFFF) == 0)  // (heartbeat: the probe is running; checks tracked targets at LOAD passes)
+        LOG("[mln] loadprobe checks=%llu hits=%llu na=%llu reup=%llu upload=%d\n", (unsigned long long)g_load_checks,
+            (unsigned long long)g_load_hits, (unsigned long long)g_load_na, (unsigned long long)g_load_reup, g_loadupload);
+    if (ch == 0) return;
+    // (the pages were written since the last look: the CPU/game wrote this GPU-owned target's storage, or our own
+    // write-back memcpy of another target sharing the page - the drain refreshes that target's baseline itself.)
+    e->cpuedit_hits++;
+    g_load_hits++;
+    if (g_load_hits <= 48 || (g_load_hits & 255) == 0)
+        LOG("[mln] cpuedit#%llu c%u %ux%u f%#x flags=%#x at %#llx bytes=%llu wb=%u hits=%u reup=%llu\n",
+            (unsigned long long)g_load_hits, slot, e->w, e->h, t->format, t->flags, (unsigned long long)t->storage_addr,
+            (unsigned long long)e->upload_bytes, (unsigned)e->wb_kind, e->cpuedit_hits, (unsigned long long)g_load_reup);
+    if (!g_loadupload) return;
+    uint64_t u0 = g_tex_uploads;
+    vk_tex_upload_now_ex(e, 1);
+    if (g_tex_uploads == u0) return;
+    e->upload_tried = 1; e->upload_pending = 0; e->probe_na = 0;
+    g_load_reup++;
+    if (g_load_reup <= 32)
+        LOG("[mln] load-reupload#%llu %ux%u f%#x at %#llx (%llu bytes) hits=%u\n", (unsigned long long)g_load_reup, e->w, e->h,
+            t->format, (unsigned long long)t->storage_addr, (unsigned long long)e->upload_bytes, e->cpuedit_hits);
 }
 
 // ================================================================ sampler cache (MlnSampler -> VkSampler)
@@ -1508,6 +1563,16 @@ static void mln_wb_drain_locked(uint64_t done) {
                         e->wb, e->hb, (unsigned)e->bpb, (unsigned long long)e->addr, nz, nb, w32[0], w32[1], w32[2],
                         w32[3], w32[4], w32[5], w32[6], w32[7], (unsigned long long)e->seq);
                 }
+            }
+        }
+        // b208: the write-back memcpy above just wrote this target's guest pages - take them as the CPU-write baseline so
+        // the LOAD probe (mln_load_check) does not take our own copy for a CPU edit of the target.
+        if (e->tex < g_ntex) {
+            MlnVkTex *vt = &g_tex[e->tex];
+            MlnTexture *t = vt->src;
+            if (t && !vt->depth && !vt->is3d && vt->upload_bytes && t->storage_addr) {
+                uint32_t now = 0;
+                if (vk_pages_changed(t->storage_addr, vt->upload_bytes, 0xFFFFFFFFu, &now) >= 0) vt->wgen = now;
             }
         }
         // b201 (LARECOMP_MLN_DYNOWN=1): the GPU wrote this target's texels into guest memory; let the CPU-write
@@ -1776,6 +1841,7 @@ static void vk_begin_render(void *u, const MlnRenderTargets *rt, uint32_t scope_
         ca[i].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
         ca[i].imageView = att_view;
         ca[i].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+        if (t->has_content) mln_load_check(t, i);  // b208: CPU-edited LOAD target -> probe / re-upload (legacy upload_for_load)
         ca[i].loadOp = t->has_content ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
         ca[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         t->has_content = 1;
