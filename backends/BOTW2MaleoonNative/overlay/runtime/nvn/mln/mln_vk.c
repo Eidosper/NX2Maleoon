@@ -584,7 +584,12 @@ static VkComponentMapping mln_swz_map_fmt(const uint32_t *s, uint32_t fmt, uint3
     }
     if (mln_fmt_alpha_one(fmt))
         for (int i = 0; i < 4; i++) if (c[i] == 5) c[i] = 1;
-    *sig = 1u | (uint32_t)c[0] | ((uint32_t)c[1] << 4) | ((uint32_t)c[2] << 8) | ((uint32_t)c[3] << 12);
+    // sig is only an in-process view-cache key + log tag (vk_tex_swz_view / vk_tex_arr_view / texview swz).
+    // The old encoding `1u | c0 | c1<<4 | ...` OR-ed 1 into the low nibble, so c0=2 and c0=3 collided:
+    // (2,3,4,5) RGBA and (3,3,4,5) GGBA both gave 0x5433 -> a cached view with the wrong mapping could be reused
+    // (review 2026-12-27 §2.3; not hit in the b205 session). Bit 16 marks "mapping present" so all 4 nibbles are free;
+    // 0 / 0x100 (identity markers above) stay outside the new range (0x10000..0x15555).
+    *sig = 0x10000u | (uint32_t)c[0] | ((uint32_t)c[1] << 4) | ((uint32_t)c[2] << 8) | ((uint32_t)c[3] << 12);
     VkComponentMapping sw = {(VkComponentSwizzle)(c[0] + 1), (VkComponentSwizzle)(c[1] + 1), (VkComponentSwizzle)(c[2] + 1),
                              (VkComponentSwizzle)(c[3] + 1)};
     return sw;
@@ -1353,7 +1358,8 @@ static VkSampler vk_smp_for(const MlnSampler *src) {
 // MLN had none: the b198 A/B (NVN with LARECOMP_NO_WRITEBACK=1) reproduced MLN's missing dense grass, wrong water
 // colour, exposure and Link's foot height - the game reads these targets back on the CPU (terrain height tiles
 // 256x256 R16, flag 0x40, drawn on the GPU and queried by the CPU: upstream textures.c "Link's feet under the ground").
-// Env: LARECOMP_NO_WRITEBACK=1 | LARECOMP_MLN_WB=0 off; LARECOMP_MLN_WBLOG=1 targets; LARECOMP_MLN_WB_MAX=<bytes>;
+// Env: LARECOMP_NO_WRITEBACK (set at all, even "0") off | LARECOMP_MLN_WB unset/""/"0" on, any other non-empty value off
+// (see mln_wb_on below); LARECOMP_MLN_WBLOG=1 targets; LARECOMP_MLN_WB_MAX=<bytes>;
 // LARECOMP_MLN_WB_LINEAR=0; LARECOMP_MLN_WB_DROP=1.
 #define MLN_WB_SMALL 128
 #define MLN_WB_BIG 32
@@ -1381,6 +1387,11 @@ static pthread_mutex_t g_wb_lock = PTHREAD_MUTEX_INITIALIZER;  // (queue on the 
 static void mln_wb_drain_locked(uint64_t done);
 
 static int mln_wb_on(void) {
+    // Env semantics (verified 2026-12-27 against this code; kept as-is on purpose so old scripts don't flip):
+    //   LARECOMP_NO_WRITEBACK set at all, even "0"      -> write-back OFF
+    //   else LARECOMP_MLN_WB unset / "" / "0"           -> ON
+    //   else LARECOMP_MLN_WB any other non-empty value  -> OFF  (so MLN_WB=0 keeps it ON; use MLN_WB=1 or NO_WRITEBACK=1 to disable)
+    // Evaluated once and cached. No script/doc has used LARECOMP_MLN_WB so far; b198 went through LARECOMP_NO_WRITEBACK=1.
     static int on = -1;
     if (on < 0) {
         const char *a = getenv("LARECOMP_NO_WRITEBACK"), *b = getenv("LARECOMP_MLN_WB");
