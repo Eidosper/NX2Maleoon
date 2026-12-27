@@ -1274,7 +1274,22 @@ static void vk_tex_flush_pending(void) {
 // and the GPU draws into).  MLN never did: gpu_owned targets are skipped by vk_tex_refresh_dyn and a LOAD pass keeps the
 // old image.  Here every gpu_owned LOAD colour target is probed (LOG "[mln] cpuedit#...", page tracking; the write-back
 // drain refreshes the baseline after its own memcpy); LARECOMP_MLN_LOADUPLOAD=1 also re-uploads the edited target.
-static uint64_t g_load_checks, g_load_hits, g_load_na, g_load_reup;
+// b209: the hash convention data_hash uses everywhere (upload_now, the write-back drain, this probe): linear targets ->
+// the guest rows packed (pitch stripped), else the raw guest storage of up_layers layers of up_stride bytes.
+static uint64_t mln_tex_guest_hash(MlnVkTex *vt) {
+    MlnTexture *t = vt->src;
+    const uint8_t *src = (const uint8_t *)(uintptr_t)t->storage_addr;
+    if (!vt->linear_up) {
+        uint32_t ls = vt->up_stride ? vt->up_stride : 1, nl = vt->up_layers ? vt->up_layers : 1;
+        return mln_guest_hash_layers(t, ls, nl);
+    }
+    uint64_t h = 1469598103934665603ull;
+    if (vt->up_pitch == vt->up_row) return mln_fnv(h, src, (size_t)vt->upload_bytes);
+    for (uint32_t y = 0; y < vt->up_hb; y++) h = mln_fnv(h, src + (uint64_t)y * vt->up_pitch, vt->up_row);
+    return h;
+}
+
+static uint64_t g_load_checks, g_load_hits, g_load_noise, g_load_na, g_load_reup;
 static int g_loadupload = -1;
 
 static void mln_load_check(MlnVkTex *e, uint32_t slot) {
@@ -1293,17 +1308,22 @@ static void mln_load_check(MlnVkTex *e, uint32_t slot) {
     g_load_checks++;
     e->wgen = now;
     if ((g_load_checks & 0xFFF) == 0)  // (heartbeat: the probe is running; checks tracked targets at LOAD passes)
-        LOG("[mln] loadprobe checks=%llu hits=%llu na=%llu reup=%llu upload=%d\n", (unsigned long long)g_load_checks,
-            (unsigned long long)g_load_hits, (unsigned long long)g_load_na, (unsigned long long)g_load_reup, g_loadupload);
+        LOG("[mln] loadprobe checks=%llu noise=%llu hits=%llu na=%llu reup=%llu upload=%d\n", (unsigned long long)g_load_checks,
+            (unsigned long long)g_load_noise, (unsigned long long)g_load_hits, (unsigned long long)g_load_na,
+            (unsigned long long)g_load_reup, g_loadupload);
     if (ch == 0) return;
-    // (the pages were written since the last look: the CPU/game wrote this GPU-owned target's storage, or our own
-    // write-back memcpy of another target sharing the page - the drain refreshes that target's baseline itself.)
+    // b209: page write tracking alone is noisy (4 KB pages shared with the heap's neighbours / UBO copies / our own
+    // memcpys): a hit counts only when the bytes differ from the last known image content (data_hash: upload, and since
+    // b209 every write-back drain).
+    uint64_t h = mln_tex_guest_hash(e);
+    if (h == e->data_hash) { g_load_noise++; return; }
     e->cpuedit_hits++;
     g_load_hits++;
-    if (g_load_hits <= 48 || (g_load_hits & 255) == 0)
-        LOG("[mln] cpuedit#%llu c%u %ux%u f%#x flags=%#x at %#llx bytes=%llu wb=%u hits=%u reup=%llu\n",
+    if (e->cpuedit_hits == 1 || (e->cpuedit_hits & 63) == 0)
+        LOG("[mln] cpuedit#%llu c%u %ux%u f%#x flags=%#x at %#llx bytes=%llu wb=%u hits=%u hash=%016llx/%016llx reup=%llu\n",
             (unsigned long long)g_load_hits, slot, e->w, e->h, t->format, t->flags, (unsigned long long)t->storage_addr,
-            (unsigned long long)e->upload_bytes, (unsigned)e->wb_kind, e->cpuedit_hits, (unsigned long long)g_load_reup);
+            (unsigned long long)e->upload_bytes, (unsigned)e->wb_kind, e->cpuedit_hits, (unsigned long long)h,
+            (unsigned long long)e->data_hash, (unsigned long long)g_load_reup);
     if (!g_loadupload) return;
     uint64_t u0 = g_tex_uploads;
     vk_tex_upload_now_ex(e, 1);
@@ -1565,12 +1585,14 @@ static void mln_wb_drain_locked(uint64_t done) {
                 }
             }
         }
-        // b208: the write-back memcpy above just wrote this target's guest pages - take them as the CPU-write baseline so
-        // the LOAD probe (mln_load_check) does not take our own copy for a CPU edit of the target.
+        // b208/b209: the write-back memcpy above just wrote this target's guest pages and the image holds exactly those bytes:
+// take them as the CPU-write baseline for the LOAD probe (mln_load_check) - the landed content's hash + these pages'
+// write generation (otherwise our own copy looks like a CPU edit of the target).
         if (e->tex < g_ntex) {
             MlnVkTex *vt = &g_tex[e->tex];
             MlnTexture *t = vt->src;
-            if (t && !vt->depth && !vt->is3d && vt->upload_bytes && t->storage_addr) {
+            if (t && !vt->depth && !vt->is3d && vt->upload_tried && vt->upload_bytes && vt->up_row && t->storage_addr) {
+                vt->data_hash = mln_tex_guest_hash(vt);
                 uint32_t now = 0;
                 if (vk_pages_changed(t->storage_addr, vt->upload_bytes, 0xFFFFFFFFu, &now) >= 0) vt->wgen = now;
             }
