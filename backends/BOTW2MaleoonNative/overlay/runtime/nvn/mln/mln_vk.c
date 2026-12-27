@@ -3383,6 +3383,12 @@ static void draw_dump_state(const MlnLowerDraw *d, const MlnLowerState *st, cons
             df_hex(tg, sp->vs_const_addr + o, 64);
         }
     }
+    // b225: FS push constants (NVN fcb1: fog/scatter coefficients etc.) - vsconst was dumped, fsconst was only ever
+    // visible by its address/size in the dfsk header (fsc=addr+size), never by value
+    if (sp->fs_const_addr && sp->fs_const_size) {
+        uint32_t nb = sp->fs_const_size < 256 ? sp->fs_const_size : 256;
+        df_hex("fsconst", sp->fs_const_addr, nb);
+    }
     if (st->uni[0][0].valid && st->uni[0][0].addr) df_hex("uni0_0(cb3)", st->uni[0][0].addr, st->uni[0][0].size);
     if (st->uni[1][0].valid && st->uni[1][0].addr) df_hex("uni1_0(cb3)", st->uni[1][0].addr, st->uni[1][0].size);
     if (st->uni[0][10].valid && st->uni[0][10].addr) df_hex("uni0_10(cb13)", st->uni[0][10].addr, 32);
@@ -3426,6 +3432,26 @@ static void draw_dump_state(const MlnLowerDraw *d, const MlnLowerState *st, cons
     for (uint32_t tq = 0; tq < sp->fs_ntex && tq < 8; tq++)
         LOG("[mln] dfsk fstexsrc[%u] slot=%u bindless=%u type=%u cbuf=%u off=%x\n", tq, (unsigned)sp->fs_tex[tq].slot,
             (unsigned)sp->fs_tex[tq].bindless, (unsigned)sp->fs_tex[tq].type, (unsigned)sp->fs_tex[tq].cbuf, sp->fs_tex[tq].off);
+    // b225: the fstex[0..7] dump above only covers NVN slots 0..7, but programs bind sparse slots (fog/scatter 4 draws:
+    // t0..t5 -> slots 12,1,10,13,9,14 per fstexsrc) so the textures they really sample were never shown.  Dump the bind
+    // for each unit the program references (fs_tex[tq].slot -> st->tex[1][slot]).
+    for (uint32_t tq = 0; tq < sp->fs_ntex && tq < 8; tq++) {
+        uint32_t sl = sp->fs_tex[tq].slot;
+        if (sl >= MLN_LOWER_TEX_SLOTS) continue;
+        const MlnLowerTexBind *tbu = &st->tex[1][sl];
+        if (!tbu->valid || !tbu->texture) continue;
+        const MlnTexture *mt3 = tbu->texture;
+        const MlnSampler *sm3 = tbu->sampler;
+        LOG("[mln] dfsk fstex_u[%u] slot=%u handle=%x fmt=%x %dx%d L%d D%d lay=%d tgt=%u flags=%x addr=%llx has_view=%u v{sm=%x lv=%d..%d ly=%d..%d fmt=%x swz=%u,%u,%u,%u} smp{%s mf=%u/%u mip=%u wrap=%u,%u,%u lod=%g..%g bias=%g aniso=%g cmp=%u}\n",
+            tq, sl, tbu->handle, mt3->format, (int)mt3->width, (int)mt3->height, (int)mt3->levels, (int)mt3->depth,
+            (int)mt3->layers, (unsigned)mt3->target, mt3->flags, (unsigned long long)mt3->storage_addr, tbu->has_view,
+            tbu->view.setmask, tbu->view.level_min, tbu->view.level_max, tbu->view.layer_min, tbu->view.layer_max,
+            tbu->view.format, tbu->view.swizzle[0], tbu->view.swizzle[1], tbu->view.swizzle[2], tbu->view.swizzle[3],
+            sm3 ? "s" : "-", sm3 ? sm3->min_filter : 0u, sm3 ? sm3->mag_filter : 0u, sm3 ? sm3->mipmap_filter : 0u,
+            sm3 ? sm3->wrap_s : 0u, sm3 ? sm3->wrap_t : 0u, sm3 ? sm3->wrap_r : 0u,
+            sm3 ? (double)sm3->lod_min : 0.0, sm3 ? (double)sm3->lod_max : 0.0, sm3 ? (double)sm3->lod_bias : 0.0,
+            sm3 ? (double)sm3->max_aniso : 0.0, sm3 ? sm3->compare : 0u);
+    }
     // b201: vertex-stage texture units (the grass VS samples a 320x64 R16 table that the FS-only dump never showed)
     for (int tq = 0; tq < 8; tq++) {
         const MlnLowerTexBind *tvb = &st->tex[0][tq];
@@ -3444,6 +3470,24 @@ static void draw_dump_state(const MlnLowerDraw *d, const MlnLowerState *st, cons
     for (uint32_t tq = 0; tq < sp->vs_ntex && tq < 8; tq++)
         LOG("[mln] dfsk vstexsrc[%u] slot=%u bindless=%u type=%u cbuf=%u off=%x\n", tq, (unsigned)sp->vs_tex[tq].slot,
             (unsigned)sp->vs_tex[tq].bindless, (unsigned)sp->vs_tex[tq].type, (unsigned)sp->vs_tex[tq].cbuf, sp->vs_tex[tq].off);
+    // b225: same used-slot dump for the vertex stage (vstex[0..7] has the same slot>7 blind spot)
+    for (uint32_t tq = 0; tq < sp->vs_ntex && tq < 8; tq++) {
+        uint32_t sl = sp->vs_tex[tq].slot;
+        if (sl >= MLN_LOWER_TEX_SLOTS) continue;
+        const MlnLowerTexBind *tvu = &st->tex[0][sl];
+        if (!tvu->valid || !tvu->texture) continue;
+        const MlnTexture *mtv2 = tvu->texture;
+        const MlnSampler *smv = tvu->sampler;
+        LOG("[mln] dfsk vstex_u[%u] slot=%u handle=%x fmt=%x %dx%d L%d D%d lay=%d tgt=%u flags=%x addr=%llx has_view=%u v{sm=%x lv=%d..%d ly=%d..%d fmt=%x swz=%u,%u,%u,%u} smp{%s mf=%u/%u mip=%u wrap=%u,%u,%u lod=%g..%g bias=%g aniso=%g cmp=%u}\n",
+            tq, sl, tvu->handle, mtv2->format, (int)mtv2->width, (int)mtv2->height, (int)mtv2->levels, (int)mtv2->depth,
+            (int)mtv2->layers, (unsigned)mtv2->target, mtv2->flags, (unsigned long long)mtv2->storage_addr, tvu->has_view,
+            tvu->view.setmask, tvu->view.level_min, tvu->view.level_max, tvu->view.layer_min, tvu->view.layer_max,
+            tvu->view.format, tvu->view.swizzle[0], tvu->view.swizzle[1], tvu->view.swizzle[2], tvu->view.swizzle[3],
+            smv ? "s" : "-", smv ? smv->min_filter : 0u, smv ? smv->mag_filter : 0u, smv ? smv->mipmap_filter : 0u,
+            smv ? smv->wrap_s : 0u, smv ? smv->wrap_t : 0u, smv ? smv->wrap_r : 0u,
+            smv ? (double)smv->lod_min : 0.0, smv ? (double)smv->lod_max : 0.0, smv ? (double)smv->lod_bias : 0.0,
+            smv ? (double)smv->max_aniso : 0.0, smv ? smv->compare : 0u);
+    }
 }
 
 // b202: draw-side A/B for chosen FS keys (one capture can try several toggles; each run is one config):
