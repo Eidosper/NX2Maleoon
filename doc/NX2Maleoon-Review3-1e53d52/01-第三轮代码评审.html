@@ -1,0 +1,92 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>NX2Maleoon · 第三轮代码评审</title>
+<style>
+@page{size:A4;margin:0}
+*{box-sizing:border-box} body{margin:0;color:#172e40;background:#e6edef;font:15px/1.66 "Microsoft YaHei","PingFang SC",sans-serif;-webkit-print-color-adjust:exact;print-color-adjust:exact}
+section{position:relative;margin:20px auto;width:210mm;padding:11mm 15mm 10mm;background:white;box-shadow:0 5px 30px #122e4314;min-height:297mm;display:flex;flex-direction:column;page-break-after:always}
+section:last-child{page-break-after:auto}header,footer,.line{display:flex;align-items:center;justify-content:space-between;gap:12px}
+header{border-bottom:1px solid #bfd0d7;padding-bottom:11px;color:#496372;font-size:13px;letter-spacing:.7px}
+.brand{font:bold 17px/1.35 "Segoe UI",Arial;color:#16374c;letter-spacing:.3px}.brand:before{content:'';display:inline-block;width:12px;height:12px;background:#007d76;border-radius:2px;margin-right:10px}
+footer{font:12px/1.5 "Segoe UI","Microsoft YaHei",sans-serif;border-top:1px solid #cbd8dc;padding-top:10px;color:#54707f;margin-top:auto}
+footer b{letter-spacing:1px;color:#12605d}
+main{padding-bottom:15px}.label{font-weight:700;font-size:13px;letter-spacing:2px;color:#00756e;margin:24px 0 6px}h1,h2,h3,p{margin:0}
+h1{font-size:30px;line-height:1.35;letter-spacing:-.4px;color:#102f45;margin-bottom:12px}
+h2{font-size:18px;margin:20px 0 6px;color:#12364c;line-height:1.5}h3{font-size:15.5px;color:#143d50}
+p+p{margin-top:5px}strong{color:#0e3c53}.lead{font-size:16px;line-height:1.72;color:#395365}
+a{color:#006b66;text-decoration:none;border-bottom:1px solid #9ec7c2}code,.num{font:600 .96em "Consolas","Courier New",monospace;color:#075d5a;overflow-wrap:anywhere}
+.call{border-left:4px solid #06796f;padding:13px 16px;background:#e8f5f1;margin:16px 0 12px}.alert{background:#fdf2e5;border-color:#c36a29}.alert b,.hot{color:#974414}
+.ref{color:#506b78;font-size:12.3px;line-height:1.83;margin-top:10px}
+table{border-collapse:collapse;width:100%;margin:9px 0;font-size:14px;line-height:1.62;text-align:left}th,td{padding:8px 9px;vertical-align:top;border-bottom:1px solid #dbe5e7}th{font-size:13px;color:#406273;background:#eef4f5}td:first-child{font-weight:700;color:#173949}td.num{font-size:15px}tr:last-child td{border-bottom:1px solid #c9d9de}
+.cols{display:grid;grid-template-columns:1fr 1fr;gap:15px;margin:13px 0}.cols>div{border-top:3px solid #89b8b5;background:#f3f7f7;padding:12px 14px 14px;font-size:14px}
+.block{display:flex;align-items:flex-start;gap:14px;border-bottom:1px solid #d9e4e6;padding:13px 0}.no{font:600 18px "Consolas",monospace;background:#e6f4f0;color:#006c65;min-width:38px;text-align:center;padding:6px 0;border-radius:3px}
+.banner{padding:19px 21px;margin:17px 0;background:#13364b;color:#e1f1f0}.banner h2{color:#fff;margin:0 0 6px}.banner strong,.banner code{color:#8ee0cf}
+.tag{font-size:12px;font-weight:700;letter-spacing:1px}.diagram{display:grid;grid-template-columns:1fr 28px 1fr 28px 1fr;margin:17px 0;align-items:center;text-align:center}.diagram div{background:#e7f5f1;padding:12px 4px;color:#17665f;border-radius:3px;font-size:13px}.diagram b{display:block;font-size:20px;font-family:"Consolas","Microsoft YaHei",monospace}.diagram i{color:#6f8995;font-style:normal}.diagram .bad{color:#9b471d;background:#fff0df}
+.dense{font-size:14.4px}.dense h2{margin:16px 0 5px}.dense table{font-size:13.8px}.dense .ref{font-size:12px} .tight td{padding:7px 9px}
+@media print{body{background:white}section{margin:0;height:297mm;min-height:0;box-shadow:none}}
+@media screen and (max-width:810px){body{font-size:15px}section{margin:0 auto 10px;padding:22px 5%;width:100%;min-height:0}h1{font-size:25px}.cols{grid-template-columns:1fr}.diagram{grid-template-columns:1fr 14px 1fr 14px 1fr}.diagram b{font-size:16px}header,footer{font-size:11px}.brand{font-size:15px}td,th,.tight td{padding:7px 4px;overflow-wrap:anywhere}table,.dense table{font-size:13px;table-layout:fixed}main{overflow-wrap:anywhere}td.num{font-size:12px}h2{font-size:17px}.block>div{min-width:0}}
+.small{font-size:13.6px;color:#3d5e6d}.dark{color:white}.num{white-space:nowrap}td{overflow-wrap:anywhere}.formula{padding:11px 14px;background:#eff4f6;font:600 14.8px/1.62 Consolas,"Microsoft YaHei",monospace;color:#18515c}table td:first-child{width:21%}.wide td:first-child{width:29%}.diagram .bad b{color:#a84f22}.lead{font-size:16px}p.ref{line-height:1.95} @media screen and (max-width:810px){.num{white-space:normal}.formula{font-size:13px}table td:first-child{width:23%}.diagram div b{font-size:14px}.diagram div{font-size:12px}}
+</style></head><body><section><header><div class="brand">NX2Maleoon</div><div>第三轮代码评审　/　本轮结论</div></header><main class=""><div class="label">增量评审　 /　 cf7ecd3 → 1e53d52</div><h1>先修纹理表扩容，再用抓帧结果定位画面问题</h1><p class="lead">b220 修正了视图尺寸、过期断言和部分索引校验。b221 修正了行距追踪，并补上附件首次布局转换。新风险出现在保存附件地址和使用地址之间。</p>
+<div class="banner"><h2>建议在下一次真机发包前先处理这一处</h2>后续颜色或深度附件可使纹理表搬迁。宿主模拟中，C0 的布局标记写回旧表。两轮共用两张图，初始化从正常的 <strong>2 次</strong> 变成 <strong>3 次</strong>。临时改为保存下标后，两种组合都恢复为 2 次。<br><strong>该结果能说明程序状态写错位置，尚不能解释旧版蓝带或残影。</strong></div>
+<h2>按对下一个决策的影响安排工作</h2>
+<table><tr><th>顺序</th><th>要改或核对什么</th><th>完成判据</th></tr>
+<tr><td>发包前</td><td>消除跨查询保存的纹理指针。检查失败后重试时的内容标志。</td><td>搬迁与不搬迁一致。首次 begin 失败后，新深度图重试仍用 CLEAR。</td></tr>
+<tr><td>抓图前</td><td>按本次有效槽生成文件。固定帧号，拒绝错帧旁证和缺图。</td><td>中间空槽、纯深度均无旧彩图。拉取失败返回非零。</td></tr>
+<tr><td>下一批修复</td><td>上传成功必须覆盖需要的层级。切片创建失败要显式处理。</td><td>零拷贝和部分拷贝不会发布整图成功，失败后能有界恢复。</td></tr>
+<tr><td>单机排期</td><td>先保留无探针的 R-10 对照，再按槽 2 雾带、槽 4 蓝带分开抓帧。</td><td>起止帧与控制状态可追溯。比较基线、改变、恢复三组结果。</td></tr></table>
+<h2>上轮结果已经逐项复查</h2>
+<p>仓库 19 项测试通过，无跳过。另跑上轮脚本，命令、对象、lower 自测和 5 组钩子顺序都通过。新加的故障注入覆盖了固定数组、成功路径和单帧用例没测到的分支。</p>
+<div class="call"><strong>证据范围</strong>　Windows 宿主、Python、MSVC 和 Vulkan 头文件。作者在 0219、0220 记录了交叉构建。本轮没有连接设备、生成补丁包或修改仓库。下文的场景数据均来自作者记录。</div>
+<p class="ref">基线依据　<a href="https://github.com/Eidosper/NX2Maleoon/blob/1e53d52f85e6a4d22c36a41a4a25deb69adeaf26/doc/%E5%AE%9E%E9%AA%8C%E8%AE%B0%E5%BD%95.md#L1621-L1641">0219–0220 离线修复</a>　<a href="https://github.com/Eidosper/NX2Maleoon/blob/1e53d52f85e6a4d22c36a41a4a25deb69adeaf26/doc/%E6%88%90%E5%8A%9F%E7%BB%8F%E9%AA%8C.md#L402-L410">S-046、S-047</a>　<a href="https://github.com/Eidosper/NX2Maleoon/blob/1e53d52f85e6a4d22c36a41a4a25deb69adeaf26/doc/%E4%B8%BB%E7%BA%BF%E4%BB%BB%E5%8A%A1%E4%B9%A6.md#L28-L52">任务书 §0.5</a><br>随后提交 3581ee6 仅更新 README。报告与脚本均按 1e53d52 定位。下划线为固定版本源码链接。</p></main><footer><span>2026.12.27　 /　 1e53d52　 ·　 b221　 /　 0225</span><b>01　/　05</b></footer></section>
+<section><header><div class="brand">NX2Maleoon</div><div>第三轮代码评审　/　内存与布局</div></header><main class="dense"><div class="label">01　 /　 本轮新增风险　 ·　 宿主 A/B</div><h1>查询后续附件时，原来的地址可能失效</h1><p class="lead"><code>vk_begin_render</code> 逐槽查找纹理，最后统一做首次布局转换。<code>g_tex</code> 是可扩容数组。两次查找之间，元素的下标可以不变，地址却可能已变。</p>
+<div class="diagram"><div><b>63 → 64</b>C0 填满表，保存指针</div><i>→</i><div class="bad"><b>64 → 128</b>C1 或深度触发搬迁</div><i>→</i><div class="bad"><b>layout_ok</b>仍经旧地址读写</div></div>
+<p>上图是可能触发的容量边界。源文件第 709 行允许 <code>realloc</code> 搬迁，第 1987 行缓存的指针到第 2175 行才再次使用。即使 C0 已经上传，判断 <code>layout_ok</code> 也要先读这个指针。</p>
+<h2>让第二次查找确定搬迁，隔离分配器的偶然性</h2>
+<p>测试保留两个都有效的数组，第二次查找时复制并切换活动表。选取首次布局尚未设置的 C0，连续开始两轮。下表记录第一轮结束时的标志和两轮合计的初始化调用数。</p>
+<table class="tight wide"><tr><th>场景</th><th>原版活动表 / 旧表</th><th>原版次数</th><th>下标版次数</th></tr>
+<tr><td>不搬迁，分别测两组</td><td>1 / 同一张表</td><td>2</td><td>2</td></tr>
+<tr><td>C0 + C1 搬迁</td><td><b class="hot">0 / 1</b></td><td><b class="hot">3</b></td><td>2</td></tr>
+<tr><td>C0 + 深度搬迁</td><td><b class="hot">0 / 1</b></td><td><b class="hot">3</b></td><td>2</td></tr></table>
+<p class="small">两个数组都未释放，能安全地观察写入位置。真实搬迁后旧地址可能失效，不能预测真机会重复初始化几次，也不能从这项测试推出崩溃概率。</p>
+<h2>最小修改沿用已有写回逻辑</h2>
+<div class="formula">保存　slot[i] = (uint32_t)(t - g_tex) + 1<br>取回　1 ≤ slot[i] ≤ g_ntex 时用 &amp;g_tex[slot[i] - 1]</div>
+<p style="margin-top:10px">数组清零，0 表示无附件。完成所有可能扩容的查询后再取当前元素，检查有效视图。当前实现按尾部追加，若将来支持回收复用，应同时验证资源代际。</p>
+<div class="call"><strong>合并条件</strong>　补颜色加深度、双色、同图重复槽及中间空槽回归。记录实际图像标识，确保每张新图只初始化一次。保留 b215 上传中断重开时的 LOAD。</div>
+<p class="ref"><a href="https://github.com/Eidosper/NX2Maleoon/blob/1e53d52f85e6a4d22c36a41a4a25deb69adeaf26/backends/BOTW2MaleoonNative/overlay/runtime/nvn/mln/mln_vk.c#L707-L712">纹理表扩容 L707–712</a>　<a href="https://github.com/Eidosper/NX2Maleoon/blob/1e53d52f85e6a4d22c36a41a4a25deb69adeaf26/backends/BOTW2MaleoonNative/overlay/runtime/nvn/mln/mln_vk.c#L1644-L1646">已有下标先例 L1644</a>　<a href="https://github.com/Eidosper/NX2Maleoon/blob/1e53d52f85e6a4d22c36a41a4a25deb69adeaf26/backends/BOTW2MaleoonNative/overlay/runtime/nvn/mln/mln_vk.c#L1957-L1987">保存 C0</a>　<a href="https://github.com/Eidosper/NX2Maleoon/blob/1e53d52f85e6a4d22c36a41a4a25deb69adeaf26/backends/BOTW2MaleoonNative/overlay/runtime/nvn/mln/mln_vk.c#L2068-L2074">查深度</a>　<a href="https://github.com/Eidosper/NX2Maleoon/blob/1e53d52f85e6a4d22c36a41a4a25deb69adeaf26/backends/BOTW2MaleoonNative/overlay/runtime/nvn/mln/mln_vk.c#L2171-L2190">重新使用</a>　<a href="https://github.com/Eidosper/NX2Maleoon/blob/1e53d52f85e6a4d22c36a41a4a25deb69adeaf26/tools/tests/test_mln_view_extent.py#L62-L80">固定数组测试</a></p></main><footer><span>2026.12.27　 /　 1e53d52　 ·　 b221　 /　 0225</span><b>02　/　05</b></footer></section>
+<section><header><div class="brand">NX2Maleoon</div><div>第三轮代码评审　/　上传和视图</div></header><main class="dense"><div class="label">02　 /　 沿调用链复查　 ·　 故障注入</div><h1>分别记录布局、内容有效性和上传进度</h1><p class="lead">这些风险有一部分早于 b220。测试从当前源码取出上传、切片和开始渲染的函数，模拟布局描述、临时缓冲和驱动返回值。观察的是主机端控制流。</p>
+<h2>上传中途退出，谁会把它当成成功</h2>
+<table class="tight wide"><tr><th>双 mip 输入</th><th>录入拷贝</th><th>成功计数</th><th>可观察到的状态</th></tr>
+<tr><td>正常对照</td><td>2</td><td>+1</td><td>两级都录入，内容有效</td></tr>
+<tr><td>第 0 级布局无效</td><td>0</td><td class="hot"><b>+1</b></td><td>跳出循环，仍置内容有效</td></tr>
+<tr><td>第 1 级布局无效</td><td>1</td><td class="hot"><b>+1</b></td><td>只完成首级，已更新基线</td></tr>
+<tr><td>第 1 级申请缓冲失败</td><td>1</td><td>+0</td><td>基线已更新，再调入口未重试</td></tr></table>
+<p>把完成条件写成“所需层和 mip 均已录入”。先暂存哈希和页代号，满足条件后再发布。永久不支持、可重试失败和部分有效应有独立结果。重试要沿用已发生的布局转换，避免抹掉已有内容。</p>
+<h2>其他三条路径也会误报状态</h2>
+<div class="block"><div class="no">A</div><div><h3>第一次 begin 被拒绝，第二次却选择 LOAD</h3>新深度图在 begin 之前就置 <code>has_content=1</code>。模拟返回失败，重试读到 LOAD。把本次 CLEAR 产生的内容状态延后到实际成功时发布，保留先前有效内容。</div></div>
+<div class="block"><div class="no">B</div><div><h3>切片创建失败，真实辅助函数退回父视图</h3>128 × 128 基图请求 mip 2，模拟创建失败。原函数仍以父视图开始，区域为 32 × 32。仓库桩直接返回空值，测不到此分支。失败应显式返回，并处理多附件仍有其他有效槽的情况。</div></div>
+<div class="block"><div class="no">C</div><div><h3>3D 切片在绘制与导出时选择了不同的层</h3>基深度 8，mip 2 有两层。合法请求 1 时两边相同。越界请求 3 时视图落在 1，导出仍传 3。用同一份有效 mip、层、尺寸和格式驱动绘制、清除及导出。</div></div>
+<p class="ref"><a href="https://github.com/Eidosper/NX2Maleoon/blob/1e53d52f85e6a4d22c36a41a4a25deb69adeaf26/backends/BOTW2MaleoonNative/overlay/runtime/nvn/mln/mln_vk.c#L1157-L1228">上传循环与入口</a>　<a href="https://github.com/Eidosper/NX2Maleoon/blob/1e53d52f85e6a4d22c36a41a4a25deb69adeaf26/backends/BOTW2MaleoonNative/overlay/runtime/nvn/mln/mln_vk.c#L875-L903">真实切片创建</a>　<a href="https://github.com/Eidosper/NX2Maleoon/blob/1e53d52f85e6a4d22c36a41a4a25deb69adeaf26/tools/tests/test_mln_view_extent.py#L73-L79">切片桩</a>　<a href="https://github.com/Eidosper/NX2Maleoon/blob/1e53d52f85e6a4d22c36a41a4a25deb69adeaf26/backends/BOTW2MaleoonNative/overlay/runtime/nvn/mln/mln_vk.c#L2057-L2113">内容写入</a>　<a href="https://github.com/Eidosper/NX2Maleoon/blob/1e53d52f85e6a4d22c36a41a4a25deb69adeaf26/backends/BOTW2MaleoonNative/overlay/runtime/nvn/mln/mln_vk.c#L4525-L4532">拷贝偏移</a><br>已核实的改进　<a href="https://github.com/Eidosper/NX2Maleoon/blob/1e53d52f85e6a4d22c36a41a4a25deb69adeaf26/backends/BOTW2MaleoonNative/overlay/runtime/nvn/mln/mln_vk.c#L1042-L1049">页追踪跨度</a>已覆盖末行。模拟行宽 16 B、行距 32 B、4 行，追踪 112 B，有效内容 64 B。</p></main><footer><span>2026.12.27　 /　 1e53d52　 ·　 b221　 /　 0225</span><b>03　/　05</b></footer></section>
+<section><header><div class="brand">NX2Maleoon</div><div>第三轮代码评审　/　抓帧可信度</div></header><main class="dense"><div class="label">03　 /　 实验 0215　 ·　 失败经验 F-054、F-056</div><h1>跳过计数增加，为何还能看到完整场景？</h1><p class="lead">现有记录能证明过滤器命中了绘制。要证明某帧某个 pass 没有新写入，还要对上该帧的索引、实际录入的命令和附件原有内容。</p>
+<div class="call alert"><b>先撤下旧结论</b>　0214 把蓝带归给 <code>edf53542</code>。0215 确认命中后连续复测 3 次都没重现，F-056 已撤销归因。任务书 §0.5 仍写“锁定”，建议随回单同步更正。</div>
+<h2>两次抓帧的数字不能直接画等号</h2>
+<div class="diagram"><div><b>2,006</b>b217 · f2451 的 p36</div><i>≠</i><div><b>31,990 ÷ 16</b>b218 · 跨 pass 累计差</div><i>≠</i><div class="bad"><b>f2531</b>p36 实际录入数未知</div></div>
+<p>1,999.375 是每次 present 的平均命中数。索引在过滤之前写入，实际绘制还要经过管线和其他判断。即使本 pass 零录入，LOAD 也可能保留先前结果。F-054 已记录类似现象。</p>
+<h2>先堵住两端实际复现的采证漏洞</h2>
+<table class="tight"><tr><th>位置</th><th>本机复现</th><th>修复与验收</th></tr>
+<tr><td>MLN 导出</td><td>三槽后切到 C0、空、C2，仍把旧 C1 送给导出函数。再切纯深度时还送出旧 C0。</td><td>每次清空记录，按实际有效视图建位图。前述两轮应各有 2、0 张彩图。</td></tr>
+<tr><td>拉图</td><td>选抓生成 p000_c0.png 等。旧 CLI 只请求 p000.png，零张也返回 0。</td><td>显式指定帧、pass 和槽，拒绝空槽及缺图。按运行批次隔离目录。</td></tr>
+<tr><td>旁证 / 控制</td><td>f7 总数文件写 frame 8 仍判完整。发送失败打印 False，退出码仍为 0。</td><td>同一帧仅接收唯一有效总数。检查传输结果，再核实运行时是否命中。</td></tr></table>
+<div class="call"><strong>下一次只抓一个目标</strong>　同帧记录 pass、完整键、过滤前数量、跳过数、失败数、实际录入数和有效写掩码。对同一 image、代际、mip、层记录 LOAD/CLEAR 与前后写者。历史 p036 的 C1 有槽，不能直接套用空槽反例。</div>
+<p class="ref"><a href="https://github.com/Eidosper/NX2Maleoon/blob/1e53d52f85e6a4d22c36a41a4a25deb69adeaf26/doc/%E5%AE%9E%E9%AA%8C%E8%AE%B0%E5%BD%95.md#L1580-L1591">0215 原记录</a>　<a href="https://github.com/Eidosper/NX2Maleoon/blob/1e53d52f85e6a4d22c36a41a4a25deb69adeaf26/doc/%E5%A4%B1%E8%B4%A5%E7%BB%8F%E9%AA%8C.md#L421-L424">F-054 更正</a>　<a href="https://github.com/Eidosper/NX2Maleoon/blob/1e53d52f85e6a4d22c36a41a4a25deb69adeaf26/doc/%E5%A4%B1%E8%B4%A5%E7%BB%8F%E9%AA%8C.md#L437-L440">F-056</a>　<a href="https://github.com/Eidosper/NX2Maleoon/blob/1e53d52f85e6a4d22c36a41a4a25deb69adeaf26/backends/BOTW2MaleoonNative/overlay/runtime/nvn/mln/mln_vk.c#L3515-L3532">过滤前索引</a>　<a href="https://github.com/Eidosper/NX2Maleoon/blob/1e53d52f85e6a4d22c36a41a4a25deb69adeaf26/backends/BOTW2MaleoonNative/overlay/runtime/nvn/mln/mln_vk.c#L3688-L3696">实际录入</a>　<a href="https://github.com/Eidosper/NX2Maleoon/blob/1e53d52f85e6a4d22c36a41a4a25deb69adeaf26/backends/BOTW2MaleoonNative/overlay/runtime/nvn/mln/mln_vk.c#L4839-L4840">累计数</a><br><a href="https://github.com/Eidosper/NX2Maleoon/blob/1e53d52f85e6a4d22c36a41a4a25deb69adeaf26/backends/BOTW2MaleoonNative/overlay/runtime/nvn/mln/mln_vk.c#L4594-L4648">选槽导出</a>　<a href="https://github.com/Eidosper/NX2Maleoon/blob/1e53d52f85e6a4d22c36a41a4a25deb69adeaf26/tools/passdbg_cli.py#L156-L171">索引旁证</a>　<a href="https://github.com/Eidosper/NX2Maleoon/blob/1e53d52f85e6a4d22c36a41a4a25deb69adeaf26/tools/passdbg_cli.py#L495-L527">CLI 拉图</a>　<a href="https://github.com/Eidosper/NX2Maleoon/blob/1e53d52f85e6a4d22c36a41a4a25deb69adeaf26/tools/passdbg_cli.py#L441-L453">控制命令</a></p></main><footer><span>2026.12.27　 /　 1e53d52　 ·　 b221　 /　 0225</span><b>04　/　05</b></footer></section>
+<section><header><div class="brand">NX2Maleoon</div><div>第三轮代码评审　/　真机与架构</div></header><main class="dense"><div class="label">04　 /　 第十三期回单　 ·　 待作者真机复核</div><h1>单台设备，先测稳态，再做有对照的画面实验</h1><p class="lead">先在同一构建做基础冒烟，再把无探针测速与抓图分开。每轮只改变一个条件，恢复后再截图。以下观测来自作者记录，尚无 b221 真机复测结论。</p>
+<h2>第一段　重新建立 R-10 同口径基线</h2>
+<p>7.6 与 25–28 fps 是旧版、不同口径的参考值。<code>csT</code> 只统计计算相关路径，无法给出整帧 CPU 上限。两个后端各取 <strong>3 × 60 秒</strong>，使用状态中的 present 计数差除以实际秒数，保留三窗和中位数。</p>
+<p>先分开量命令转换、资源查找、管线创建、提交等待、GPU 时间和呈现。若查找耗时占主导，就只测一处缓存。若等待占主导，先查依赖与重开次数。没有 GPU 时间时单列未知。</p>
+<h2>第二段　按新证据选择点位</h2>
+<table class="tight"><tr><th>目标</th><th>本轮可用证据</th><th>下一次做什么</th></tr>
+<tr><td>槽 2 远雾<br>0223</td><td>NVN 跳过 c93c9179 后雾带消失。历史表同键在两个深度相关 pass 出现。</td><td>先对齐 MLN 的两处输入与输出，区分上游深度依赖与实际雾合成，再试单槽屏蔽。</td></tr>
+<tr><td>槽 2 岩壁<br>0224</td><td>包含树冠和高草的区域均值反高 11.40。a0 远山未见整块缺失。</td><td>岩壁、树冠与天空分区比较，先避开日照漂移，保留原分辨率。</td></tr>
+<tr><td>槽 4 蓝带<br>0215 / 0222</td><td>单键归因已撤销。a270 绿色残影复核未重现。</td><td>先核对帧与旧内容。残影保留观察，复现时再取相邻帧。</td></tr>
+<tr><td>槽 3 苔蔓<br>0225</td><td>MLN 局部灰度中位数 35.42，NVN 为 53.98。槽 5 是室内。</td><td>分别量叶缘覆盖率、透出的背景与叶片亮度，再查 mip、透明度和光照。</td></tr>
+<tr><td>读档遮罩<br>0218</td><td>快照链曾出现，稳态仅采样。2 位 alpha 可展开为 0、85、170、255。</td><td>核对写后与采样前的同一资源。若二者都正常，继续看实际绑定、混合和后续遮盖。</td></tr></table>
+<h2>架构选择要等计时结果</h2>
+<p>保留 MLN 的录制、lower 和 Vulkan 执行边界。借用 XT Deck 的稳态分段方法和仓库马良参考文档的资源复用检查。先用相同命令序列和结果校验评估缓存收益，再决定是否投入另一条执行路径。</p>
+<p class="ref"><a href="https://github.com/Eidosper/NX2Maleoon/blob/1e53d52f85e6a4d22c36a41a4a25deb69adeaf26/backends/BOTW2MaleoonNative/overlay/runtime/nvn/mln/mln_vk.c#L4420-L4474">计时范围</a>　<a href="https://github.com/Eidosper/NX2Maleoon/blob/1e53d52f85e6a4d22c36a41a4a25deb69adeaf26/backends/BOTW2MaleoonNative/overlay/runtime/hle/ohos_pad.c#L498-L508">状态帧数</a>　<a href="https://github.com/Eidosper/NX2Maleoon/blob/1e53d52f85e6a4d22c36a41a4a25deb69adeaf26/doc/%E5%AE%9E%E9%AA%8C%E8%AE%B0%E5%BD%95.md#L1651-L1677">0222–0225</a>　<a href="https://github.com/Eidosper/NX2Maleoon/blob/1e53d52f85e6a4d22c36a41a4a25deb69adeaf26/doc/HY41%E4%BB%BB%E5%8A%A1%E5%9B%9E%E5%8D%95/HY41F-3D%E5%9C%BA%E6%99%AFpass%E7%BB%9F%E8%AE%A1-nvn.md#L44-L91">两处深度相关 pass</a>　<a href="https://github.com/Eidosper/NX2Maleoon/blob/1e53d52f85e6a4d22c36a41a4a25deb69adeaf26/doc/%E5%AE%9E%E9%AA%8C%E8%AE%B0%E5%BD%95.md#L1605-L1618">遮罩记录</a>　<a href="https://github.com/Eidosper/NX2Maleoon/blob/1e53d52f85e6a4d22c36a41a4a25deb69adeaf26/doc/%E9%A9%AC%E8%89%AF%E6%9E%B6%E6%9E%84%E5%8F%82%E8%80%83%E9%A1%B9%E7%9B%AE%E5%88%86%E6%9E%90-2026-12-27.md#L162-L184">架构参考</a><br>随包提供离线回归清单、真机复核卡、源码与实验索引。命令在 NX2Maleoon 根目录执行。</p></main><footer><span>2026.12.27　 /　 1e53d52　 ·　 b221　 /　 0225</span><b>05　/　05</b></footer></section></body></html>
