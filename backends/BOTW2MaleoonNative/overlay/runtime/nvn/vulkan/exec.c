@@ -3481,6 +3481,13 @@ void vk_wb_forget(uint64_t lo, uint64_t hi) {
             (unsigned long long)hi, n, (unsigned long long)k);
 }
 
+// b210 (LARECOMP_LOG_WB_DIG=1): digest of the bytes a write-back just landed in guest memory (same FNV-1a 64 and
+// byte order as MLN's wbdig: row-pitched targets -> the hb rows of wb*bpb bytes; else the contiguous wb*hb*bpb block).
+static uint64_t wb_dig_rows(const uint8_t *p, size_t n, uint64_t h, size_t *nz) {
+    for (size_t i = 0; i < n; i++) { uint8_t c = p[i]; *nz += c != 0; h = (h ^ c) * 1099511628211ull; }
+    return h;
+}
+
 static void wb_apply(uint64_t done) {
     if (!wb_ptr) return;
     pthread_mutex_lock(&wb_lock);
@@ -3506,6 +3513,41 @@ static void wb_apply(uint64_t done) {
             for (uint32_t y = 0; y < e->hb; y++)
                 memcpy((uint8_t *)(uintptr_t)(e->addr + y * e->pitch), wb_ptr + (size_t)e->off + (size_t)y * e->wb * e->bpb, (size_t)e->wb * e->bpb);
         else tegra_swizzle(wb_ptr + (size_t)e->off, (uint8_t *)(uintptr_t)e->addr, e->wb, e->hb, 1, e->bpb, e->bh, 0);
+        {   // b210 (LARECOMP_LOG_WB_DIG=1): cross-backend write-back content digest (compare with MLN's "[mln] wbdig")
+            static int dg = -1;
+            if (dg < 0) { const char *q = getenv("LARECOMP_LOG_WB_DIG"); dg = q && *q && strcmp(q, "0") != 0; }
+            if (dg && (size_t)e->wb * e->hb * e->bpb >= 1024) {
+                static uint64_t dg_key[128];
+                static uint32_t dg_cnt[128];
+                static uint8_t dg_zero[128];
+                static int dg_nk;
+                int di = -1;
+                for (int i = 0; i < dg_nk; i++) if (dg_key[i] == e->addr) { di = i; break; }
+                if (di < 0 && dg_nk < 128) { di = dg_nk++; dg_key[di] = e->addr; dg_cnt[di] = 0; dg_zero[di] = 2; }
+                if (di >= 0) {
+                    size_t nz = 0, nb = 0, rn = (size_t)e->wb * e->bpb;
+                    uint64_t h = 1469598103934665603ull;
+                    if (e->pitch) {
+                        for (uint32_t y = 0; y < e->hb; y++) {
+                            size_t z = 0;
+                            h = wb_dig_rows(wb_ptr + (size_t)e->off + (size_t)y * rn, rn, h, &z);
+                            nz += z; nb += rn;
+                        }
+                    } else {
+                        h = wb_dig_rows((const uint8_t *)(uintptr_t)e->addr, rn * (size_t)e->hb, h, &nz);
+                        nb = rn * (size_t)e->hb;
+                    }
+                    uint8_t zero = nz == 0;
+                    dg_cnt[di]++;
+                    if (dg_cnt[di] <= 3 || (dg_cnt[di] & 255u) == 0 || zero != dg_zero[di]) {
+                        dg_zero[di] = zero;
+                        LOG("[wb] wbdig#%u %ux%u bpb=%u f%#x at %#llx nz=%zu/%zu fnv=%016llx frame=%llu\n", dg_cnt[di], e->wb,
+                            e->hb, e->bpb, e->fmt, (unsigned long long)e->addr, nz, nb, (unsigned long long)h,
+                            (unsigned long long)renderer_present_count());
+                    }
+                }
+            }
+        }
         {   // LARECOMP_LOG_WB_NAN=1: the auto exposure's small targets - inf / NaN in them, and a black frame (the
             // 2x2 luminance of the previous image near 0) with the 12x1 parameters and the 1x1 average at that point
             static int on = -1;

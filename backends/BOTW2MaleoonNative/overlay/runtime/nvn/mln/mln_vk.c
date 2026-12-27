@@ -40,7 +40,8 @@ static int g_log_dfonly = -1;
 static int mln_log_drop(const char *s) {
     if (g_log_dfonly < 0) { const char *e = getenv("LARECOMP_MLN_DF_ONLY"); g_log_dfonly = (e && *e && atoi(e)) ? 1 : 0; }
     if (!g_log_dfonly) return 0;
-    return !(strstr(s, "dfsk") || strstr(s, "force") || strstr(s, "d256") || strstr(s, "wbdata") ||
+    return !(strstr(s, "dfsk") || strstr(s, "fforce") || strstr(s, "force") || strstr(s, "d256") || strstr(s, "htd") || strstr(s, "wbdata") ||
+             strstr(s, "wbdig") ||
              strstr(s, "write-back") || strstr(s, "wbstats") || strstr(s, "present#") || strstr(s, "begin_render"));
 }
 #undef LOG
@@ -82,6 +83,7 @@ static uint32_t g_miss_src[MS_N];
 #define MISS(site) do { g_missing++; g_miss_src[site]++; } while (0)
 static uint32_t g_desc_fix, g_desc_miss;
 static uint32_t g_ra_w, g_ra_h, g_ra_ncolor;
+static uint64_t g_ra_addr0;  // b211: colour attachment 0's guest storage address (htd probe)
 static VkFormat g_ra_cf[MLN_MAX_COLOR_ATTACH];  // b67: the view formats of the pass actually begun (UNDEFINED = no view)
 static VkFormat g_ra_dsf;
 static uint32_t g_ra_cmask;                    // b67: slots with a view
@@ -1000,6 +1002,26 @@ static uint64_t mln_guest_hash_layers(const MlnTexture *t, uint32_t lsize, uint3
     return h;
 }
 
+// b214: LARECOMP_MLN_TWATCH=<hex>[,<hex>...] - follow named guest textures (upload, refresh decision, RT use, t0 binds).
+// 0 = no; 1..8 = index+1 of the watched address.
+static int mln_twatch_hit(uint64_t addr, int *which) {
+    static int init; static uint64_t a[8]; static int n;
+    if (!init) {
+        init = 1;
+        const char *e = getenv("LARECOMP_MLN_TWATCH");
+        while (e && *e && n < 8) {
+            while (*e == ' ' || *e == ',') e++;
+            if (!*e) break;
+            char *end;
+            uint64_t v = strtoull(e, &end, 16);
+            if (end == e) break;
+            a[n++] = v; e = end;
+        }
+    }
+    for (int i = 0; i < n; i++) if (a[i] == addr) { if (which) *which = i; return 1; }
+    return 0;
+}
+
 // b208: reload=1 is the "CPU wrote this GPU-owned target again" re-upload (legacy upload_for_load): the image already
 // lives in GENERAL and is in use by earlier recorded draws, so no UNDEFINED->GENERAL layout op (that would discard and
 // is a WAR hazard) - an all-commands barrier in program order instead, then the copies (same buffers/paths).
@@ -1067,6 +1089,7 @@ static void vk_tex_upload_now_ex(MlnVkTex *e, int reload) {
         vk_full_barrier(cb);
         e->has_content = 1;
         g_tex_uploads++;
+        { int tw; if (mln_twatch_hit(t->storage_addr, &tw)) LOG("[mln] twatch up%d lin=1 %ux%u fmt=%x flags=%x bytes=%llu hash=%016llx wgen=%u reload=%d\n", tw, w, h, t->format, t->flags, (unsigned long long)e->upload_bytes, (unsigned long long)e->data_hash, e->wgen, reload); }
         return;
     }
     TexLayout tl;
@@ -1155,6 +1178,7 @@ static void vk_tex_upload_now_ex(MlnVkTex *e, int reload) {
     vk_full_barrier(cb);
     e->has_content = 1;
     g_tex_uploads++;
+    { int tw; if (mln_twatch_hit(t->storage_addr, &tw)) LOG("[mln] twatch up%d lin=0 %ux%u fmt=%x flags=%x bytes=%llu hash=%016llx wgen=%u lv=%u reload=%d\n", tw, w, h, t->format, t->flags, (unsigned long long)e->upload_bytes, (unsigned long long)e->data_hash, e->wgen, lv_done, reload); }
     {
         static uint32_t nmip;
         if (nmip++ < 24)
@@ -1195,6 +1219,24 @@ static void vk_tex_refresh_dyn(void) {
     for (uint32_t i = 0; i < g_ntex; i++) {
         MlnVkTex *e = &g_tex[i];
         MlnTexture *t = e->src;
+        if (t && t->storage_addr) {  // b214 twatch: the refresh decision for a watched texture (logged when it changes)
+            int tw;
+            if (mln_twatch_hit((uint64_t)t->storage_addr, &tw)) {
+                static uint64_t th[8]; static uint32_t twg[8], tbits[8]; static int tinit[8], tcnt[8];
+                uint32_t bits = (e->depth ? 1u : 0u) | (e->upload_tried ? 2u : 0u) | (e->has_content ? 4u : 0u) |
+                                (e->upload_bytes ? 8u : 0u) | (e->gpu_owned ? 16u : 0u) | (e->is3d ? 32u : 0u) |
+                                (e->linear_up ? 64u : 0u) | (e->wgen ? 128u : 0u) | (dynall ? 256u : 0u) | (off ? 512u : 0u);
+                uint32_t wg = e->wgen ? e->wgen : 0;
+                if (!tinit[tw] || th[tw] != e->data_hash || twg[tw] != wg || tbits[tw] != bits) {
+                    tinit[tw] = 1; th[tw] = e->data_hash; twg[tw] = wg; tbits[tw] = bits;
+                    LOG("[mln] twatch rf%d calls=%u bits=%x (depth=%u tried=%u hc=%u upb=%llu go=%u 3d=%u lin=%u wgen=%u dyn=%u) flags=%x fmt=%x %ux%u hash=%016llx\n",
+                        tw, calls, bits, e->depth, e->upload_tried, e->has_content, (unsigned long long)e->upload_bytes,
+                        e->gpu_owned, e->is3d, e->linear_up, e->wgen, dynall, t->flags, t->format, e->w, e->h,
+                        (unsigned long long)e->data_hash);
+                }
+                tcnt[tw]++;
+            }
+        }
         if (!t || e->depth || !e->upload_tried || !e->has_content || !e->upload_bytes || !t->storage_addr) continue;
         // b199: legacy behaviour (textures.c upload_texture_impl): every CPU-writable texture is re-checked, not only
         // the linear flag 0x50 ones - BOTW rewrites non-linear tiled textures on the CPU too (terrain height tiles
@@ -1265,6 +1307,47 @@ static void vk_tex_flush_pending(void) {
     for (uint32_t i = 0; i < g_ntex; i++)
         if (g_tex[i].upload_pending && !g_tex[i].upload_tried) vk_tex_upload(&g_tex[i]);
     VDBG("tex_flush ok\n");
+}
+
+// b215: a texture first bound (sampled) inside a render pass was only uploaded after the pass ended: vk_tex_get defers
+// the copy while rendering (upload_pending) and vk_tex_flush_pending only runs outside passes -> the draws that first
+// used it sampled an all-zero image.  The height-tile fill chain reads its pooled 256x256 R16 sources that way (the
+// first tile-fill pass that binds a pool tile samples zeros; tiles 1/2 are filled last, straight from pool tiles).
+// Break the pass, upload the textures the draw needs, re-begin the pass with LOAD (what was drawn so far is kept).
+static VkRenderingInfo g_rb_ri;
+static VkRenderingAttachmentInfo g_rb_ca[MLN_MAX_COLOR_ATTACH], g_rb_da, g_rb_sa;
+static VkFormat g_rb_fmts[MLN_MAX_COLOR_ATTACH], g_rb_dsf, g_rb_ssf;
+static uint32_t g_rb_nc;
+static int g_rb_has_d, g_rb_has_s, g_rb_valid, g_rb_breaks;
+static void vk_pass_break_for_upload(const MlnLowerState *st) {
+    if (!g_rb_valid || !vk_rendering_active()) return;
+    VkCommandBuffer cb = vk_cmd();
+    vk_end_rendering(cb);
+    for (int s = 0; s < 2; s++)
+        for (int q = 0; q < MLN_LOWER_TEX_SLOTS; q++) {
+            const MlnLowerTexBind *tb = &st->tex[s][q];
+            if (tb->valid && tb->texture) vk_tex_get(tb->texture);  // creates + uploads now (not rendering any more)
+        }
+    vk_tex_flush_pending();
+    for (uint32_t i = 0; i < g_rb_nc && i < MLN_MAX_COLOR_ATTACH; i++) g_rb_ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+    if (g_rb_has_d) g_rb_da.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+    if (g_rb_has_s) g_rb_sa.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+    g_rb_ri.colorAttachmentCount = g_rb_nc;
+    g_rb_ri.pColorAttachments = g_rb_nc ? g_rb_ca : NULL;
+    g_rb_ri.pDepthAttachment = g_rb_has_d ? &g_rb_da : NULL;
+    g_rb_ri.pStencilAttachment = g_rb_has_s ? &g_rb_sa : NULL;
+    g_rb_valid = 0;
+    if (!vk_begin_rendering(cb, &g_rb_ri, g_rb_fmts, g_rb_dsf != VK_FORMAT_UNDEFINED ? g_rb_dsf : g_rb_ssf,
+                            VK_SAMPLE_COUNT_1_BIT)) {
+        LOG("[mln] pass-break: re-begin failed %ux%u nc=%u dsf=%x\n", g_rb_ri.renderArea.extent.width,
+            g_rb_ri.renderArea.extent.height, g_rb_nc, (unsigned)g_rb_dsf);
+        return;
+    }
+    g_rb_valid = 1;
+    g_rb_breaks++;
+    if (g_rb_breaks <= 24 || (g_rb_breaks % 256) == 0)
+        LOG("[mln] pass-break#%u %ux%u nc=%u dsf=%x\n", g_rb_breaks, g_rb_ri.renderArea.extent.width,
+            g_rb_ri.renderArea.extent.height, g_rb_nc, (unsigned)g_rb_dsf);
 }
 
 // b208: legacy parity probe+fix - exec.c:4356 calls vk_tex_upload_for_load() on every colour target of a pass whose loadOp
@@ -1560,6 +1643,48 @@ static void mln_wb_drain_locked(uint64_t done) {
                                  : (uint64_t)e->wb * e->hb * e->bpb;
         uint32_t s32 = span > 0x7fffffffu ? 0x7fffffffu : (uint32_t)span;
         span_invalidate(e->addr, s32);  // guest snapshots: the CPU now sees the GPU's texels
+        // b210 (LARECOMP_MLN_WBDIG=1): digest of the landed bytes, to compare write-back CONTENT with NVN legacy's
+        // write-backs of the same guest target (same FNV-1a 64, same byte order: row-pitched targets -> the hb rows of
+        // wb*bpb bytes as memcpy'd above; else the contiguous wb*hb*bpb block now in guest memory).  Logs the first 3
+        // drains per address, every 256th, and whenever the all-zero state changes.
+        {
+            static int dig_on = -1;
+            if (dig_on < 0) dig_on = env_flag("LARECOMP_MLN_WBDIG");
+            if (dig_on && (size_t)e->wb * e->hb * e->bpb >= 1024) {
+                static uint64_t dg_key[128];
+                static uint32_t dg_cnt[128];
+                static uint8_t dg_zero[128];
+                static int dg_nk;
+                int di = -1;
+                for (int i = 0; i < dg_nk; i++) if (dg_key[i] == e->addr) { di = i; break; }
+                if (di < 0 && dg_nk < 128) { di = dg_nk++; dg_key[di] = e->addr; dg_cnt[di] = 0; dg_zero[di] = 2; }
+                if (di >= 0) {
+                    size_t nz = 0, nb = 0;
+                    uint64_t h = 1469598103934665603ull;
+                    uint32_t fmt = 0;
+                    if (e->tex < g_ntex && g_tex[e->tex].src) fmt = (uint32_t)g_tex[e->tex].src->format;
+                    if (e->pitch) {
+                        for (uint32_t y = 0; y < e->hb; y++) {
+                            const uint8_t *row = dst + (uint64_t)y * e->pitch;
+                            size_t rn = (size_t)e->wb * e->bpb;
+                            for (size_t q = 0; q < rn; q++) { uint8_t c = row[q]; nz += c != 0; h = (h ^ c) * 1099511628211ull; }
+                            nb += rn;
+                        }
+                    } else {
+                        nb = (size_t)e->wb * e->hb * e->bpb;
+                        for (size_t q = 0; q < nb; q++) { uint8_t c = dst[q]; nz += c != 0; h = (h ^ c) * 1099511628211ull; }
+                    }
+                    uint8_t zero = nz == 0;
+                    dg_cnt[di]++;
+                    if (dg_cnt[di] <= 3 || (dg_cnt[di] & 255u) == 0 || zero != dg_zero[di]) {
+                        dg_zero[di] = zero;
+                        LOG("[mln] wbdig#%u %ux%u bpb=%u f%#x at %#llx nz=%zu/%zu fnv=%016llx seq=%llu\n", dg_cnt[di], e->wb,
+                            e->hb, (unsigned)e->bpb, fmt, (unsigned long long)e->addr, nz, nb, (unsigned long long)h,
+                            (unsigned long long)e->seq);
+                    }
+                }
+            }
+        }
         // b201 (LARECOMP_MLN_WBSTAT=1): what the GPU actually wrote into the tile -- zero/garbage or real data
         {
             static int stat_on = -1;
@@ -1779,6 +1904,7 @@ static void vk_begin_render(void *u, const MlnRenderTargets *rt, uint32_t scope_
     if (vk_rendering_active()) {
         VkCommandBuffer cb0 = vk_cmd();
         vk_end_rendering(cb0);
+        g_rb_valid = 0;
         vk_full_barrier(cb0);
         mln_wb_queue_scope(cb0);  // b199: pass closed without end_render hook -> still write its targets back
     }
@@ -1799,6 +1925,7 @@ static void vk_begin_render(void *u, const MlnRenderTargets *rt, uint32_t scope_
     memset(pd_col, 0, sizeof pd_col);
     memset(&pd_dep, 0, sizeof pd_dep);
     int pd_has_dep = 0;
+    g_ra_addr0 = 0;
     for (uint32_t i = 0; i < nc; i++) {
         fmts[i] = VK_FORMAT_UNDEFINED;
         MlnTexture *mt = rt->color[i];
@@ -1821,6 +1948,15 @@ static void vk_begin_render(void *u, const MlnRenderTargets *rt, uint32_t scope_
             continue;
         }
         fmts[i] = t->fmt;
+        if (i == 0) g_ra_addr0 = (uint64_t)mt->storage_addr;
+        { int tw; if (i == 0 && mt->storage_addr && mln_twatch_hit((uint64_t)mt->storage_addr, &tw)) {
+            static uint32_t twrt[8];
+            if (twrt[tw]++ < 6)
+                LOG("[mln] twatch rt%d #%u %ux%u fmt=%x flags=%x target=%u lv=%u lay=%u hc=%u go=%u wgen=%u hash=%016llx\n",
+                    tw, twrt[tw], (unsigned)mt->width, (unsigned)mt->height, mt->format, mt->flags, (unsigned)mt->target,
+                    (unsigned)mt->levels, (unsigned)mt->layers, t->has_content, t->gpu_owned, t->wgen,
+                    (unsigned long long)t->data_hash);
+        } }
         VkImageView att_view = t->view;
         uint32_t att_fmt = mt->format;
         // b108: the render target is bound through a view that overrides the format (NVN's sRGB twin, setmask & 4).
@@ -1962,10 +2098,18 @@ static void vk_begin_render(void *u, const MlnRenderTargets *rt, uint32_t scope_
     ri.pStencilAttachment = has_s ? &sa : NULL;
     ring_push(1, rw, rh, ((uint64_t)nc << 32) | (uint32_t)(nc ? fmts[0] : 0), dsf);
     VDBG("begin_render pass %ux%u nc=%u f0=%d df=%d\n", rw, rh, nc, (int)fmts[0], (int)dsf);
+    // b215: remember the pass so a pending texture upload can break it and re-begin with LOAD (vk_pass_break_for_upload)
+    memcpy(&g_rb_ri, &ri, sizeof ri);
+    g_rb_ri.pColorAttachments = NULL; g_rb_ri.pDepthAttachment = NULL; g_rb_ri.pStencilAttachment = NULL;
+    memcpy(g_rb_ca, ca, sizeof ca);
+    g_rb_da = da; g_rb_sa = sa;
+    memcpy(g_rb_fmts, fmts, sizeof fmts);
+    g_rb_nc = nc; g_rb_dsf = dsf; g_rb_ssf = ssf; g_rb_has_d = has_d ? 1 : 0; g_rb_has_s = has_s ? 1 : 0; g_rb_valid = 0;
     if (!vk_begin_rendering(vk_cmd(), &ri, fmts, dsf != VK_FORMAT_UNDEFINED ? dsf : ssf, VK_SAMPLE_COUNT_1_BIT)) {
         MISS(MS_BR_BEGIN);
         return;
     }
+    g_rb_valid = 1;
     passdbg_pass_begin((int)nc, pd_col, pd_has_dep ? &pd_dep : NULL);  // (pass debugger: no-op unless armed)
     g_pd_id = passdbg_cur_id();  // (b94: armed frame only; -1 otherwise)
     VDBG("begin_render ok\n");
@@ -2076,6 +2220,7 @@ static void vk_clear_texture(void *u, MlnTexture *t, const MlnTextureView *v, bo
     VkCommandBuffer cb = vk_cmd();
     if (vk_rendering_active()) {  // defensive: the scope should be closed
         vk_end_rendering(cb);
+        g_rb_valid = 0;
         vk_full_barrier(cb);
         mln_wb_queue_scope(cb);
     }
@@ -3097,6 +3242,24 @@ static void vk_draw(void *u, const MlnLowerDraw *d, const MlnLowerState *st) {
     draw_log_hook(d, st);         // b69: LARECOMP_MLN_DRAWLOG diagnostics (see draw_log_hook)
     if (!vk_on() || !have_device() || !d || !d->key || !st || !st->program) { MISS(MS_DRAW_CTX); return; }
     if (!vk_rendering_active()) { MISS(MS_DRAW_NOREND); return; }
+    {   // b215: a sampled texture that was never uploaded yet would be uploaded only after this pass -> sample zeros.
+        int need = 0;
+        for (int s2 = 0; s2 < 2 && !need; s2++)
+            for (int q2 = 0; q2 < MLN_LOWER_TEX_SLOTS; q2++) {
+                const MlnLowerTexBind *tb2 = &st->tex[s2][q2];
+                if (!tb2->valid || !tb2->texture) continue;
+                MlnTexture *tx2 = tb2->texture;
+                if (!tx2->storage_addr || tx2->width <= 0 || tx2->height <= 0) continue;
+                VkFormat vf2 = vk_format(tx2->format);
+                if (vf2 == VK_FORMAT_UNDEFINED || vf_is_depth(vf2)) continue;
+                MlnVkTex *vt2 = NULL;
+                for (uint32_t i2 = 0; i2 < g_ntex; i2++) if (g_tex[i2].src == tx2) { vt2 = &g_tex[i2]; break; }
+                if (vt2 && vt2->upload_tried) continue;
+                need = 1; break;
+            }
+        if (need) vk_pass_break_for_upload(st);
+        if (!vk_rendering_active()) { MISS(MS_DRAW_NOREND); return; }
+    }
     const MlnProgram *pr = st->program;
     const MlnShaderStage *vs = NULL, *fs = NULL;
     for (int i = 0; i < MLN_MAX_SHADER_STAGES; i++) {
@@ -3170,6 +3333,67 @@ static void vk_draw(void *u, const MlnLowerDraw *d, const MlnLowerState *st) {
                 d->indexed ? d->index_count : d->vertex_count, d->instance_count, d->indexed, (double)st->vp_x,
                 (double)st->vp_y, (double)st->vp_w, (double)st->vp_h, st->sc_x, st->sc_y, st->sc_w, st->sc_h,
                 (unsigned)g_ra_cf[0], (unsigned)g_ra_cf[1], (unsigned)g_ra_cf[2], (unsigned)g_ra_cf[3], (unsigned)g_ra_dsf);
+        }
+    }
+    if ((g_ra_w == 256 && g_ra_h == 256) || (g_ra_w == 1024 && g_ra_h == 1024) ||
+        (uint32_t)(passdbg_key(fs->code_addr) >> 32) == 0xa8b1eda6u) {  // b211..b215 (LARECOMP_MLN_HTD=1): height-tile passes (256, the 1024x1024 scaler, any a8b1eda6), RT guest address,
+        static int htd_on = -1;            // cb3 UBO contents, t0 binding, blend/write-mask.  b213: A line for every 256x256
+        if (htd_on < 0) { const char *e = getenv("LARECOMP_MLN_HTD"); htd_on = e && *e && strcmp(e, "0") != 0; }
+        if (htd_on) {                      // pass (throttled per (rt,fk)), B/C detail for the tile / pool / S rts
+            uint32_t fs8 = (uint32_t)(passdbg_key(fs->code_addr) >> 32), vs8 = (uint32_t)(passdbg_key(vs->code_addr) >> 32);
+            uint64_t rt = g_ra_addr0;
+            int istile = rt >= 0x365433000ull && rt <= 0x365533000ull;
+            int ispool = rt >= 0x35b000000ull && rt < 0x35d400000ull;
+            int hit = istile || ispool || rt == 0x3dc247000ull || fs8 == 0xa8b1eda6u;
+            static struct { uint64_t rt; uint32_t fs8; uint32_t n; } htd_seen[128];
+            static int htd_nseen, htd_grp, htd_lines, htd_id;
+            int hk;
+            for (hk = 0; hk < htd_nseen; hk++) if (htd_seen[hk].rt == rt && htd_seen[hk].fs8 == fs8) break;
+            if (hk == htd_nseen) {
+                // (evict the oldest entry when full: replace slot 0)
+                if (htd_nseen < 128) htd_seen[htd_nseen++] = (typeof(htd_seen[0])){rt, fs8, 0};
+                else { hk = 0; htd_seen[0] = (typeof(htd_seen[0])){rt, fs8, 0}; }
+            }
+            uint32_t cnt = ++htd_seen[hk].n;
+            int detail = hit && cnt <= 6 && htd_grp < 640;
+            if (detail) htd_grp++;
+            if ((detail || cnt <= 2 || (cnt % 300) == 0) && htd_lines < 5000) {
+                htd_lines++;
+                htd_id++;
+                LOG("[mln] htd#%d A rt=%llx P=%ux%u vkf=%x cm=%x dsf=%x fk=%08x/%08x n=%u inst=%u it=%u vo=%d vp=%g,%g,%g,%g sc=%d,%d,%d,%d bem=%x bl=%u,%u,%u,%u,%u,%u wm=%x dw=%u dt=%u dfn=%u cull=%u\n",
+                    htd_id, (unsigned long long)rt, g_ra_w, g_ra_h, (unsigned)g_ra_cf[0], g_ra_cmask, (unsigned)g_ra_dsf, fs8, vs8,
+                    d->indexed ? d->index_count : d->vertex_count, d->instance_count, (unsigned)d->index_type, d->vertex_offset,
+                    (double)st->vp_x, (double)st->vp_y, (double)st->vp_w, (double)st->vp_h, st->sc_x, st->sc_y, st->sc_w,
+                    st->sc_h, (unsigned)k->blend_enable_mask, (unsigned)k->blend[0].src_c, (unsigned)k->blend[0].dst_c,
+                    (unsigned)k->blend[0].src_a, (unsigned)k->blend[0].dst_a, (unsigned)k->blend[0].op_c,
+                    (unsigned)k->blend[0].op_a, (unsigned)k->write_mask[0], (unsigned)k->depth_write, (unsigned)k->depth_test,
+                    (unsigned)k->depth_func, (unsigned)k->cull);
+                if (detail) {
+                    for (int s = 0; s < 2; s++) {
+                        const MlnLowerBufBind *u = &st->uni[s][0];
+                        uint32_t v[16] = {0};
+                        if (u->valid && u->addr) memcpy(v, (const void *)(uintptr_t)u->addr, u->size < sizeof v ? u->size : sizeof v);
+                        LOG("[mln] htd#%d B s%d cb3=%llx sz=%u v=%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x\n",
+                            htd_id, s, (unsigned long long)(u->valid ? u->addr : 0), u->size, v[0], v[1], v[2], v[3], v[4],
+                            v[5], v[6], v[7], v[8], v[9], v[10], v[11], v[12], v[13], v[14], v[15]);
+                    }
+                    for (int s = 0; s < 2; s++) {
+                        const MlnLowerTexBind *tb = &st->tex[s][0];
+                        if (tb->valid && tb->texture) {
+                            const MlnTexture *mt = tb->texture;
+                            const MlnVkTex *tvx = vk_tex_get(tb->texture);
+                            LOG("[mln] htd#%d C s%d t0 h=%x f=%x %dx%d L%d D%d lay=%d tgt=%u addr=%llx hv=%u v{sm=%x lv=%d..%d ly=%d..%d fmt=%x} tv{hc=%u lin=%u go=%u wgen=%u upb=%llu hash=%016llx}\n",
+                                htd_id, s, tb->handle, mt->format, (int)mt->width, (int)mt->height, (int)mt->levels,
+                                (int)mt->depth, (int)mt->layers, (unsigned)mt->target, (unsigned long long)mt->storage_addr,
+                                tb->has_view, tb->view.setmask, tb->view.level_min, tb->view.level_max, tb->view.layer_min,
+                                tb->view.layer_max, tb->view.format,
+                                tvx ? tvx->has_content : 0u, tvx ? tvx->linear_up : 0u, tvx ? tvx->gpu_owned : 0u,
+                                tvx ? tvx->wgen : 0u, (unsigned long long)(tvx ? tvx->upload_bytes : 0),
+                                (unsigned long long)(tvx ? tvx->data_hash : 0));
+                        }
+                    }
+                }
+            }
         }
     }
     VDBG("draw n=%u inst=%u idx=%d hash=%llx prog=%p attribs=%u\n", d->indexed ? d->index_count : d->vertex_count,
@@ -4113,7 +4337,7 @@ static void vk_dispatch(void *u, uint64_t program, uint32_t gx, uint32_t gy, uin
     }
     uint64_t ct0 = cs_now_ns();
     VkCommandBuffer cb = vk_cmd();
-    if (vk_rendering_active()) { vk_end_rendering(cb); vk_full_barrier(cb); mln_wb_queue_scope(cb); g_cs_inpass++; }  // (the lowerer closed the scope already)
+    if (vk_rendering_active()) { vk_end_rendering(cb); g_rb_valid = 0; vk_full_barrier(cb); mln_wb_queue_scope(cb); g_cs_inpass++; }  // (the lowerer closed the scope already)
     {   // b183 (diagnostic): LARECOMP_MLN_CS_NOBAR=1 drops the pre-dispatch full barrier (the b182 path has no GPU-side
         // data dependency on earlier commands: the shader's inputs were copied by the CPU into its slot)
         static int nobar_i = -1;
@@ -4270,6 +4494,7 @@ static void vk_end_render(void *u, uint32_t scope_id) {
     if (vk_rendering_active()) {
         VkCommandBuffer cb = vk_cmd();
         vk_end_rendering(cb);
+        g_rb_valid = 0;
         VDBG("end_render end_rendering ok\n");
         vk_full_barrier(cb);  // GENERAL layout everywhere: publish colour/depth writes to sampling / copies
         mln_wb_queue_scope(cb);  // b199: copy eligible colour targets out for the CPU (before passdbg dump/present)
@@ -4372,6 +4597,7 @@ void mlnVkSubmitFrame(void) {
     if (vk_rendering_active()) {
         VkCommandBuffer cb = vk_cmd();
         vk_end_rendering(cb);
+        g_rb_valid = 0;
         vk_full_barrier(cb);
         mln_wb_queue_scope(cb);
     } else {
@@ -4388,6 +4614,7 @@ void mlnVkPresent(uint64_t guest_tex_handle) {
     if (vk_rendering_active()) {
         VkCommandBuffer cb = vk_cmd();
         vk_end_rendering(cb);
+        g_rb_valid = 0;
         vk_full_barrier(cb);
         mln_wb_queue_scope(cb);
     } else {
