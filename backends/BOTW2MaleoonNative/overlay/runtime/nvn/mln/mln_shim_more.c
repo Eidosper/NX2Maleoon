@@ -1237,7 +1237,14 @@ MSHIM(nvnCommandBufferSetDepthClamp) { MshCmd *m = sh_cmd(SH_A(0)); if (m) mlnCm
 MSHIM(nvnCommandBufferSetRasterizerDiscard) { MshCmd *m = sh_cmd(SH_A(0)); if (m) mlnCmdSetRasterizerDiscard(m->cb, SH_A(1) != 0); }
 MSHIM(nvnCommandBufferSetPolygonOffsetClamp) {
     MshCmd *m = sh_cmd(SH_A(0));
-    if (m) mlnCmdSetPolygonOffset(m->cb, SH_F(0), SH_F(1), SH_F(2));
+    // b203/b204: raw guest args (dedup by value, first 200 distinct) — compare the factor/units/clamp with what the NVN dump shows.
+    float a0 = SH_F(0), a1 = SH_F(1), a2 = SH_F(2);
+    static int po_n; static float po_last[3];
+    if (po_n < 200 && (a0 != po_last[0] || a1 != po_last[1] || a2 != po_last[2])) {
+        po_last[0] = a0; po_last[1] = a1; po_last[2] = a2; po_n++;
+        LOG("[mln] poff#%d cb=%p raw f0=%.9g f1=%.9g f2=%.9g\n", po_n, (void *)(m ? m->cb : 0), (double)a0, (double)a1, (double)a2);
+    }
+    if (m) mlnCmdSetPolygonOffset(m->cb, a0, a1, a2);
 }
 MSHIM(nvnCommandBufferSetLineWidth) { MshCmd *m = sh_cmd(SH_A(0)); if (m) mlnCmdSetLineWidth(m->cb, SH_F(0)); }
 MSHIM(nvnCommandBufferSetPointSize) { MshCmd *m = sh_cmd(SH_A(0)); if (m) mlnCmdSetPointSize(m->cb, SH_F(0)); }

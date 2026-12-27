@@ -441,6 +441,17 @@ static void apply_op(MlnLowerer *L, const MlnCmdBuffer *cb, const MlnOp *op) {
             st->offset_scale = op->polygon_offset.units;
             st->offset_units = op->polygon_offset.scale;
             st->offset_clamp = op->polygon_offset.clamp;
+            {   // b205: trace the op payload vs the resolved state (dfsk showed -10.5556 / -0.211111)
+                static int po_n; static float pl[3];
+                float u_ = op->polygon_offset.units, sc_ = op->polygon_offset.scale, cl_ = op->polygon_offset.clamp;
+                if (po_n < 30 && (u_ != pl[0] || sc_ != pl[1] || cl_ != pl[2])) {
+                    pl[0] = u_; pl[1] = sc_; pl[2] = cl_; po_n++;
+                    LOG("[mln] polow#%d op=%g,%g,%g -> st.units=%g st.scale=%g off(u=%u s=%u e=%u)\n", po_n,
+                        (double)u_, (double)sc_, (double)cl_, (double)st->offset_units, (double)st->offset_scale,
+                        (unsigned)offsetof(MlnLowerState, offset_units), (unsigned)offsetof(MlnLowerState, offset_scale),
+                        (unsigned)offsetof(MlnLowerState, offset_enables));
+                }
+            }
             break;
         case MLN_OP_SET_LINE_WIDTH: L->line_width = op->f32.v; break;
         case MLN_OP_SET_POINT_SIZE: L->point_size = op->f32.v; break;
