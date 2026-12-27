@@ -27,8 +27,9 @@
 欢迎有技术的朋友 Fork、提 issue 或者直接联系作者，一起把它推到底。
 
 当前的合作者：
-RzdPai：提供了大量Maleoon相关资料
-phoneixSH：提供了Astra辅助review项目
+
+- [RzdPai](https://github.com/RzdPai)：提供了大量Maleoon相关资料
+- [phoneixSH](https://github.com/phoneixSH)：提供了Astra辅助review项目
 
 ## 三种主流路线，以及本鱼在走的这条
 
