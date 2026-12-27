@@ -1,0 +1,152 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>NX2Maleoon 架构评审与排查路线 · XT Deck 对照</title>
+<style>
+:root{--dark:#132c3d;--text:#263f4f;--green:#007465;--teal:#136f71;--mute:#526b78;--line:#cdd9dc;--soft:#ecf6f4;--paper:#fff;--warn:#99471c;--pale:#fff4e9}
+*{box-sizing:border-box}body{margin:0;background:#e3ebef;font:15px/1.65 "Microsoft YaHei", "Noto Sans SC","PingFang SC",sans-serif;color:var(--text);font-variant-numeric:tabular-nums;-webkit-print-color-adjust:exact;print-color-adjust:exact}
+.sheet{width:210mm;height:297mm;position:relative;background:var(--paper);margin:24px auto;padding:11mm 14.5mm 14mm;display:flex;flex-direction:column;box-shadow:0 6px 30px #15344a15}
+header,footer,.k,.tag,.num,code,pre,.loc{font-family:Consolas,"Microsoft YaHei",monospace}
+header,footer{display:flex;align-items:center;justify-content:space-between;font-size:12.8px;letter-spacing:.3px;color:var(--mute)}
+header{padding-bottom:12px;border-bottom:1px solid var(--dark)}header b{font-size:15.5px;letter-spacing:.2px;color:var(--dark)}
+header b::before{content:"";display:inline-block;width:17px;height:10px;border-top:4px solid var(--green);border-bottom:4px solid var(--green);margin-right:9px;vertical-align:-4px;transform:skew(-22deg)}
+footer{margin-top:auto;padding-top:12px;border-top:1px solid var(--line);font-size:12px;line-height:1.4}footer b{font-size:14px;color:var(--dark)}
+main{padding-top:24px}.k{font-size:13px;font-weight:700;letter-spacing:1.25px;color:var(--green);line-height:1.4}
+h1,h2,h3,p,ol,ul,pre{margin:0}h1{font-size:32px;letter-spacing:-.75px;line-height:1.35;color:var(--dark);margin:6px 0 12px;font-weight:700}h1.title{font-size:38px}
+h2{font-size:19.7px;line-height:1.45;color:var(--dark);margin:22px 0 9px}
+h3{font-size:16.2px;line-height:1.6;color:var(--dark);margin:0 0 4px}
+p{margin:5px 0 8px}p:last-child{margin-bottom:0}b,strong{color:var(--dark)}a{color:#006b66;text-decoration:none;border-bottom:1px solid #97bfb9;overflow-wrap:anywhere}a:visited{color:var(--teal)}
+.lead{font-size:16.5px;line-height:1.65;margin-bottom:18px;color:#375467}
+code{font-size:.98em;color:#035c60;overflow-wrap:anywhere}pre{font-size:14px;color:#eafffb;border-radius:4px;background:#142e40;padding:14px 18px;line-height:1.55;white-space:pre-wrap;overflow-wrap:anywhere}
+.panel{background:var(--soft);padding:15px 19px;border-left:4px solid var(--green);margin:14px 0}.panel h3{color:#075f56}.panel p{margin:0}.warm{background:var(--pale);border-color:#c07141}.warm h3,.warm b{color:var(--warn)}
+.splash{background:var(--dark);color:#d4e9eb;padding:19px 23px;margin:16px 0 19px;border-radius:5px}
+.splash h3{color:#fff;font-size:19.6px;margin:0 0 4px}.splash p{margin:0}.splash b,.splash code{color:#8ee0cb}
+table{border-collapse:collapse;width:100%;font-size:14.3px;line-height:1.55;table-layout:fixed;margin:7px 0 10px}
+th,td{vertical-align:top;text-align:left;padding:9px 10px;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
+th{background:#eaf0f3;font-weight:bold;font-size:13px;color:#405967}td:first-child{font-weight:700;color:var(--dark)}
+tr:last-child td{border-color:#92acb5}.stats th,.stats td{text-align:right}.stats td:first-child,.stats th:first-child{text-align:left}
+.stats td:nth-child(3){color:#006e61;font-weight:700}.stats td{font-size:15px}
+.note,.loc{font-size:13px;line-height:1.6;color:var(--mute)}.loc{margin-top:7px;font-size:12.6px}
+.bar{display:flex;gap:10px;align-items:flex-start;padding:13px 0;border-bottom:1px solid var(--line)}.bar:last-child{border:0}.bar p{margin:0}.bar h3{margin:0 0 3px}
+.num{min-width:32px;font-size:16px;line-height:1.65;font-weight:bold;color:var(--green)}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin:16px 0}.grid>div{background:#f1f6f7;padding:14px 16px;border-top:3px solid #afc7cf}.grid>div:last-child{border-color:var(--green);background:var(--soft)}.grid p{font-size:14.4px}
+.flow{padding:0;margin:17px 0;border:1px solid var(--line);border-radius:4px;overflow:hidden}
+.step{display:grid;grid-template-columns:30% 1fr;gap:0;border-bottom:1px solid var(--line)}.step:last-child{border:0}.step>div{padding:10px 14px;font-size:14.2px}
+.step>div:first-child{font-weight:bold;background:#f2f6f7;color:var(--dark);display:flex;align-items:center;gap:12px}.step i{font-family:Consolas,monospace;font-size:14.6px;font-style:normal;color:var(--green)}.step.focus>div{background:#e5f4ef}.step.focus>div:first-child{background:var(--green);color:#fff}.step.focus i{color:#b2f1db}.step code{font-size:14.4px}
+hr{border:none;border-top:1px solid var(--line);margin:18px 0}
+.tag{display:inline-block;color:var(--teal);background:var(--soft);padding:2px 8px;vertical-align:2px;font-size:13.5px;margin-right:10px;letter-spacing:.5px}
+.smallg td{padding:7px 9px}.flag{color:var(--warn);font-weight:700}.mini{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:13px 16px;background:#eff5f6;color:#183d4d;font-weight:600;margin:9px 0 12px}.mini span{color:var(--green)}
+.meta{font-size:12.9px;color:#526e7c;padding-top:10px}.pref{color:#00695b;font-weight:700}
+@media screen and (max-width:820px){body{font-size:15.5px;background:#dce5e9}.sheet{display:block;width:100%;height:auto;padding:24px 5.2%;margin:0 auto 10px;box-shadow:none}header{font-size:11px}header b{font-size:14px}main{padding-top:20px}h1,h1.title{font-size:27px}h2{font-size:19px}.lead{font-size:16px}footer{margin-top:24px;font-size:11px}.grid{grid-template-columns:1fr}.mini{flex-wrap:wrap;gap:4px;font-size:12.8px}.step{grid-template-columns:1fr}.step>div{padding:9px 12px}th,td,.smallg td,.stats td{padding:7px 5px;font-size:12.6px}th{font-size:12px}.splash,.panel{padding:13px 14px}.tag{font-size:12px}pre{font-size:12.5px;line-height:1.65}.bar{gap:4px}.loc,.note{font-size:12.5px}.num{min-width:25px}p,code,td{overflow-wrap:anywhere}}
+@page{size:A4;margin:0}
+@media print{body{background:#fff}.sheet{margin:0;box-shadow:none;break-after:page;break-inside:avoid}.sheet:last-child{break-after:auto}a{color:#056c65}}
+@media print,screen and (min-width:821px){
+.sheet{font-size:14.6px;line-height:1.59}
+main{padding-top:21px}
+h1{font-size:31px;margin:5px 0 10px}h1.title{font-size:36px}
+.lead{font-size:16px;margin-bottom:15px;line-height:1.6}
+h2{margin:18px 0 7px}
+.bar{padding:10px 0}
+.step>div{padding:8px 12px;line-height:1.55}
+.grid{margin:12px 0}.panel{padding:13px 17px}
+table{font-size:14px}th,td{padding:8px 9px}
+.loc{font-size:12.5px}
+.splash{padding:17px 21px;margin:14px 0 16px}
+.sheet:nth-child(2) .step{grid-template-columns:28% 1fr}
+.sheet:nth-child(4) .bar{padding:9px 0}
+.sheet:nth-child(4) .bar p{font-size:14.4px}
+.sheet:nth-child(4) h3{font-size:15.6px}
+.sheet:nth-child(4) table td{padding:7px 9px}
+.sheet:nth-child(5) p,.sheet:nth-child(3) p{margin-bottom:9px}
+}
+</style></head><body><section class="sheet"><header><b>NX2Maleoon</b><span>架构评审　/　给维护者的建议</span></header><main><div class="k">项目决策　 /　NX2Maleoon × XT Deck</div>
+<h1 class="title">先找出画面在哪一步分叉</h1>
+<p class="lead">建议保留 MLN 自研录制与 Vulkan 发射层，继续用 NVN 做同场景基准。接下来先查资源从写入到被读取的全过程，再决定改录制、同步还是着色器。</p>
+<div class="splash"><h3>第一轮只回答一个问题</h3><p>在同一高原存档、同一视角下，缺草那一层是<b>游戏没有提交</b>、<b>命令中途跳过</b>，还是<b>已经绘制却取错数据</b>？记录最早出现差异的步骤，后面的现象才有解释力。</p></div>
+<h2>两个项目具体共享了什么</h2>
+<div class="grid"><div><h3>XT Deck · 本地 NX 后端</h3><p>以 NX2Harmony <code>74a504eb</code> 的 <code>botwrecomp</code> 为基础，把独立的游戏入口接到掌机界面。旧图形路径已有性能监控、缓存和反馈快照优化。</p></div>
+<div><h3>NX2Maleoon · 本次评审对象</h3><p>在同一个鸿蒙应用内切换两套后端。MLN 自己录制命令、解析状态并发射 Vulkan。NVN 保留原有逻辑，负责提供画面和性能对照。</p></div></div>
+<p>两边都固定在 BOTWRecompAndroid <code>96db1410</code>。XT Deck 工作副本中未见新 MLN 路径。可以复用它验证假设的方法，不能据此认定它已经解决 MLN 的问题。</p>
+<h2>建议按这个顺序分工</h2>
+<div class="bar"><span class="num">01</span><div><h3>远程协作 · 把观测数据校准</h3><p>核对回写开关、采样视图缓存和清屏自测。完善 D-2，按完整片段着色器标识统计各帧到达探针的绘制数，标出可能截断的样本。</p></div></div>
+<div class="bar"><span class="num">02</span><div><h3>作者真机 · 分开验证缺草、山体和读档</h3><p>先做 MLN 只抓索引与默认抓图的对照，再采 NVN。先复现同一问题，再一次改一个变量。第 4、5 页给出判据。</p></div></div>
+<div class="bar"><span class="num">03</span><div><h3>共同复核 · 画面通过后再做 R-10</h3><p>分开统计游戏帧、生成帧、GPU 时间和等待。XT Deck 的手机数据用于说明测法，目标值以作者同机的 NVN 为准。</p></div></div>
+<p class="loc">依据　<a href="https://github.com/Eidosper/NX2Maleoon/blob/f0810351eab3910aecb1b6d3a0654e2d4d3b9529/doc/%E4%B8%BB%E7%BA%BF%E4%BB%BB%E5%8A%A1%E4%B9%A6.md#L333-L339">任务书末尾</a>　<a href="https://github.com/Eidosper/NX2Maleoon/blob/f0810351eab3910aecb1b6d3a0654e2d4d3b9529/doc/%E5%AE%9E%E9%AA%8C%E8%AE%B0%E5%BD%95.md#L1340-L1389">实验 0193</a>　<a href="https://github.com/Eidosper/NX2Maleoon/blob/f0810351eab3910aecb1b6d3a0654e2d4d3b9529/backends/BOTW2MaleoonNative/UPSTREAM_PIN#L1">上游版本</a>　·　XT Deck 本地 nx/prepare_runtime.py 第 23–24、58–65 行</p></main><footer><span>2026.12.27　·　f081035　/　b202　·　实验截至 0193</span><b>01　/　06</b></footer></section><section class="sheet"><header><b>NX2Maleoon</b><span>架构评审　/　调用链与边界</span></header><main><div class="k">架构　 /　谁产生数据，谁消费数据</div>
+<h1>沿着一帧，找到可以独立验证的边界</h1>
+<p class="lead">入口保留游戏需要的函数名。要判断实际走了哪条路径，得看函数解析结果、运行时生效的后端和最终发出的命令。</p>
+<div class="flow">
+<div class="step"><div><i>01</i>壳与后端选择</div><div>ArkTS 的 <code>Index.ets</code> 写入后端设置。<code>mln_backend.c</code> 核对开关，<code>dispatch.c</code> 将图形入口交给 <code>mln_hle_lookup</code>。</div></div>
+<div class="step"><div><i>02</i>对象与命令录制</div><div><code>mln_shim*.c</code> 读取调用参数，<code>mln_obj.c</code> 管理对象，<code>mln_cmd.c</code> 录制操作。调用子列表时保存快照，避免重录覆盖。</div></div>
+<div class="step focus"><div><i>03</i>状态解析</div><div><code>mlnLowerSubmit → MlnLowerHooks</code>。这里可以换成记录器，离线核对目标切换、清屏、绘制、计算和状态继承。</div></div>
+<div class="step"><div><i>04</i>着色器与发射</div><div><code>mln_shader.c</code> 组织着色器翻译和编译。<code>mln_vk.c</code> 处理视图、管线、描述符、绘制与回写，输出 Vulkan 命令。</div></div>
+<div class="step"><div><i>05</i>提交与呈现</div><div><code>mlnVkPresent</code> 通过共享的 <code>vk_mln_present_image</code> 呈现。命令录制完成、GPU 执行完成和屏幕显示属于不同时间点。</div></div>
+</div>
+<div class="loc"><a href="https://github.com/Eidosper/NX2Maleoon/blob/f0810351eab3910aecb1b6d3a0654e2d4d3b9529/backends/BOTW2MaleoonNative/overlay/runtime/nvn/mln/mln_backend.c#L27-L62">后端选择</a>　<a href="https://github.com/Eidosper/NX2Maleoon/blob/f0810351eab3910aecb1b6d3a0654e2d4d3b9529/backends/BOTW2MaleoonNative/overlay/runtime/nvn/mln/mln_abi.c#L255-L282">图形入口</a>　<a href="https://github.com/Eidosper/NX2Maleoon/blob/f0810351eab3910aecb1b6d3a0654e2d4d3b9529/backends/BOTW2MaleoonNative/overlay/runtime/nvn/mln/mln_shim_more.c#L927-L948">子列表快照</a>　<a href="https://github.com/Eidosper/NX2Maleoon/blob/f0810351eab3910aecb1b6d3a0654e2d4d3b9529/backends/BOTW2MaleoonNative/overlay/runtime/nvn/mln/mln_lower.h#L110-L126">Hooks 接口</a>　<a href="https://github.com/Eidosper/NX2Maleoon/blob/f0810351eab3910aecb1b6d3a0654e2d4d3b9529/backends/BOTW2MaleoonNative/overlay/runtime/nvn/mln/mln_vk.c#L4226-L4318">Vulkan 接线与呈现</a></div>
+<h2>先把三条数据路径分开</h2>
+<table><colgroup><col style="width:24%"><col style="width:35%"><col></colgroup><thead><tr><th>路径</th><th>谁写给谁</th><th>首先要查的证据</th></tr></thead>
+<tr><td>纹理回写</td><td>颜色目标 → 暂存 → 游戏内存</td><td>CPU 读取之前，对应的那一代纹理是否已写回正确位置？</td></tr>
+<tr><td>计算回写</td><td>计算结果 → 暂存 → 游戏内存</td><td>实际写了哪些范围？完成序号和 CPU 看到的数据是否对应？</td></tr>
+<tr><td>附件采样反馈</td><td>GPU 写入的目标 → 后续采样读取</td><td>采样视图与写入目标是否覆盖同一图像、层、级和通道？</td></tr></table>
+<div class="panel"><h3>把“没有回退”设为可检查的验收项</h3><p>两张表共 197 个不同入口，启动日志的分母仍为 196。缺少入口时可回退，问题帧是否触发待查。核实 <code>backend=mln</code>、实际解析与执行记录及 <code>[mln-fb]</code> 计数。</p></div>
+<p class="loc">建议保留 A / B / C 模块边界。共享的 exec.c、device.c、rpcompat.c 仅作只读对照。</p></main><footer><span>2026.12.27　·　f081035　/　b202　·　实验截至 0193</span><b>02　/　06</b></footer></section><section class="sheet"><header><b>NX2Maleoon</b><span>架构评审　/　离线可查的差异</span></header><main><div class="k">源码复核　 /　按当前提交 f081035</div>
+<h1>先修正容易误导判断的三处细节</h1>
+<p class="lead">下面的差异能从源码或有限枚举中复核。它们是否出现在问题帧、是否影响最终画面，仍待作者真机复核。</p>
+<h2><span class="tag">B</span>回写开关的实际含义与注释相反</h2>
+<p><code>mln_wb_on()</code> 在第一次查询时缓存结果。若要切换测试组，需要从新进程启动。下表列的是当前实现行为。</p>
+<table class="smallg"><colgroup><col style="width:40%"><col style="width:35%"><col></colgroup><thead><tr><th>LARECOMP_NO_WRITEBACK</th><th>LARECOMP_MLN_WB</th><th>纹理回写</th></tr></thead>
+<tr><td>未设置</td><td>未设置或空字符串</td><td class="pref">开</td></tr>
+<tr><td>未设置</td><td><code>0</code></td><td class="pref">开</td></tr>
+<tr><td>未设置</td><td><code>1</code></td><td class="flag">关</td></tr>
+<tr><td>已设置，含文本 0</td><td>任意</td><td class="flag">关</td></tr></table>
+<p>建议先记录最终开关值，再统一注释和参数。<code>wbdata</code> 的 <code>f</code> 打印每块字节数，<code>write-back</code> 的 <code>f</code> 才打印纹理格式。<code>dropped</code> 包含等待后成功的情况，建议拆成“槽忙、重试成功、真正丢弃”。</p>
+<p class="loc"><a href="https://github.com/Eidosper/NX2Maleoon/blob/f0810351eab3910aecb1b6d3a0654e2d4d3b9529/backends/BOTW2MaleoonNative/overlay/runtime/nvn/mln/mln_vk.c#L1356-L1390">mln_vk.c · 注释与解析</a>　<a href="https://github.com/Eidosper/NX2Maleoon/blob/f0810351eab3910aecb1b6d3a0654e2d4d3b9529/backends/BOTW2MaleoonNative/overlay/runtime/nvn/mln/mln_vk.c#L1477-L1499">wbdata 采样</a>　<a href="https://github.com/Eidosper/NX2Maleoon/blob/f0810351eab3910aecb1b6d3a0654e2d4d3b9529/backends/BOTW2MaleoonNative/overlay/runtime/nvn/mln/mln_vk.c#L1583-L1637">满槽与 write-back 记录</a>　·　0186 用 NVN 全局开关，原观察仍有效。</p>
+<h2><span class="tag">B</span>采样视图缓存会把不同的颜色映射当成同一种</h2>
+<div class="mini"><code>[2, 3, 4, 5]　RGBA</code><span>→　0x5433　←</span><code>[3, 3, 4, 5]　GGBA</code></div>
+<p>签名把最低位强制设为 1，抹掉了第一个分量的一位。按普通 RGBA 格式、每个分量取 0 至 5 枚举，1,296 组输入只产生 649 个签名。缓存命中后直接返回旧视图。</p>
+<p><b>验收建议</b>　同一张纹理交替请求上面两种映射，分别核对实际通道。缓存按完整规范化映射判等，再检查单层和数组视图两条路径。</p>
+<p class="loc"><a href="https://github.com/Eidosper/NX2Maleoon/blob/f0810351eab3910aecb1b6d3a0654e2d4d3b9529/backends/BOTW2MaleoonNative/overlay/runtime/nvn/mln/mln_vk.c#L575-L602">编码</a>　<a href="https://github.com/Eidosper/NX2Maleoon/blob/f0810351eab3910aecb1b6d3a0654e2d4d3b9529/backends/BOTW2MaleoonNative/overlay/runtime/nvn/mln/mln_vk.c#L782-L808">单层缓存</a>　<a href="https://github.com/Eidosper/NX2Maleoon/blob/f0810351eab3910aecb1b6d3a0654e2d4d3b9529/backends/BOTW2MaleoonNative/overlay/runtime/nvn/mln/mln_vk.c#L899-L925">数组视图</a></p>
+<h2><span class="tag">A-4</span>清屏自测还在期待旧的渲染范围</h2>
+<p>当前 <code>ClearColor</code> 留在已有渲染范围内，测试仍期待重新开启第二段。先明确预期，再用记录器核验两组输入。同附件清屏应保留一段，真正换目标或独立清纹理后再绘制才重开。</p>
+<p class="loc"><a href="https://github.com/Eidosper/NX2Maleoon/blob/f0810351eab3910aecb1b6d3a0654e2d4d3b9529/backends/BOTW2MaleoonNative/overlay/runtime/nvn/mln/mln_lower.c#L472-L494">mln_lower.c · 当前行为</a>　<a href="https://github.com/Eidosper/NX2Maleoon/blob/f0810351eab3910aecb1b6d3a0654e2d4d3b9529/backends/BOTW2MaleoonNative/overlay/runtime/nvn/mln/mln_lower.c#L607-L641">旧的检查条件</a>　·　已核对源码，未编译运行宿主自测。</p></main><footer><span>2026.12.27　·　f081035　/　b202　·　实验截至 0193</span><b>03　/　06</b></footer></section><section class="sheet"><header><b>NX2Maleoon</b><span>架构评审　/　采集与离线比较</span></header><main><div class="k">观测工具　 /　D-2 与作者真机配合</div>
+<h1>先让两份抓帧可以比较</h1>
+<p class="lead">同一帧可能被两个后端拆成不同数量的 pass。片段着色器标识（FS key）可以用来分组，但采样时刻和记录位置决定了计数能说明什么。</p>
+<div class="panel warm"><h3>抓图动作本身可能改变时序</h3><p>MLN 抓取可导出的颜色附件时会复制图像，并调用 <code>renderer_flush()</code> 提交和等待 GPU。第一轮用 <code>LARECOMP_MLN_NOPASSPNG=1</code> 只取索引，再单独测默认抓图。若两组画面或计数不同，优先检查等待和回写时机。</p></div>
+<div class="loc"><a href="https://github.com/Eidosper/NX2Maleoon/blob/f0810351eab3910aecb1b6d3a0654e2d4d3b9529/backends/BOTW2MaleoonNative/overlay/runtime/nvn/mln/mln_vk.c#L4081-L4126">MLN 导出路径</a>　<a href="https://github.com/Eidosper/NX2Maleoon/blob/f0810351eab3910aecb1b6d3a0654e2d4d3b9529/backends/BOTW2MaleoonNative/overlay/runtime/nvn/mln/mln_vk.c#L4164-L4183">结束 pass 与回写顺序</a>　<a href="https://github.com/Eidosper/NX2Maleoon/blob/f0810351eab3910aecb1b6d3a0654e2d4d3b9529/backends/BOTW2MaleoonNative/overlay/runtime/nvn/vulkan/exec.c#L1620-L1624">renderer_flush</a></div>
+<h2>建议采三组，固定第一存档与相机</h2>
+<table><colgroup><col style="width:22%"><col style="width:33%"><col></colgroup><thead><tr><th>组别</th><th>采集方式</th><th>目的</th></tr></thead>
+<tr><td>A · MLN</td><td>仅索引，关闭逐 pass PNG</td><td>先在同后端复查，识别自然波动与时序切换。</td></tr>
+<tr><td>B · MLN</td><td>默认抓帧，保持其余条件相同</td><td>检查抓图干扰。该组不计入性能基线。</td></tr>
+<tr><td>C · NVN</td><td>默认索引，同视角同设置</td><td>与 A 对照。若同后端自身不稳定，先补样本。</td></tr></table>
+<p class="note">每组至少取 3 份完整索引，记录视角、时间、天气与分辨率。帧号相同不保证游戏状态相同。</p>
+<h2>D-2 应该交付什么</h2>
+<div class="bar"><span class="num">1</span><div><h3>识别不完整的输入</h3><p>检查每个 pass 的声明数与解析数。正好达到 256 个 pass 或 16,384 笔 draw 时，标为“疑似截断”并重采。0185 中的 f2655 就撞到了上限。</p></div></div>
+<div class="bar"><span class="num">2</span><div><h3>全帧分组，再回看细节</h3><p>按完整 16 位十六进制 FS key 聚合，保留出现的 VS、目标尺寸和 pass 范围。索引可分组，不能仅凭编号对齐；现有 <code>diff</code> 仍按顺序配对。</p></div></div>
+<div class="bar"><span class="num">3</span><div><h3>明确计数的边界</h3><p><code>passdbg_draw</code> 位于停绘过滤和 Vulkan 绘制之前。把它标成“到达探针”。要证明已发出，还需在 <code>vkCmdDraw*</code> 处记数，并列出跳过原因。</p></div></div>
+<p class="loc"><a href="https://github.com/Eidosper/NX2Maleoon/blob/f0810351eab3910aecb1b6d3a0654e2d4d3b9529/tools/passdbg_cli.py#L126-L138">现有 diff</a>　<a href="https://github.com/Eidosper/NX2Maleoon/blob/f0810351eab3910aecb1b6d3a0654e2d4d3b9529/backends/BOTW2MaleoonNative/overlay/runtime/nvn/vulkan/passdbg.c#L32-L33">容量限制</a>　<a href="https://github.com/Eidosper/NX2Maleoon/blob/f0810351eab3910aecb1b6d3a0654e2d4d3b9529/backends/BOTW2MaleoonNative/overlay/runtime/nvn/mln/mln_vk.c#L3103-L3127">探针与过滤</a>　<a href="https://github.com/Eidosper/NX2Maleoon/blob/f0810351eab3910aecb1b6d3a0654e2d4d3b9529/backends/BOTW2MaleoonNative/overlay/runtime/nvn/mln/mln_vk.c#L3265-L3292">绘制命令</a>　<a href="https://github.com/Eidosper/NX2Maleoon/blob/f0810351eab3910aecb1b6d3a0654e2d4d3b9529/doc/%E5%A4%B1%E8%B4%A5%E7%BB%8F%E9%AA%8C.md#L393-L400">失败经验 F-051</a></p></main><footer><span>2026.12.27　·　f081035　/　b202　·　实验截至 0193</span><b>04　/　06</b></footer></section><section class="sheet"><header><b>NX2Maleoon</b><span>架构评审　/　真机判据</span></header><main><div class="k">画面正确性　 /　待作者真机复核</div>
+<h1>缺草、山体缺口与读档残影分开查</h1>
+<p class="lead">实验 0186 中，NVN 关纹理回写能复现缺草，山体仍完整。0187 中，MLN 已有回写计数，草仍未恢复。两处缺陷目前缺少共同根因的证据。</p>
+<h2><span class="tag">01</span>高原密高草 · 哪一代数据到了 CPU？</h2>
+<p>先锁定同一视角。第十期回单定位过 <code>3604f1a6</code> 和 <code>28b4661d</code>，换到崖边视角后，0185 的两边都没有这两个标识，应跟踪该视角的 <code>e06c1d47</code> 等实际样本。</p>
+<div class="mini">目标写入<span>→</span>实际提交<span>→</span>GPU 完成<span>→</span>回写落地<span>→</span>CPU 读取</div>
+<p>为 256 × 256 候选瓦片记下资源代次、行距、内容摘要和提交序号。<code>SyncDrain</code> 等待的是已提交的最后一批。检查与本次读取对应的写入是否已提交，别用全局计数替代。</p>
+<p><b>分流条件</b>　源头已为零就查写入、清除和覆盖范围；源头有值而 CPU 读旧值就查回写；两端数据一致仍缺草，再查可见性决策、实例数和绘制。</p>
+<p class="loc"><a href="https://github.com/Eidosper/NX2Maleoon/blob/f0810351eab3910aecb1b6d3a0654e2d4d3b9529/doc/%E5%AE%9E%E9%AA%8C%E8%AE%B0%E5%BD%95.md#L1263-L1293">实验 0185–0187</a>　<a href="https://github.com/Eidosper/NX2Maleoon/blob/f0810351eab3910aecb1b6d3a0654e2d4d3b9529/backends/BOTW2MaleoonNative/overlay/runtime/nvn/mln/mln_vk.c#L3683-L3691">等待与回写</a>　<a href="https://github.com/Eidosper/NX2Maleoon/blob/f0810351eab3910aecb1b6d3a0654e2d4d3b9529/backends/BOTW2MaleoonNative/overlay/runtime/nvn/mln/mln_shim.c#L259-L272">Fence 标记</a>　·　“2/8 全零”是有限样本，正常值待对照。</p>
+<h2><span class="tag">02</span>远山与遗迹 · 先找到最早出现缺口的图层</h2>
+<p>0192 中关闭四个目标 key 的剔除或深度测试都未补洞。0193 比对的每个 key 只取最先命中的 6 笔。先对齐同一地块的 VS/FS、索引数、实例数和常量摘要，再查顶点流、深度和合成。</p>
+<p><b>从 XT Deck 借一个问题</b>　有无绘制正在采样同一张已写入的附件？只在图像、mip、层和通道相交时记录，并核对写掩码。命中后用完整快照做小范围对照；没有命中就停止这条排查。0145 的重复颜色槽检查覆盖的是另一种情况。</p>
+<p class="loc"><a href="https://github.com/Eidosper/NX2Maleoon/blob/f0810351eab3910aecb1b6d3a0654e2d4d3b9529/backends/BOTW2MaleoonNative/overlay/runtime/nvn/mln/mln_vk.c#L2659-L2686">MLN 绑定路径</a>　<a href="https://github.com/Eidosper/NX2Maleoon/blob/f0810351eab3910aecb1b6d3a0654e2d4d3b9529/backends/BOTW2MaleoonNative/overlay/runtime/nvn/vulkan/exec.c#L12970-L12980">基准反馈处理</a>　<a href="https://github.com/Eidosper/NX2Maleoon/blob/f0810351eab3910aecb1b6d3a0654e2d4d3b9529/backends/BOTW2MaleoonNative/overlay/runtime/nvn/mln/mln_vk.c#L2827-L2845">诊断采样上限</a>　<a href="https://github.com/Eidosper/NX2Maleoon/blob/f0810351eab3910aecb1b6d3a0654e2d4d3b9529/doc/%E5%AE%9E%E9%AA%8C%E8%AE%B0%E5%BD%95.md#L1197-L1202">遗迹记录 0178</a></p>
+<h2><span class="tag">03</span>读档背景 · 从写入者追到遮罩采样</h2>
+<p>在标题进入列表的过渡段连续观察 320 × 180、格式 <code>0x3d</code> 的模糊目标。若 MLN 缺写入，查过渡命令；写入后丢失，查视图、清除与复用；底图已正确，再查合成、透明度和标题残影。</p>
+<div class="panel"><h3>每轮只保留能改变下一步判断的证据</h3><p>记录最早差异、复现次数和能否恢复。只有目标区域恢复、相邻场景不退化且 NVN 基线仍可用，才报告修复。其余结果保留为线索。</p></div></main><footer><span>2026.12.27　·　f081035　/　b202　·　实验截至 0193</span><b>05　/　06</b></footer></section><section class="sheet"><header><b>NX2Maleoon</b><span>架构评审　/　XT Deck 参考</span></header><main><div class="k">实测复算　 /　历史数据，非本次真机测试</div>
+<h1>XT Deck 最值得借的是测量方法</h1>
+<p class="lead">用 XT Deck 自带的 <code>nx/perf.py</code> 复算五段本地历史日志。下表前四组为 Mate XT 2、Maleoon 955、复苏神庙固定视角。最后一组为不同版本、不同分辨率的实玩片段。</p>
+<table class="stats"><colgroup><col style="width:31%"><col style="width:24%"><col style="width:19%"><col></colgroup><thead><tr><th>版本与设置</th><th>原生帧 / 秒数</th><th>原生 FPS</th><th>总提交次数 / 秒</th></tr></thead>
+<tr><td>5.1.34　720p 关插帧</td><td>861 / 30.3</td><td>28.42</td><td>28.46</td></tr>
+<tr><td>5.1.34　540p 关插帧</td><td>953 / 34.2</td><td>27.87</td><td>27.84</td></tr>
+<tr><td>5.1.34　720p 开插帧</td><td>1,771 / 68.6</td><td>25.82</td><td>51.72</td></tr>
+<tr><td>5.1.34　540p 开插帧</td><td>1,000 / 38.3</td><td>26.11</td><td>52.27</td></tr>
+<tr><td>5.1.35　实玩开插帧</td><td>1,502 / 81.2</td><td>18.50</td><td>37.50</td></tr></table>
+<p class="note">原生 FPS 取完整引擎窗口的总帧差除以总时长。总提交取另一组完整窗口，包含生成帧，时间边界略有差别。没有屏幕扫描时间和输入延迟数据。720p、540p 为设置档位。</p>
+<div class="splash"><h3>一个可以直接复用的做法</h3><p>启动、读档、稳定游玩分别统计。固定设备、存档、相机、分辨率和温度条件，保留游玩中的长帧。缺字段记为未知，重启或缺行时断开窗口。<b>原生帧、生成帧、面板实显分列。</b></p></div>
+<h2>三件暂时不必移植的东西</h2>
+<div class="bar"><span class="num">01</span><div><h3>描述符批量分配策略</h3><p>XT Deck 在特定手机上选择单个分配。当前分配器默认也是单个，核对启动日志即可。</p></div></div>
+<div class="bar"><span class="num">02</span><div><h3>反馈快照的局部刷新</h3><p>5.1.36 仅覆盖至少 640 × 360 且满足额外条件的颜色目标。高度瓦片和模糊底图都低于门槛，局部刷新收益仍待验证。</p></div></div>
+<div class="bar"><span class="num">03</span><div><h3>依赖设备的性能参数</h3><p>先核对冷启动编译、稳态 CPU、GPU、回写等待和呈现节拍各占多少。作者记录的 MLN 约 7.65 FPS、NVN 约 28 FPS 属于另一场景和设备，需同机重测。</p></div></div>
+<p class="loc">参考　XT Deck nx/XT2-benchmark.md、perf.py、xt_delta.h　·　<a href="https://github.com/Eidosper/NX2Maleoon/blob/f0810351eab3910aecb1b6d3a0654e2d4d3b9529/backends/BOTW2MaleoonNative/overlay/runtime/nvn/vulkan/exec.c#L1691-L1705">分配器默认值</a>　<a href="https://github.com/Eidosper/NX2Maleoon/blob/f0810351eab3910aecb1b6d3a0654e2d4d3b9529/doc/%E4%B8%BB%E7%BA%BF%E4%BB%BB%E5%8A%A1%E4%B9%A6.md#L259">R-10 基线</a></p></main><footer><span>2026.12.27　·　f081035　/　b202　·　实验截至 0193</span><b>06　/　06</b></footer></section></body></html>
