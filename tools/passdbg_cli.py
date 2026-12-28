@@ -12,6 +12,9 @@
   skipfs <csv>|""       写 skipfs：命中的 fs key 前缀的 draw 直接停绘（"" 清除）
   onlyfs <csv>|""       写 onlyfs：白名单——只画命中的 fs key 前缀，其余全部停绘（"" 清除）
   attctl <csv>|""       写 attctl：prefix:mask（bit0=c0…）该 fs 管线 colorWriteMask 清零（"" 清除）
+  drawctl <csv>|""      写 drawctl：per-pass 停绘（b267）。token：p<pass>:<fs前缀>（只停该 pass 内该 fs）、
+                        p<pass>:* 或 p<pass>（整 pass 停，同 GUI toggle_pass）。pass 号是帧内序号（不稳定），
+                        index.txt 每个 pass 行尾的 sig <hex> 是内容签名（附件+draw 的 fs 集），跨帧对照用。"" 清除
   status                读 botw-native.log 里的 passdump 行
   pull <outdir>         拉 botw-native.log 里最新一次 passdump 的 f<N>/index.txt → <outdir>/f<N>_index.txt
                         并打印逐 pass 摘要（等价 GUI「从设备拉最新 index」）
@@ -470,6 +473,11 @@ def main():
         data = ",".join(x for x in (args[0] if args else "").split(",") if x).encode("ascii")
         ok = h.send_bytes(data, "attctl")[0]
         print("attctl", repr(data), ok)
+        return 0 if ok else 1
+    elif cmd == "drawctl":  # b267: per-pass skip rules (p<id>:<fs> / p<id>:* / p<id>), "" clears
+        data = ",".join(x for x in (args[0] if args else "").split(",") if x).encode("ascii")
+        ok = h.send_bytes(data, "drawctl")[0]
+        print("drawctl", repr(data), ok)
         return 0 if ok else 1
     elif cmd == "status":
         ok, raw = h.recv("botw-native.log")

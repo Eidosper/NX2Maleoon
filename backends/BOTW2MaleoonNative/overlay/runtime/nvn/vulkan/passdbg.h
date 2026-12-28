@@ -1,6 +1,6 @@
 // Pass debugger shared by both backends (legacy NVN exec.c and MLN mln_vk.c); see passdbg.c and tools/pass_debugger.py.
-// Off unless a dump is requested (LARECOMP_PASSDUMP or the passdump_req file) or a control list (skipfs / attctl) is
-// present, so the hot path of a normal run costs nothing but a couple of cached checks.
+// Off unless a dump is requested (LARECOMP_PASSDUMP or the passdump_req file) or a control list (skipfs / attctl /
+// drawctl) is present, so the hot path of a normal run costs nothing but a couple of cached checks.
 #pragma once
 #include <stdint.h>
 #include <stdbool.h>

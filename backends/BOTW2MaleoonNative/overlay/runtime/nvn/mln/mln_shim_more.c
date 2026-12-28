@@ -313,9 +313,18 @@ MSHIM(nvnTextureWriteTexels) {
 }
 
 MSHIM(nvnTextureCompare) {
-    MlnTexture *a = tex_of(SH_A(0)), *b = tex_of(SH_A(1));
+    uint64_t g0 = SH_A(0), g1 = SH_A(1);
+    MlnTexture *a = tex_of(g0), *b = tex_of(g1);
     if (!a || !b) { SH_RET(0); return; }
-    SH_RET(a == b || tex_same_desc(a, b));
+    // b270: each object's own swizzle (guest +12, written by nvnTextureInitialize) is part of the comparison, as in
+    // legacy nvnTextureCompare (upstream objects.c: obj_swizzle g0/g1 && texture_same_storage && memcmp swizzle).
+    // Same image + another swizzle = NOT equal: told equal (both objects point at the shared MlnTexture) the game did
+    // not register the second object, whose swizzle forces alpha to one; the "+" menu backdrop then sampled the
+    // blurred world snapshot (A2B10G10R10, stored alpha 0) with alpha 0 through the plain RGBA view and SRC_ALPHA
+    // blending drew it black instead of the blurred game world (NVN showed it correctly).
+    if (!tex_same_desc(a, b)) { SH_RET(0); return; }
+    const uint8_t *s0 = (const uint8_t *)(uintptr_t)(g0 + 12), *s1 = (const uint8_t *)(uintptr_t)(g1 + 12);
+    SH_RET(memcmp(s0, s1, 4) == 0);
 }
 
 // ---- texture views (packed 16-byte guest struct)

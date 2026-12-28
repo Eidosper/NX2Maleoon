@@ -34,10 +34,27 @@ export default class EntryAbility extends UIAbility {
     } catch (e) {
       hilog.error(0x4D47, 'NX2M', 'data directories: %{public}s', String(e));
     }
+    this.prepareCaptureLayer(filesDir);
     botw.setDisplayMaxHz(screenMaxRefreshHz());
     logDisplayRefresh('entry-onCreate');
     botw.start(filesDir);
     this.handleCliCmd(want);
+  }
+
+  // Graphics Profiler frame capture: the Vulkan loader reads the squid layer manifest from the app files dir
+  // (it cannot read rawfile), so unpack resources/rawfile/squid.json into filesDir/squid.json. The layer .so
+  // itself is bundled as libs/arm64-v8a/libsquid.so and only loads when the capture tool sets its debug props.
+  private prepareCaptureLayer(filesDir: string): void {
+    try {
+      const bytes = this.context.resourceManager.getRawFileContentSync('squid.json');
+      const dst = filesDir + '/squid.json';
+      const file = fs.openSync(dst, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+      fs.writeSync(file.fd, bytes.buffer);
+      fs.closeSync(file);
+      hilog.info(0x4D47, 'NX2M', 'squid.json ready: %{public}d bytes', bytes.byteLength);
+    } catch (e) {
+      hilog.error(0x4D47, 'NX2M', 'squid.json: %{public}s', String(e));
+    }
   }
 
   onNewWant(want: Want): void {

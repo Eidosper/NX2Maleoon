@@ -22,6 +22,9 @@ $gameLibId = "$gameLib.id"
 $sdl = "$repo\prepared\botwrecomp\sdl-ohos\lib\libSDL3.so"
 $shaderc = "$repo\prepared\botwrecomp\ohos-deps\lib\libshaderc_shared.so"
 $libcxx = "$DevEcoRoot\sdk\default\openharmony\native\llvm\lib\aarch64-linux-ohos\libc++_shared.so"
+# Graphics Profiler capture layer (optional: only bundled when the SDK is installed; override the SDK dir with $env:NX2M_GRAPHICS_PROFILER_SDK)
+$squidSdk = if ($env:NX2M_GRAPHICS_PROFILER_SDK) { $env:NX2M_GRAPHICS_PROFILER_SDK } else { 'C:\Program Files\Graphics Profiler\frame_profiler\sdk' }
+$squidSo = Join-Path $squidSdk 'libsquid.so'
 foreach ($f in $runtime, $gameLib, $gameLibId, $sdl, $shaderc, $libcxx) { if (-not (Test-Path $f)) { throw "missing $f (build runtime/gamelib first)" } }
 
 foreach ($stale in "$root\entry\build", "$root\entry\libs") { if (Test-Path $stale) { Remove-Item -Recurse -Force $stale } }
@@ -31,6 +34,8 @@ Copy-Item $shaderc "$libDir\libshaderc_shared.so.1" -Force
 Copy-Item $libcxx "$libDir\libc++_shared.so" -Force
 Copy-Item $gameLib "$libDir\botwgame.so" -Force
 Copy-Item $gameLibId "$libDir\botwgame.so.id" -Force
+if (Test-Path -LiteralPath $squidSo) { Copy-Item -LiteralPath $squidSo "$libDir\libsquid.so" -Force; "capture layer: $squidSo" }
+else { "capture layer: libsquid.so not found at $squidSo, building without Graphics Profiler capture support" }
 
 $env:DEVECO_SDK_HOME = Join-Path $DevEcoRoot 'sdk'
 $env:NODE_HOME = Join-Path $DevEcoRoot 'tools\node'
@@ -80,7 +85,7 @@ Copy-Item $signed $hap -Force
 $allow = @('^module\.json$', '^pack\.info$', '^pkgContextInfo\.json$', '^resources\.index$', '^\.pages\.info$', '^ets/', '^resources/',
            '^libs/arm64-v8a/libbotwrecomp\.so$', '^libs/arm64-v8a/libmain\.so$', '^libs/arm64-v8a/libSDL3\.so$',
            '^libs/arm64-v8a/libshaderc_shared\.so\.1$', '^libs/arm64-v8a/libc\+\+_shared\.so$',
-           '^libs/arm64-v8a/botwgame\.so$', '^libs/arm64-v8a/botwgame\.so\.id$')
+           '^libs/arm64-v8a/botwgame\.so$', '^libs/arm64-v8a/botwgame\.so\.id$', '^libs/arm64-v8a/libsquid\.so$')
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $zip = [IO.Compression.ZipFile]::OpenRead((Resolve-Path $hap).ProviderPath)
 $lines = @(); $bad = @()

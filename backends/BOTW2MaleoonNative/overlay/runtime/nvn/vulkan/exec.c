@@ -12503,7 +12503,7 @@ static uint8_t g2_perf(void) {
     return (uint8_t)m;
 }
 // pass debugger (passdbg.c), NVN side: an NVN "pass" is a run of consecutive draws with the same render-target set.
-// Called (only when armed) before a draw is recorded; opens a new passdump pass when the target set changed.
+// Called (when passdbg_watch()) before a draw is checked; opens a new passdump pass when the target set changed.
 static void pd_nvn_pass_note(void) {
     static NvnTexture *c0[8], *d0;
     static int n0 = -1;
@@ -12727,8 +12727,10 @@ static void draw_(CmdRec *r, bool indexed) {
             if (passdbg_watch()) {
                 uint64_t pd_vs = passdbg_key(st.program->stages[0].code_addr);
                 uint64_t pd_fs = last_hash;
+                // b267: also outside an armed frame - drawctl "p<id>:..." needs the live pass numbering (run of draws
+                // with the same render-target set), same rule and same call order as the armed dump recording
+                pd_nvn_pass_note();
                 if (passdbg_armed()) {
-                    pd_nvn_pass_note();
                     NvnTexture *pdt0 = st.rt.color[0];
                     PassdbgGeom pd_g = {st.viewport[0][0], st.viewport[0][1], st.viewport[0][2], st.viewport[0][3],
                                         st.scissor[0][0], st.scissor[0][1], st.scissor[0][2], st.scissor[0][3],

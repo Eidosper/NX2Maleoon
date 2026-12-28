@@ -261,8 +261,9 @@ class App:
         self.passes = []
         self.skip = []
         self.att = {}            # fs prefix -> attachment mask (bit0=c0 ...)
+        self.ctl = []            # b267: drawctl tokens, e.g. "p37:d4fa32da" / "p37:*" (per-pass skip)
         self.pass_buttons = {}   # pass num -> button
-        self.fs_items = {}       # fs prefix -> [(canvas, rect_id, text_id)]（右栏 canvas 上的 shader 方块）
+        self.fs_items = {}       # fs prefix -> [(canvas, rect_id, text_id, pass num)]（右栏 canvas 上的 shader 方块）
         self.c_items = {}        # (pass num, color idx) -> (canvas, rect_id, text_id)
         self._canvases = []      # [(Pass, canvas)]（窗口缩放时重绘）
         self._pass_by_num = {}
@@ -296,6 +297,7 @@ class App:
         ttk.Button(bar, text="打开本地 index.txt", command=self.open_local).pack(side="left", padx=2)
         ttk.Button(bar, text="读取当前 skipfs", command=self.pull_skipfs).pack(side="left", padx=2)
         ttk.Button(bar, text="读取 attctl", command=self.pull_attctl).pack(side="left", padx=2)
+        ttk.Button(bar, text="读取 drawctl", command=self.pull_drawctl).pack(side="left", padx=2)
         ttk.Button(bar, text="全部恢复", command=self.restore_all).pack(side="left", padx=2)
         ttk.Label(bar, text="过滤 pass/fs:").pack(side="left", padx=(10, 2))
         self.filter_var = tk.StringVar()
@@ -311,8 +313,9 @@ class App:
             "数据源 = passdump 的 index.txt（新格式 f11312 或旧格式 pd 均可）。\n"
             "「停绘 pass」= 把这个 pass 里所有 fs key 前缀写进 skipfs；「恢复」= 从 skipfs 移除。\n"
             "红色 = 已停绘；灰色 = 正常。同一 fs 出现在多个 pass 时按钮标 *（停它会连带影响别处）。\n"
-            "左栏 = pass（固定宽度），右栏 = shader 按钮（自动换行）+ 附件单独一行。\n"
-            "右键 pass 按钮 = 复制整个 pass 信息（含 shader 与附件）；右键 shader 按钮 = 复制该 shader 代号。"
+            "左键 shader 方块 = 全局停绘该 fs（skipfs）；Ctrl+左键 = 只停本 pass 里的这个 fs（drawctl p<pass>:<fs>）。\n"
+            "右键 pass 按钮 = 复制整个 pass 信息（含 shader 与附件）；右键 shader 按钮 = 复制 p<pass>:<shader>。\n"
+            "紫色 = drawctl 已停（仅该 pass）；p<pass>:<shader> 也可直接贴给 passdbg_cli.py drawctl。"
         ), foreground="#555", wraplength=1140, justify="left")
         hint.pack(fill="x", padx=10, pady=(2, 4))
 
@@ -472,15 +475,51 @@ class App:
         self.log(f"解析 {src}: {len(self.passes)} 个 pass")
         self.set_stat(f"已加载 {len(self.passes)} pass ({src})", "#070")
         self.render_list()
-        # 顺手拉一次 skipfs / attctl
+        # 顺手拉一次 skipfs / attctl / drawctl
         self._pull_skipfs_inner()
         self._pull_attctl_inner()
+        self._pull_drawctl_inner()
 
     def pull_skipfs(self):
         self.guard(self._pull_skipfs_inner)()
 
     def pull_attctl(self):
         self.guard(self._pull_attctl_inner)()
+
+    def pull_drawctl(self):
+        self.guard(self._pull_drawctl_inner)()
+
+    def _pull_drawctl_inner(self):
+        h = self.ensure_hdc()
+        ok, raw = h.recv_text("drawctl")
+        self.ctl = parse_skipfs(raw) if ok else []
+        self.log(f"drawctl 当前: {self.ctl if self.ctl else '(空)'}")
+        self.recolor()
+
+    def write_drawctl(self, tokens):
+        h = self.ensure_hdc()
+        data = ",".join(tokens).encode("ascii")
+        ok, out = h.send_bytes(data, "drawctl")
+        if ok:
+            self.ctl = list(tokens)
+            self.recolor()
+            self.set_stat(f"drawctl 已更新: {len(self.ctl)} 项", "#070")
+        else:
+            self.set_stat("drawctl 写入失败", "#c00")
+            self.log(f"send drawctl 失败: {out}")
+        return ok
+
+    @staticmethod
+    def _ctl_match(ctl, num, fs):
+        """drawctl token 'p<id>:<fs前缀>' / 'p<id>:*' / 'p<id>' 是否命中 (pass num, fs)."""
+        for t in ctl:
+            m = re.match(r"^[pP](\d+)(?::(.*))?$", t)
+            if not m or int(m.group(1)) != num:
+                continue
+            suf = (m.group(2) or "*").strip().lower()
+            if suf in ("", "*") or fs.lower().startswith(suf):
+                return True
+        return False
 
     def _pull_attctl_inner(self):
         h = self.ensure_hdc()
@@ -590,10 +629,10 @@ class App:
                 y = r * rowh
                 star = "*" if usage.get(fs, 0) > 1 else ""
                 rct = cvs.create_rectangle(x + 1, y + 1, x + cell - 4, y + rowh - 2,
-                                           fill="#e8e8e8", outline="#aaa", tags=("fs", fs))
+                                           fill="#e8e8e8", outline="#aaa", tags=("fs", fs, str(p.num)))
                 txt = cvs.create_text(x + (cell - 5) // 2, y + rowh // 2, text=fs + star,
-                                      font=f8, fill="#222", tags=("fs", fs))
-                self.fs_items.setdefault(fs, []).append((cvs, rct, txt))
+                                      font=f8, fill="#222", tags=("fs", fs, str(p.num)))
+                self.fs_items.setdefault(fs, []).append((cvs, rct, txt, p.num))
             rows = (len(p.fs_list) + cols - 1) // cols
         y_att = rows * rowh + (2 if rows else 0)
         ax, ay = 0, y_att
@@ -632,7 +671,11 @@ class App:
         if not tags:
             return
         if tags[0] == "fs":
-            self.toggle_fs(tags[1])
+            pnum = int(tags[2]) if len(tags) > 2 and str(tags[2]).isdigit() else None
+            if (e.state & 0x0004) and pnum is not None:  # Ctrl+左键: 只停本 pass 里的该 fs（drawctl）
+                self.toggle_drawctl(pnum, tags[1])
+            else:
+                self.toggle_fs(tags[1])
         elif tags[0] == "att":
             p = self._pass_by_num.get(int(tags[1]))
             if p:
@@ -641,7 +684,9 @@ class App:
     def _on_canvas_rclick(self, e):
         tags = self._canvas_tags_at(e)
         if tags and tags[0] == "fs":
-            return self.copy_fs_key(tags[1])
+            # b267: 连同 pass 号一起复制（p<pass>:<fs>），可直接作 drawctl 项
+            pnum = int(tags[2]) if len(tags) > 2 and str(tags[2]).isdigit() else None
+            return self.copy_fs_key(tags[1], pnum)
         return "break"
 
     # ---- 悬停提示：只对有 SHADER_NOTES 说明的 shader 显示，没有说明的不显示
@@ -735,7 +780,11 @@ class App:
         text = self.format_pass_info(p)
         return self._to_clipboard(text, f"已复制 p{p.num:03d} 信息（{len(p.fs_list)} 个 shader，{len(p.colors)} 个颜色附件）")
 
-    def copy_fs_key(self, fs):
+    def copy_fs_key(self, fs, pnum=None):
+        # b267: p<pass>:<fs> = drawctl 项（只停该 pass 内该 fs）；无 pass 号时退回纯 fs（旧全局 skipfs 前缀）
+        if pnum is not None:
+            token = f"p{pnum}:{fs}"
+            return self._to_clipboard(token, f"已复制 {token}（drawctl 项：只停 p{pnum} 里的 {fs}）")
         return self._to_clipboard(fs, f"已复制 shader {fs}")
 
     def recolor(self):
@@ -753,8 +802,13 @@ class App:
                 btn.config(bg="#e8e8e8", fg="#222", activebackground="#ddd")
         for fs, items in self.fs_items.items():
             on = fs in self.skip
-            bg, fg = ("#d9534f", "white") if on else ("#e8e8e8", "#222")
-            for cvs, rct, txt in items:
+            for cvs, rct, txt, pnum in items:
+                if on:
+                    bg, fg = "#d9534f", "white"
+                elif self._ctl_match(self.ctl, pnum, fs):
+                    bg, fg = "#6f42c1", "white"  # b267: drawctl 只停该 pass 的这个 fs
+                else:
+                    bg, fg = "#e8e8e8", "#222"
                 cvs.itemconfigure(rct, fill=bg)
                 cvs.itemconfigure(txt, fill=fg)
         for (num, ci), (cvs, rct, txt) in self.c_items.items():
@@ -815,11 +869,26 @@ class App:
             self.write_skipfs(new)
         self.guard(work)()
 
+    def toggle_drawctl(self, pnum, fs):
+        """b267: 只停 / 恢复某个 pass 里的一个 fs（drawctl p<pass>:<fs>），其他 pass 的同一 fs 不受影响。"""
+        def work():
+            tok = f"p{pnum}:{fs}"
+            cur = list(self.ctl)
+            if tok in cur:
+                cur = [x for x in cur if x != tok]
+                self.log(f"恢复 drawctl {tok}")
+            else:
+                cur.append(tok)
+                self.log(f"停绘 drawctl {tok}（只停 p{pnum} 里的 {fs}）")
+            self.write_drawctl(cur)
+        self.guard(work)()
+
     def restore_all(self):
         def work():
-            self.log("全部恢复：清空 skipfs + attctl")
+            self.log("全部恢复：清空 skipfs + attctl + drawctl")
             self.write_skipfs([])
             self.write_attctl({})
+            self.write_drawctl([])
         self.guard(work)()
 
 

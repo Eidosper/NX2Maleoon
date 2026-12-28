@@ -33,6 +33,7 @@ extern uint32_t mlnShimDepthMode(void);               // (mln_shim.c: nvnDeviceS
 #include <string.h>
 #include <unistd.h>
 #include <pthread.h>
+#include <sys/stat.h>
 
 // b202: LARECOMP_MLN_DF_ONLY=1 drops every log line that is not a dfsk / force / wb diagnostic (the dfsk runs
 // produce millions of lines otherwise and the pull takes minutes).  Re-defined LOG below applies to this file only.
@@ -237,10 +238,10 @@ static void dlog_format(char *o, size_t n, uint32_t idx, const MlnLowerDraw *d, 
                       b6->valid ? b6->size : 0);
     }
     if (w < 0 || (size_t)w >= n) return;
-    w += snprintf(o + w, n - (size_t)w, " vb0=%llx/%u/%u vp=%d,%d,%d,%d sc=%d,%d,%d,%d P=%ux%u cm=%x",
+    w += snprintf(o + w, n - (size_t)w, " vb0=%llx/%u/%u vp=%d,%d,%d,%d sc=%d,%d,%d,%d P=%ux%u cm=%x tg=%llx/%x",
         (unsigned long long)st->vb[0].addr, st->vb[0].size, st->vb[0].stride,
         (int)st->vp_x, (int)st->vp_y, (int)st->vp_w, (int)st->vp_h, st->sc_x, st->sc_y, st->sc_w, st->sc_h,
-        g_ra_w, g_ra_h, g_ra_cmask);
+        g_ra_w, g_ra_h, g_ra_cmask, (unsigned long long)g_ra_addr0, (unsigned)(g_ra_cf[0]));
     if (w < 0 || (size_t)w >= n) return;
     // b75 diagnostics: blend factors of target 0 + the fragment stage's first bound textures (fmt / size / levels)
     w += snprintf(o + w, n - (size_t)w, " bl=%u:%u/%u/%u/%u/%u/%u ws=%x,%x,%x,%x",
@@ -254,8 +255,11 @@ static void dlog_format(char *o, size_t n, uint32_t idx, const MlnLowerDraw *d, 
             (int)mt->width, (int)mt->height, (int)mt->levels);
         if (q == 0) {  // b162 probe: which swizzle this bound texture object samples with (b161 own vs shared)
             const uint32_t *ss = tb->has_tex_swz ? tb->tex_swz : mt->swizzle;
-            w += snprintf(o + w, n - (size_t)w, " sw%d,%d,%d,%d%s vm=%x", (int)ss[0], (int)ss[1], (int)ss[2], (int)ss[3],
-                tb->has_tex_swz ? "" : "(t)", tb->has_view ? tb->view.setmask : 0);
+            w += snprintf(o + w, n - (size_t)w, " sw%d,%d,%d,%d%s vm=%x sa=%llx", (int)ss[0], (int)ss[1], (int)ss[2], (int)ss[3],
+                tb->has_tex_swz ? "" : "(t)", tb->has_view ? tb->view.setmask : 0, (unsigned long long)mt->storage_addr);
+            if (tb->has_view && (tb->view.setmask & 8))  // b265: the bound view's own swizzle overrides the above
+                w += snprintf(o + w, n - (size_t)w, " vsw%d,%d,%d,%d", (int)tb->view.swizzle[0], (int)tb->view.swizzle[1],
+                    (int)tb->view.swizzle[2], (int)tb->view.swizzle[3]);
         }
     }
     // b162 probe: the two draws that sample the 320x180 blur texture (blur-backdrop cover + c9463038 edge mask):
@@ -282,6 +286,14 @@ static void dlog_format(char *o, size_t n, uint32_t idx, const MlnLowerDraw *d, 
 static char g_la_buf[4096 * 1024];
 static size_t g_la_len;
 static uint32_t g_la_draws;
+// b252 probe (LARECOMP_MLN_DUMPB10=1): in a passdbg-armed frame, dump every distinct 0x3d texture the fragment stage
+// samples via t0 (the 320x180 frozen snapshot of the save-list blur, the 1920x1080 0x3d composite) to
+// passdump/f<N>/p9xx.png, decoded as A2B10G10R10 with its real 2-bit alpha.  Queued at the draw hook, copied at the
+// next vk_begin_render (outside any pass).
+static void mln_pass_img_dump_one(int id, VkImage img, VkFormat fmt, uint32_t w, uint32_t h, uint32_t lv, uint32_t ly, int is3d);
+static void db10_queue(const MlnLowerState *st);
+static void db10_flush(void);
+static int g_db10n;
 static int g_la_min = -2, g_la_max, g_la_left, g_la_maxd;
 static char g_la_vk[32];  // b130: LARECOMP_MLN_DLOGVK=<vk8>: only dump submissions whose buffered draws contain "vk=<vk8>"
 static void la_init(void) {
@@ -313,6 +325,7 @@ static void la_submit_end(void) {
     }
 }
 static void draw_log_hook(const MlnLowerDraw *d, const MlnLowerState *st) {
+    if (st && g_db10n < 16) db10_queue(st);
     if (g_la_min == -2) la_init();
     if (g_la_min >= 0 && g_la_left > 0 && d && d->key && st) {
         uint32_t i = g_la_draws;
@@ -712,6 +725,9 @@ static int mln_tex_needs_upload(const MlnVkTex *e) {
     return 1;
 }
 
+static void awatch_begin(const MlnTexture *mt, MlnVkTex *vt);
+static void awatch_flush(void);
+static void awpix_flush(void);
 static MlnVkTex *vk_tex_get(MlnTexture *t) {
     if (!t || !have_device() || t->width <= 0 || t->height <= 0) return NULL;
     for (uint32_t i = 0; i < g_ntex; i++)
@@ -832,6 +848,109 @@ static MlnVkTex *vk_tex_get(MlnTexture *t) {
 
 // b76: the view a draw samples tb (texture + optional NVN texture view) through: the texture's own swizzle view,
 // or one carrying the bound view's swizzle override (setmask & 8) when that differs.
+static struct { VkImage img; VkFormat fmt; uint32_t w, h; int id; } g_db10q[16];
+static uint64_t g_db10sa[16];
+static uint8_t g_db10done[16];
+static int g_db10on = -1;
+static int g_db10s_on = -1, g_db10s_done;
+static void db10_queue(const MlnLowerState *st) {
+    if (g_db10on < 0) { const char *e = getenv("LARECOMP_MLN_DUMPB10"); g_db10on = e && *e && strcmp(e, "0") != 0; }
+    if (g_db10s_on < 0) { const char *e = getenv("LARECOMP_MLN_DB10S"); g_db10s_on = e && *e && strcmp(e, "0") != 0; }
+    if ((!g_db10on || !passdbg_armed()) && !g_db10s_on) return;
+    if (g_db10n >= 16) return;
+    const MlnLowerTexBind *tb = &st->tex[1][0];
+    if (!tb->valid || !tb->texture) return;
+    const MlnTexture *mt = tb->texture;
+    if (mt->format != 0x3d || !mt->storage_addr) return;
+    {   // b259: LARECOMP_MLN_DB10S: dump the texture sampled by the draw that fills the snapshot (target 3d3248400)
+        if (g_db10s_on && !g_db10s_done && g_ra_addr0 == 0x3d3248400ULL && g_db10n < 16) {
+            MlnVkTex *vt2 = vk_tex_get((MlnTexture *)mt);
+            if (vt2 && vt2->img) {
+                g_db10sa[g_db10n] = mt->storage_addr | (1ULL << 62);
+                g_db10q[g_db10n].img = vt2->img; g_db10q[g_db10n].fmt = vt2->fmt;
+                g_db10q[g_db10n].w = vt2->w; g_db10q[g_db10n].h = vt2->h;
+                g_db10q[g_db10n].id = 915;
+                g_db10done[g_db10n] = 0;
+                LOG("[mln] dumpb10s: snapshot-pass source sa=%llx %ux%u fmt=%x -> p915\n",
+                    (unsigned long long)mt->storage_addr, (unsigned)vt2->w, (unsigned)vt2->h, (unsigned)mt->format);
+                g_db10n++;
+                g_db10s_done = 1;
+            }
+        }
+    }
+    for (int i = 0; i < g_db10n; i++) if (g_db10sa[i] == mt->storage_addr) return;
+    MlnVkTex *vt = vk_tex_get((MlnTexture *)mt);
+    if (!vt || !vt->img) return;
+    g_db10sa[g_db10n] = mt->storage_addr;
+    g_db10q[g_db10n].img = vt->img; g_db10q[g_db10n].fmt = vt->fmt; g_db10q[g_db10n].w = vt->w; g_db10q[g_db10n].h = vt->h;
+    g_db10q[g_db10n].id = 920 + g_db10n;  // b255: unique id per queued sampled texture (was 901/902 -> 320x180 chain textures collided)
+    g_db10done[g_db10n] = 0;
+    LOG("[mln] dumpb10 queued: sa=%llx %ux%u fmt=%x -> p%03d\n", (unsigned long long)mt->storage_addr, (unsigned)vt->w, (unsigned)vt->h, (unsigned)mt->format, g_db10q[g_db10n].id);
+    g_db10n++;
+}
+static void db10_flush(void) {
+    for (int i = 0; i < g_db10n; i++) {
+        if (g_db10done[i]) continue;
+        g_db10done[i] = 1;
+        mln_pass_img_dump_one(g_db10q[i].id, g_db10q[i].img, g_db10q[i].fmt, g_db10q[i].w, g_db10q[i].h, 0, 0, 0);
+    }
+}
+// b255: dump every 0x3d render target written during an armed frame (first pass end after it is bound).  Distinguishes
+// "the blur chain's input sample is already dim" from "writing the chain's own 0x3d targets is dim".
+static int g_db10t_on = -1, g_db10t_n;
+static uint64_t g_db10t_sa[16];
+static struct { VkImage img; VkFormat fmt; uint32_t w, h; uint64_t sa; int valid; uint32_t hv, sm, vfmt, wfmt, lv, ly; int idover; } g_db10t_cur;
+// b260: LARECOMP_MLN_DB10W=<hexaddr,...>: dump EVERY pass that writes one of these 0x3d targets (time sequence)
+static uint64_t g_db10w_t[8]; static int g_db10w_nt, g_db10w_init, g_db10w_dumps;
+static int db10w_match(uint64_t sa) {
+    if (!g_db10w_init) {
+        g_db10w_init = 1;
+        const char *e = getenv("LARECOMP_MLN_DB10W");
+        if (e && *e) {
+            const char *p = e;
+            while (*p && g_db10w_nt < 8) {
+                char *end = NULL;
+                uint64_t v = strtoull(p, &end, 16);
+                if (!end || end == p) break;
+                g_db10w_t[g_db10w_nt++] = v;
+                p = end;
+                while (*p == ',' || *p == ' ') p++;
+            }
+        }
+    }
+    for (int i = 0; i < g_db10w_nt; i++) if (g_db10w_t[i] == sa) return 1;
+    return 0;
+}
+static void db10t_begin(const MlnTexture *mt, MlnVkTex *vt) {
+    if (g_db10t_on < 0) { const char *e = getenv("LARECOMP_MLN_DB10T"); g_db10t_on = e && *e && strcmp(e, "0") != 0; }
+    g_db10t_cur.valid = 0; g_db10t_cur.idover = 0;
+    if (!g_db10t_on || !vt || !vt->img || !mt) return;
+    if (mt->format != 0x3d) return;
+    if (db10w_match(mt->storage_addr)) {
+        if (g_db10w_dumps >= 60) return;
+        g_db10t_cur.img = vt->img; g_db10t_cur.fmt = vt->fmt; g_db10t_cur.w = vt->w; g_db10t_cur.h = vt->h;
+        g_db10t_cur.sa = mt->storage_addr; g_db10t_cur.valid = 1;
+        g_db10t_cur.idover = 940 + g_db10w_dumps++;
+        return;
+    }
+    for (int i = 0; i < g_db10t_n; i++) if (g_db10t_sa[i] == mt->storage_addr) return;
+    if (g_db10t_n >= 16) return;
+    g_db10t_sa[g_db10t_n] = mt->storage_addr;
+    g_db10t_cur.img = vt->img; g_db10t_cur.fmt = vt->fmt; g_db10t_cur.w = vt->w; g_db10t_cur.h = vt->h;
+    g_db10t_cur.sa = mt->storage_addr; g_db10t_cur.valid = 1;
+}
+static void db10t_flush(void) {
+    if (!g_db10t_cur.valid) return;
+    g_db10t_cur.valid = 0;
+    int id = g_db10t_cur.idover ? g_db10t_cur.idover : 910 + g_db10t_n;
+    if (!g_db10t_cur.idover) g_db10t_n++;
+    g_db10t_cur.idover = 0;
+    LOG("[mln] dumpb10t: sa=%llx %ux%u fmt=%x -> p%03d hv=%u sm=%x vfmt=%x wfmt=%u lv=%u ly=%u\n", (unsigned long long)g_db10t_cur.sa,
+        g_db10t_cur.w, g_db10t_cur.h, (unsigned)g_db10t_cur.fmt, id, g_db10t_cur.hv, g_db10t_cur.sm, g_db10t_cur.vfmt,
+        g_db10t_cur.wfmt, g_db10t_cur.lv, g_db10t_cur.ly);
+    mln_pass_img_dump_one(id, g_db10t_cur.img, g_db10t_cur.fmt, g_db10t_cur.w, g_db10t_cur.h, 0, 0, 0);
+}
+
 static VkImageView vk_tex_swz_view(MlnVkTex *vt, const MlnLowerTexBind *tb) {
     if (!tb || !tb->texture) return vt->view;
     if (tex_aspect(tb->texture) != VK_IMAGE_ASPECT_COLOR_BIT) return vt->view;
@@ -2092,6 +2211,8 @@ static void vk_begin_render(void *u, const MlnRenderTargets *rt, uint32_t scope_
         fmts[i] = t->fmt;
         att_tex[i] = (uint32_t)(t - g_tex) + 1;  // b223: index+1, resolved again below (g_tex may move)
         if (i == 0) g_ra_addr0 = (uint64_t)mt->storage_addr;
+        if (i == 0) db10t_begin(mt, t);  // b255/b257: no armed frame needed (dumps to passdump_fixed)
+        if (i == 0) awatch_begin(mt, t);  // b262: LARECOMP_MLN_AWATCH alpha histogram after every pass on this target
         { int tw; if (i == 0 && mt->storage_addr && mln_twatch_hit((uint64_t)mt->storage_addr, &tw)) {
             static uint32_t twrt[8];
             if (twrt[tw]++ < 6)
@@ -2153,6 +2274,13 @@ static void vk_begin_render(void *u, const MlnRenderTargets *rt, uint32_t scope_
             const MlnTextureView *cv = &rt->color_view[0];
             LOG("[mln] rtprobe %ux%u hv0=%u sm0=%x vfmt0=%x texfmt0=%x att=%d\n", t->w, t->h, rt->color_has_view[0],
                 cv->setmask, cv->format, mt->format, (int)fmts[i]);
+        }
+        if (i == 0 && g_db10t_cur.valid) {
+            g_db10t_cur.hv = rt->color_has_view[0];
+            g_db10t_cur.sm = rt->color_has_view[0] ? rt->color_view[0].setmask : 0;
+            g_db10t_cur.vfmt = rt->color_has_view[0] ? rt->color_view[0].format : 0;
+            g_db10t_cur.wfmt = (uint32_t)fmts[0];
+            g_db10t_cur.lv = elv; g_db10t_cur.ly = ely;
         }
         if (i == 0 && passdbg_armed()) {
             g_pd_img = t->img; g_pd_fmt = fmts[i]; g_pd_w = ew; g_pd_h = eh;
@@ -2330,7 +2458,7 @@ static void vk_begin_render(void *u, const MlnRenderTargets *rt, uint32_t scope_
             dt->gpu_owned = 1;
         }
     }
-    passdbg_pass_begin((int)nc, pd_col, pd_has_dep ? &pd_dep : NULL);  // (pass debugger: no-op unless armed)
+    passdbg_pass_begin((int)nc, pd_col, pd_has_dep ? &pd_dep : NULL);  // (pass debugger: records only when armed; live pass id always)
     g_pd_id = passdbg_cur_id();  // (b94: armed frame only; -1 otherwise)
     VDBG("begin_render ok\n");
 }
@@ -4846,10 +4974,169 @@ static void mln_pass_img_dump_one(int id, VkImage img, VkFormat fmt, uint32_t w,
     }
     vmaUnmapMemory(g_vk.vma, g_pd_alloc);
     char dir[1400], path[1500];
-    if (passdbg_dump_dir(dir, sizeof dir)) {
+    int gotd = passdbg_dump_dir(dir, sizeof dir) != NULL;
+    if (!gotd) {  // b257: DB10T dumps do not need an armed passdbg frame -> fixed dir <root>/android/passdump_fixed
+        static int fx = -1;
+        if (fx < 0) { const char *e = getenv("LARECOMP_MLN_DB10T"); fx = e && *e && strcmp(e, "0") != 0; }
+        const char *root = fx ? rt_data_root() : NULL;
+        if (root && *root) {
+            snprintf(dir, sizeof dir, "%s/android/passdump_fixed", root);
+            mkdir(dir, 0755);
+            gotd = 1;
+        }
+    }
+    if (gotd) {
         if (g_pd_suffix < 0) snprintf(path, sizeof path, "%s/p%03d.png", dir, id);
         else snprintf(path, sizeof path, "%s/p%03d_c%d.png", dir, id, g_pd_suffix);
         vk_save_png(path, rgba, w, h);
+    }
+}
+
+// b262: LARECOMP_MLN_AWATCH=<hexaddr>[+<hexaddr>...][,max][@free]: after every pass that writes one of these 0x3d
+// targets, log its 2-bit alpha histogram (A0/A1/A2/A3 = counts of alpha 0/85/170/255) and mean 10-bit RGB, no PNG.
+// Only frames armed through passdbg (passdbg_cli.py req_next) unless @free is given (chain targets written once per
+// transition can be watched without an armed frame).
+static uint64_t g_aw_sa[8];
+static int g_aw_init, g_aw_nsa, g_aw_max = 80, g_aw_n, g_aw_pend, g_aw_free;
+static VkImage g_aw_img;
+static uint32_t g_aw_w, g_aw_h;
+static uint64_t g_aw_cur_sa;
+static uint64_t g_awp_sa;
+static int g_awp_init, g_awp_on, g_awp_pend, g_awp_n, g_awp_chg;
+static VkImage g_awp_img;
+static uint32_t g_awp_w, g_awp_h, g_awp_x = 960, g_awp_y = 540;
+static uint32_t g_awp_last = 0xFFFFFFFFu;
+static VkBuffer g_awp_buf;
+static VmaAllocation g_awp_alloc;
+// b265: LARECOMP_MLN_AWPIX=<hexaddr>[:x,y]: sample ONE pixel of that 0x3d target after every pass that writes it and
+// log only when the value changes (alpha bucket 0..3 + 10-bit RGB).  A 4-byte readback, so it can run all the time
+// (used to watch the save-list composite 3d32aee00 through the transition frame: does its alpha drop to 0, and when).
+static void awatch_begin(const MlnTexture *mt, MlnVkTex *vt) {
+    if (!g_awp_init) {
+        g_awp_init = 1;
+        const char *e = getenv("LARECOMP_MLN_AWPIX");
+        if (e && *e) {
+            g_awp_sa = strtoull(e, NULL, 16);
+            const char *c = strchr(e, ':');
+            if (c) { unsigned xx = 0, yy = 0; if (sscanf(c + 1, "%u,%u", &xx, &yy) == 2) { g_awp_x = xx; g_awp_y = yy; } }
+            g_awp_on = 1;
+            LOG("[mln] awpix watching sa=%llx at (%u,%u)\n", (unsigned long long)g_awp_sa, g_awp_x, g_awp_y);
+        }
+    }
+    if (g_awp_on && mt && vt && vt->img && mt->format == 0x3d && (uint64_t)mt->storage_addr == g_awp_sa) {
+        g_awp_img = vt->img; g_awp_w = vt->w; g_awp_h = vt->h; g_awp_pend = 1;
+    }
+    if (!g_aw_init) {
+        g_aw_init = 1;
+        const char *e = getenv("LARECOMP_MLN_AWATCH");
+        if (e && *e) {
+            char buf[256];
+            snprintf(buf, sizeof buf, "%s", e);
+            if (strstr(buf, "@free")) g_aw_free = 1;
+            char *maxp = strchr(buf, ',');
+            if (maxp) { *maxp = 0; int v = atoi(maxp + 1); if (v > 0) g_aw_max = v; }
+            char *p = buf;
+            while (*p && g_aw_nsa < 8) {
+                char *q = strchr(p, '+');
+                if (q) *q = 0;
+                g_aw_sa[g_aw_nsa++] = strtoull(p, NULL, 16);
+                if (!q) break;
+                p = q + 1;
+            }
+        }
+    }
+    g_aw_pend = 0;
+    if (!g_aw_nsa || !mt || !vt || !vt->img || mt->format != 0x3d) return;
+    if (!g_aw_free && !passdbg_armed()) return;  // b262: only in an armed passdbg frame (passdbg_cli.py req_next)
+    uint64_t sa = (uint64_t)mt->storage_addr;
+    int hit = 0;
+    for (int i = 0; i < g_aw_nsa; i++) if (g_aw_sa[i] == sa) { hit = 1; break; }
+    if (!hit) return;
+    g_aw_cur_sa = sa;
+    g_aw_img = vt->img; g_aw_w = vt->w; g_aw_h = vt->h; g_aw_pend = 1;
+}
+static void awatch_flush(void) {
+    if (!g_aw_pend) return;
+    g_aw_pend = 0;
+    if (g_aw_n >= g_aw_max || !g_aw_img || !g_aw_w || !g_aw_h || !have_device()) return;
+    VkDeviceSize bytes = (VkDeviceSize)g_aw_w * g_aw_h * 4u;
+    if (!g_pd_buf || g_pd_buf_size < bytes) {
+        if (g_pd_buf) { vmaDestroyBuffer(g_vk.vma, g_pd_buf, g_pd_alloc); g_pd_buf = VK_NULL_HANDLE; g_pd_alloc = NULL; }
+        VkBufferCreateInfo bci;
+        memset(&bci, 0, sizeof bci);
+        bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bci.size = bytes;
+        bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        VmaAllocationCreateInfo ai;
+        memset(&ai, 0, sizeof ai);
+        ai.usage = VMA_MEMORY_USAGE_AUTO;
+        ai.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+        if (vmaCreateBuffer(g_vk.vma, &bci, &ai, &g_pd_buf, &g_pd_alloc, NULL) != VK_SUCCESS) { g_pd_buf = VK_NULL_HANDLE; g_pd_alloc = NULL; return; }
+        g_pd_buf_size = bytes;
+    }
+    VkCommandBuffer cb = vk_cmd();
+    vk_full_barrier(cb);
+    VkBufferImageCopy reg;
+    memset(&reg, 0, sizeof reg);
+    reg.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    reg.imageSubresource.layerCount = 1;
+    reg.imageExtent.width = g_aw_w; reg.imageExtent.height = g_aw_h; reg.imageExtent.depth = 1;
+    vkCmdCopyImageToBuffer(cb, g_aw_img, VK_IMAGE_LAYOUT_GENERAL, g_pd_buf, 1, &reg);
+    renderer_flush();
+    void *map = NULL;
+    if (vmaMapMemory(g_vk.vma, g_pd_alloc, &map) != VK_SUCCESS || !map) return;
+    const uint32_t *s32 = (const uint32_t *)map;
+    uint64_t n = (uint64_t)g_aw_w * g_aw_h, ca[4] = {0, 0, 0, 0}, sr = 0, sg = 0, sb = 0;
+    for (uint64_t i = 0; i < n; i++) {
+        uint32_t v = s32[i];
+        ca[(v >> 30) & 3u]++;
+        sr += v & 0x3FFu; sg += (v >> 10) & 0x3FFu; sb += (v >> 20) & 0x3FFu;
+    }
+    vmaUnmapMemory(g_vk.vma, g_pd_alloc);
+    g_aw_n++;
+    LOG("[mln] awatch #%d sa=%llx %ux%u A=%llu/%llu/%llu/%llu RGBmean=%u/%u/%u\n", g_aw_n,
+        (unsigned long long)g_aw_cur_sa, g_aw_w, g_aw_h,
+        (unsigned long long)ca[0], (unsigned long long)ca[1], (unsigned long long)ca[2], (unsigned long long)ca[3],
+        (unsigned)(sr / n), (unsigned)(sg / n), (unsigned)(sb / n));
+}
+
+static void awpix_flush(void) {
+    if (!g_awp_pend) return;
+    g_awp_pend = 0;
+    if (!g_awp_img || !g_awp_w || !g_awp_h || !have_device()) return;
+    if (!g_awp_buf) {
+        VkBufferCreateInfo bci;
+        memset(&bci, 0, sizeof bci);
+        bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bci.size = 16;
+        bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        VmaAllocationCreateInfo ai;
+        memset(&ai, 0, sizeof ai);
+        ai.usage = VMA_MEMORY_USAGE_AUTO;
+        ai.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+        if (vmaCreateBuffer(g_vk.vma, &bci, &ai, &g_awp_buf, &g_awp_alloc, NULL) != VK_SUCCESS) { g_awp_buf = VK_NULL_HANDLE; return; }
+    }
+    uint32_t x = g_awp_x < g_awp_w ? g_awp_x : g_awp_w - 1, y = g_awp_y < g_awp_h ? g_awp_y : g_awp_h - 1;
+    VkCommandBuffer cb = vk_cmd();
+    vk_full_barrier(cb);
+    VkBufferImageCopy reg;
+    memset(&reg, 0, sizeof reg);
+    reg.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    reg.imageSubresource.layerCount = 1;
+    reg.imageOffset.x = (int32_t)x; reg.imageOffset.y = (int32_t)y;
+    reg.imageExtent.width = 1; reg.imageExtent.height = 1; reg.imageExtent.depth = 1;
+    vkCmdCopyImageToBuffer(cb, g_awp_img, VK_IMAGE_LAYOUT_GENERAL, g_awp_buf, 1, &reg);
+    renderer_flush();
+    void *map = NULL;
+    if (vmaMapMemory(g_vk.vma, g_awp_alloc, &map) != VK_SUCCESS || !map) return;
+    uint32_t v = *(const uint32_t *)map;
+    vmaUnmapMemory(g_vk.vma, g_awp_alloc);
+    g_awp_n++;
+    if (v != g_awp_last) {
+        g_awp_last = v; g_awp_chg++;
+        LOG("[mln] awpix #%d(chg %d) sa=%llx %ux%u (%u,%u) A=%u RGB=%u/%u/%u raw=%08x\n", g_awp_n, g_awp_chg,
+            (unsigned long long)g_awp_sa, g_awp_w, g_awp_h, x, y, (v >> 30) & 3u, v & 0x3FFu, (v >> 10) & 0x3FFu,
+            (v >> 20) & 0x3FFu, v);
     }
 }
 
@@ -4922,6 +5209,10 @@ static void vk_end_render(void *u, uint32_t scope_id) {
         mln_wb_scope_reset();
     }
     if (g_pd_id >= 0) mln_pass_img_dump();  // b94: armed-frame pass image -> passdump/f<frame>/p<id>.png
+    if (g_db10n) db10_flush();             // b253: DUMPB10 queued 0x3d textures (pass is closed here, copy is legal)
+    db10t_flush();                         // b255: DUMPB10T queued 0x3d render targets
+    awatch_flush();                        // b262: LARECOMP_MLN_AWATCH alpha/RGB histogram per pass
+    awpix_flush();                         // b265: LARECOMP_MLN_AWPIX one-pixel value watcher (change-only log)
     vk_tex_flush_pending();
 }
 
