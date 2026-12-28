@@ -2760,6 +2760,25 @@ static MlnVkPipe *vk_pipe_get(const MlnPipeKey *k, const MlnShaderPair *pr) {
         cba[t].dstAlphaBlendFactor = nvn_blend_factor(k->blend[t].dst_a);
         cba[t].alphaBlendOp = nvn_blend_op(k->blend[t].op_a);
         cba[t].colorWriteMask = (VkColorComponentFlags)k->write_mask[t];
+        // b249: fix — on A2B10G10R10 targets whose blend is disabled, run blend ON with ONE/ZERO (identical math).
+        // The no-blend write path of this format drops alpha (blur snapshot copy 0x3d->0x3d comes out alpha 0 while
+        // the same copy to 0x38 keeps it); with blend ON the alpha survives, so the frozen-snapshot backdrop
+        // (d4fa32da sampling the 320x180 0x3d snapshot, SRC_ALPHA blend) is no longer fully transparent.
+        // Verified on device: LARECOMP_MLN_B10BLEND=1 brings back the blurred save-list background. Default ON;
+        // LARECOMP_MLN_B10BLEND=0 disables (old behaviour). (b248 probe default-off, now enabled.)
+        if (!cba[t].blendEnable && cf[t] == VK_FORMAT_A2B10G10R10_UNORM_PACK32) {
+            static int b10b = -1;
+            if (b10b < 0) { const char *e = getenv("LARECOMP_MLN_B10BLEND"); b10b = (e && *e && !atoi(e)) ? 0 : 1; }
+            if (b10b) {
+                static int b10b_log;
+                if (b10b_log++ < 6) LOG("[mln] b10blend: forced ONE/ZERO blend on 0x3d target t=%u\n", t);
+                cba[t].blendEnable = VK_TRUE;
+                cba[t].srcColorBlendFactor = VK_BLEND_FACTOR_ONE; cba[t].dstColorBlendFactor = VK_BLEND_FACTOR_ZERO;
+                cba[t].colorBlendOp = VK_BLEND_OP_ADD;
+                cba[t].srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE; cba[t].dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+                cba[t].alphaBlendOp = VK_BLEND_OP_ADD;
+            }
+        }
     }
     VkPipelineColorBlendStateCreateInfo cb;
     memset(&cb, 0, sizeof cb);
