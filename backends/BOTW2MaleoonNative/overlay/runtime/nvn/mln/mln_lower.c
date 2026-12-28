@@ -562,6 +562,7 @@ static void apply_op(MlnLowerer *L, const MlnCmdBuffer *cb, const MlnOp *op) {
 uint32_t mlnLowerSubmit(MlnLowerer *L, MlnCmdBuffer *cb) {
     if (!L || !cb) return 0;
     uint32_t before = L->stats.draws;
+    L->feedback_depth_drops = 0;  // b246 diagnostic: count feedback-loop scopes dropped by THIS submission
     walk(L, cb);
     close_scope(L);  // the submit ends any open render scope
     return L->stats.draws - before;
@@ -777,6 +778,26 @@ int mlnLowerSelftest(void) {
         const MlnPipeKey *kd2 = mlnLowererPipe(L, m.draw_pipe[7]);
         CHK(kf && kf->has_depth == 0 && kf->depth_format == 0 && kf->depth_test == 0);
         CHK(kd2 && kd2->has_depth == 1 && kd2->depth_format == 0x2C && kd2->depth_test == 1);
+    }
+    // b246: a depth/stencil clear while the open scope dropped the depth attachment must close it and reopen WITH depth.
+    mlnLowererResetState(L);
+    L->st.tex[1][0].texture = d0; L->st.tex[1][0].valid = 1;
+    mlnCmdBufferBegin(cb);
+    mlnCmdBindProgram(cb, prog);
+    mlnCmdSetRenderTargets(cb, &rt);
+    mlnDepthStencilStateDefaults(&ds);
+    ds.depth_test = 0; ds.depth_write = 0;
+    mlnCmdSetDepthStencilState(cb, &ds);
+    mlnCmdDraw(cb, 4, 0, 3, 0, 1);  // draw 9: drops depth
+    mlnCmdClearDepthStencil(cb, 1, 1.0f, 0, 0);
+    mlnCmdBufferEnd(cb);
+    mlnLowerSubmit(L, cb);
+    CHK(m.draws == 9 && m.begin == 6 && m.end == 6);
+    CHK(m.begin_depth[4] == NULL && m.begin_depth[5] == d0);
+    CHK(L->feedback_depth_drops == 1);
+    {
+        const MlnPipeKey *kf = mlnLowererPipe(L, m.draw_pipe[8]);
+        CHK(kf && kf->has_depth == 0 && kf->depth_test == 0);
     }
 
     // b220 (review2-B): mip extent helper - the size of the view / render area a mip-level target is drawn through
