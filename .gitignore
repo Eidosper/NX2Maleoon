@@ -28,6 +28,9 @@ doc/签名指南.md
 # 协作者交接包解压目录（RzdNX-handover-v231.tar.gz → /Cowork/，只读参考，不进 Git）
 /Cowork/
 
+# Release 安装器筹备目录（仅 release 使用：内置 HAP / 集成工具 / 签名材料 / 打包产物）
+/installation/
+
 # 本机配置与签名/补丁产物
 nx2m.local.json
 *.hqf
