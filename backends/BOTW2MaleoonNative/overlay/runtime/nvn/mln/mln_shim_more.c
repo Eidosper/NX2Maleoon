@@ -773,42 +773,116 @@ void mlnShimCmdUnlock(void) { pthread_mutex_unlock(&g_cmd_mu); }
 // even rebind an old handle to the wrong list (extra far mountain/tree draws).  Larger slot count + LRU: lists
 // that are still being resolved stay pinned, dead ones are evicted.
 #define MLN_FROZEN_N 4096
+#define MLN_FROZEN_HT 32768
+uint64_t g_frozen_adds, g_frozen_resolves;
 static MlnCmdBuffer *g_frozen_holder[MLN_FROZEN_N], *g_frozen_list[MLN_FROZEN_N];
-static uint64_t g_frozen_use[MLN_FROZEN_N], g_frozen_tick;
+static uint16_t g_frozen_prev[MLN_FROZEN_N], g_frozen_next[MLN_FROZEN_N];
+static uint32_t g_frozen_head = 0xFFFF, g_frozen_tail = 0xFFFF, g_frozen_used;
 static uint32_t g_frozen_evict, g_frozen_evict_recent;
 static uint64_t g_frozen_hits;
+// b339: pointer -> slot map + LRU list (was a 4096-entry linear scan on every resolve and every add)
+static uint32_t g_frozen_ht[MLN_FROZEN_HT];  // slot + 1; 0 empty, 0xFFFFFFFF tombstone
+static uint32_t g_frozen_ht_n, g_frozen_ht_tomb;
+static uint32_t fht_hash(const void *p) { return (uint32_t)((((uintptr_t)p >> 4) * 2654435761u) ^ (((uintptr_t)p >> 14) * 2246822519u)) & (MLN_FROZEN_HT - 1); }
+static void fht_rebuild(void) {
+    memset(g_frozen_ht, 0, sizeof g_frozen_ht);
+    g_frozen_ht_n = g_frozen_ht_tomb = 0;
+    for (uint32_t i = 0; i < MLN_FROZEN_N; i++) if (g_frozen_holder[i]) {
+        const void *keys[2] = { g_frozen_list[i], g_frozen_holder[i] };
+        int nk = (keys[0] == keys[1]) ? 1 : 2;
+        for (int k = 0; k < nk; k++) {
+            uint32_t j = fht_hash(keys[k]);
+            while (g_frozen_ht[j]) j = (j + 1) & (MLN_FROZEN_HT - 1);
+            g_frozen_ht[j] = i + 1; g_frozen_ht_n++;
+        }
+    }
+}
+static uint32_t fht_find(const void *p) {
+    uint32_t j = fht_hash(p);
+    for (uint32_t k = 0; k < MLN_FROZEN_HT; k++) {
+        uint32_t v = g_frozen_ht[j];
+        if (!v) return 0xFFFFFFFFu;
+        if (v != 0xFFFFFFFFu) { uint32_t i = v - 1; if (g_frozen_list[i] == p || g_frozen_holder[i] == p) return i; }
+        j = (j + 1) & (MLN_FROZEN_HT - 1);
+    }
+    return 0xFFFFFFFFu;
+}
+static void fht_del(const void *p) {
+    uint32_t j = fht_hash(p);
+    for (uint32_t k = 0; k < MLN_FROZEN_HT; k++) {
+        uint32_t v = g_frozen_ht[j];
+        if (!v) return;
+        if (v != 0xFFFFFFFFu) {
+            uint32_t i = v - 1;
+            const void *keys[2] = { g_frozen_list[i], g_frozen_holder[i] };
+            int nk = (keys[0] == keys[1]) ? 1 : 2, match = 0;
+            for (int q = 0; q < nk; q++) if (keys[q] == p) match = 1;
+            if (match) { g_frozen_ht[j] = 0xFFFFFFFFu; g_frozen_ht_tomb++; return; }
+        }
+        j = (j + 1) & (MLN_FROZEN_HT - 1);
+    }
+}
+static void fht_put(const void *p, uint32_t slot) {
+    if (g_frozen_ht_n + g_frozen_ht_tomb > MLN_FROZEN_HT / 2) fht_rebuild();
+    if (!p) return;
+    uint32_t j = fht_hash(p), first_tomb = 0xFFFFFFFFu;
+    for (uint32_t k = 0; k < MLN_FROZEN_HT; k++) {
+        uint32_t v = g_frozen_ht[j];
+        if (v == 0) {
+            uint32_t dst = first_tomb != 0xFFFFFFFFu ? first_tomb : j;
+            if (first_tomb != 0xFFFFFFFFu) g_frozen_ht_tomb--;
+            g_frozen_ht[dst] = slot + 1; g_frozen_ht_n++; return;
+        }
+        if (v != 0xFFFFFFFFu) {
+            uint32_t i = v - 1;
+            if (g_frozen_list[i] == p || g_frozen_holder[i] == p) return;
+        }
+        if (v == 0xFFFFFFFFu && first_tomb == 0xFFFFFFFFu) first_tomb = j;
+        j = (j + 1) & (MLN_FROZEN_HT - 1);
+    }
+}
+static void lru_unlink(uint32_t i) {
+    uint32_t p = g_frozen_prev[i], n = g_frozen_next[i];
+    if (p != 0xFFFF) g_frozen_next[p] = (uint16_t)n; else g_frozen_head = n;
+    if (n != 0xFFFF) g_frozen_prev[n] = (uint16_t)p; else g_frozen_tail = p;
+    g_frozen_prev[i] = g_frozen_next[i] = 0xFFFF;
+}
+static void lru_push_tail(uint32_t i) {
+    g_frozen_prev[i] = (uint16_t)g_frozen_tail; g_frozen_next[i] = 0xFFFF;
+    if (g_frozen_tail != 0xFFFF) g_frozen_next[g_frozen_tail] = (uint16_t)i; else g_frozen_head = i;
+    g_frozen_tail = i;
+}
 static MlnCmdBuffer *frozen_owned(const MlnCmdBuffer *p) {
     if (!p) return NULL;
-    for (uint32_t i = 0; i < MLN_FROZEN_N; i++)
-        if (g_frozen_list[i] == p || g_frozen_holder[i] == p) {
-            g_frozen_use[i] = ++g_frozen_tick;
-            g_frozen_hits++;
-            return (MlnCmdBuffer *)p;
-        }
-    return NULL;
+    uint32_t i = fht_find(p);
+    if (i == 0xFFFFFFFFu) return NULL;
+    if (g_frozen_tail != i) { lru_unlink(i); lru_push_tail(i); }
+    g_frozen_hits++;
+    return (MlnCmdBuffer *)p;
 }
 static MlnCmdBuffer *frozen_add(MlnCmdBuffer *cb) {
+    g_frozen_adds++;
     MlnCmdBuffer *holder = mlnCmdBufferFreeze(cb);
     if (!holder) return NULL;
-    uint32_t i, victim = 0;
-    uint64_t oldest = ~0ull;
-    for (i = 0; i < MLN_FROZEN_N; i++) {
-        if (!g_frozen_holder[i]) break;
-        if (g_frozen_use[i] < oldest) { oldest = g_frozen_use[i]; victim = i; }
-    }
-    if (i == MLN_FROZEN_N) {  // full: evict the least-recently-resolved list
-        i = victim;
-        uint64_t age = g_frozen_tick - g_frozen_use[i];
-        if (age < 512) g_frozen_evict_recent++;
+    uint32_t i;
+    if (g_frozen_used < MLN_FROZEN_N) i = g_frozen_used++;
+    else {  // full: evict the least-recently-resolved list
+        i = g_frozen_head;
+        uint64_t age = (uint64_t)g_frozen_adds;  // (approximate; only for the recent-evict log)
         if (mln_cmdlog() || g_frozen_evict < 8 || (g_frozen_evict & 1023) == 1023)
-            LOG("[mln] cbmap evict slot=%u age=%llu unresolved=%llu%s\n", i, (unsigned long long)age,
+            LOG("[mln] cbmap evict slot=%u unresolved=%llu%s\n", i,
                 (unsigned long long)g_cb_unresolved, age < 512 ? " (recent)" : "");
+        fht_del(g_frozen_list[i]);
+        if (g_frozen_holder[i] != g_frozen_list[i]) fht_del(g_frozen_holder[i]);
         if (g_frozen_holder[i]) mlnCmdBufferDestroy(g_frozen_holder[i]);  // frees the whole clone tree
         g_frozen_evict++;
+        lru_unlink(i);
     }
     g_frozen_holder[i] = holder;
     g_frozen_list[i] = holder->sub_clones ? holder->sub_clones : holder;
-    g_frozen_use[i] = ++g_frozen_tick;
+    fht_put(g_frozen_list[i], i);
+    if (holder != g_frozen_list[i]) fht_put(holder, i);
+    lru_push_tail(i);
     if (mln_cmdlog())
         LOG("[mln] clog frozen slot=%u hold=%p list=%p ops=%u clone=%u\n", i, (void *)holder,
             (void *)g_frozen_list[i], (unsigned)holder->op_count, holder->sub_clones ? 1u : 0u);
@@ -816,17 +890,16 @@ static MlnCmdBuffer *frozen_add(MlnCmdBuffer *cb) {
 }
 void mlnShimFrozenStats(uint64_t *unres, uint64_t *evict, uint64_t *evict_recent, uint64_t *hits, uint32_t *used,
                         uint32_t *cap) {
-    uint32_t n = 0;
-    for (uint32_t i = 0; i < MLN_FROZEN_N; i++) if (g_frozen_holder[i]) n++;
     if (unres) *unres = g_cb_unresolved;
     if (evict) *evict = g_frozen_evict;
     if (evict_recent) *evict_recent = g_frozen_evict_recent;
     if (hits) *hits = g_frozen_hits;
-    if (used) *used = n;
+    if (used) *used = g_frozen_used;
     if (cap) *cap = MLN_FROZEN_N;
 }
 MlnCmdBuffer *mlnShimResolveCmd(uint64_t h) {
     if (!h) return NULL;
+    g_frozen_resolves++;
     {   // handle from EndRecording: a frozen list (per-recording content)
         MlnCmdBuffer *fz = frozen_owned((const MlnCmdBuffer *)(uintptr_t)h);
         if (fz) { g_cb_resolved++; return fz; }
@@ -915,7 +988,8 @@ MSHIM(nvnCommandBufferEndRecording) {
 // its command-memory arena by the returned count.
 static uint64_t cmd_used(const MshCmd *m) {
     if (!m || !m->cb) return 0;
-    return (uint64_t)m->cb->op_count * 10;
+    uint32_t n = m->cb->op_count ? m->cb->op_count : m->cb->sealed_op_count;
+    return (uint64_t)n * 10;
 }
 MSHIM(nvnCommandBufferGetCommandMemoryUsed) {
     MshCmd *m = sh_cmd(SH_A(0));

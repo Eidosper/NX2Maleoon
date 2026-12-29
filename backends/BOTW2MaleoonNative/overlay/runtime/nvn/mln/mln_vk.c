@@ -330,7 +330,8 @@ static void prt_probe(const MlnRenderTargets *rt, uint32_t nc) {
     if (dup) snprintf(b + (w < (int)sizeof b ? w : (int)sizeof b - 1), sizeof b - (size_t)(w < (int)sizeof b ? w : (int)sizeof b - 1), " DUP");
     LOG("%s\n", b);
 }
-static uint32_t g_vb_copies, g_ib_copies, g_ib_u8, g_span_new, g_span_hit;
+static uint32_t g_vb_copies, g_ib_copies, g_ib_u8, g_span_new, g_span_hit, g_vb_vcache;
+static uint32_t g_span_cover; static uint64_t pf_spancover;
 static uint32_t g_partial_clears, g_gmem_pairs, g_pipe_fail_logged, g_shader_missing;
 static uint32_t g_clr_sub;  // b73: clears that did not cover the whole target (scissor-limited), i.e. clears the guest scissor restricts
 static uint32_t g_noview_logged;  // b67: diagnostics for passes whose color slot has no view
@@ -624,15 +625,28 @@ static VkSpan span_copy(uint64_t addr, uint32_t size, uint32_t align) {
     span_sync_seq();
     if (g_span_nocache < 0) { const char *e = getenv("LARECOMP_MLN_NOSPAN"); g_span_nocache = e && *e && atoi(e) != 0; }
     if (g_span_nocache) { g_span_new++; pf_spannew++; pf_spanbytes += size; return vk_transient_copy((const void *)(uintptr_t)addr, size, align); }
-    uint32_t h = (uint32_t)(((addr >> 4) ^ ((uint64_t)size * 2654435761u)) * 2654435761u) & (SPAN_SLOTS - 1);
+    uint32_t h = (uint32_t)(((addr >> 4) ^ (addr >> 12)) * 2654435761u) & (SPAN_SLOTS - 1);
     for (uint32_t i = 0; i < 24; i++) {
         MlnSpanEnt *e = &g_span[(h + i) & (SPAN_SLOTS - 1)];
-        if (e->used && e->epoch == g_span_epoch && e->addr == addr && e->size == size) { g_span_hit++; pf_spanhit++; return e->sp; }
         if (!e->used || e->epoch != g_span_epoch) {
             VkSpan sp = vk_transient_copy((const void *)(uintptr_t)addr, size, align);
             if (!sp.buf) return sp;
             e->used = 1; e->addr = addr; e->size = size; e->epoch = g_span_epoch; e->sp = sp;
             if (g_span_nact < SPAN_SLOTS) g_span_act[g_span_nact++] = (h + i) & (SPAN_SLOTS - 1);
+            g_span_new++; pf_spannew++; pf_spanbytes += size;
+            return sp;
+        }
+        if (e->addr == addr) {
+            if (e->size >= size) {
+                g_span_hit++; pf_spanhit++;
+                if (e->size != size) { g_span_cover++; pf_spancover += size; }
+                return e->sp;
+            }
+            // b344: same source grown to a larger range: copy it and replace the entry (the larger span serves
+            // every later smaller request; earlier draws keep the old VkSpan values they were given)
+            VkSpan sp = vk_transient_copy((const void *)(uintptr_t)addr, size, align);
+            if (!sp.buf) return sp;
+            e->size = size; e->sp = sp;
             g_span_new++; pf_spannew++; pf_spanbytes += size;
             return sp;
         }
@@ -4207,11 +4221,13 @@ typedef struct MlnPlanDesc {
     uint8_t type;          // VkDescriptorType
     uint8_t kind;          // PK_*
     uint8_t stg;           // 0 vs, 1 fs
-    uint8_t _pad;
+    uint8_t cbsz_set;      // b325: shader declared a real cbuf size for this slot
     uint32_t off;          // offset in the plan's variant storage block
     uint32_t cap;          // reserved bytes (also fixed range for zero/rscale/driver)
     uint32_t zero_range;   // range when an optional slot is unbound
     uint64_t src;          // PK_UBO_CONST: guest constant-bank address
+    uint64_t tail_addr[MLN_PLAN_VARIANTS];
+    uint32_t tail_epoch[MLN_PLAN_VARIANTS];  // b342: source change epoch (shared page-tracking query per unique tail)
     VkImageView view;      // PK_IMG: resolved view
     VkSampler sampler;     // PK_IMG: resolved sampler
 } MlnPlanDesc;
@@ -4250,6 +4266,12 @@ static uint64_t g_plan_copy_bytes;
 static uint32_t g_plan_bypass_push, g_plan_bypass_fb, g_plan_bypass_gmap, g_plan_bypass_gfast, g_plan_bypass_desc,
                 g_plan_bypass_occ, g_plan_bypass_build, g_plan_bypass_setup;
 static uint64_t g_plan_kind_bytes[6];
+static uint64_t g_ub_hist_b[5], g_ub_hist_n[5];
+static uint64_t g_ub_big_last, g_ub_big_same;
+static uint64_t g_big_grp_b[2][64];
+static uint32_t g_big_grp_n[2][64], g_big_max;
+static uint64_t g_tail_skip_bytes, g_tail_copy_bytes;
+extern uint64_t g_freeze_ops, g_freeze_bytes, g_freeze_calls, g_frozen_adds, g_frozen_resolves;
 static int g_plan_need_reset;
 static MlnPlanOcc g_pocc[MLN_PLAN_OCC_BUCKETS];
 static uint64_t g_plan_pending;
@@ -4613,6 +4635,7 @@ static MlnPlan *plan_build(uint64_t skey, uint32_t occ, uint64_t key, const MlnV
                         if (cap < 16) cap = 16;
                     }
                     d->kind = PK_UBO_SLOT; d->cap = cap; d->zero_range = zr;
+                    d->cbsz_set = cbsz[b] ? 1 : 0;
                     if (cap) { ok = plan_reserve(&cur, cap, &d->off); pl->has_dyn = 1; }
                 } else {
                     uint32_t sz = (b < 18 && cbsz[b]) ? cbsz[b] : 256;
@@ -4702,20 +4725,66 @@ static int plan_insert(MlnPlan *pl) {
     g_plan_need_reset = 1;
     return 0;
 }
-static int plan_update_data(const MlnPlan *pl, const MlnShaderPair *sp, const MlnLowerState *st, uint8_t *vp) {
+// b342: many plans bind the same big UBO source tail.  Query its page changes once per submission instead of doing
+// a plat_written_pages/mprotect syscall per plan, and give each source a monotonic change epoch that plans compare
+// against their last copied epoch (works even for plans not visited every submission).
+typedef struct PlanTailSrc {
+    uint64_t addr, size, pend;
+    uint32_t epoch, seen;
+} PlanTailSrc;
+static uint64_t g_plan_skip_bytes;
+static int g_plan_cmp_on = -1;
+static inline int plan_cmp_enabled(void) {
+    if (g_plan_cmp_on < 0) { const char *e = getenv("LARECOMP_MLN_PLANCMP"); g_plan_cmp_on = (!e || !*e) ? 1 : atoi(e) != 0; }
+    return g_plan_cmp_on;
+}
+#define PLAN_TAIL_SRC_N 64
+static PlanTailSrc g_plan_tail_src[PLAN_TAIL_SRC_N];
+static uint32_t plan_tail_src_epoch(uint64_t addr, uint64_t size) {
+    uint64_t h = (addr >> 4) ^ (addr >> 16) ^ (size * 0x9e3779b97f4a7c15ull);
+    uint32_t base = (uint32_t)(h & (PLAN_TAIL_SRC_N - 1));
+    uint64_t pend = vk_pending_seq();
+    for (uint32_t k = 0; k < PLAN_TAIL_SRC_N; k++) {
+        PlanTailSrc *e = &g_plan_tail_src[(base + k) & (PLAN_TAIL_SRC_N - 1)];
+        if (e->addr == addr && e->size == size) {
+            if (e->pend != pend) {
+                uint32_t now = 0;
+                int ch = vk_pages_changed(addr, size, e->seen, &now);
+                if (ch != 0) e->epoch++;  // changed, or no tracking: force a copy for every plan this submission
+                if (ch >= 0) e->seen = now;
+                e->pend = pend;
+            }
+            return e->epoch;
+        }
+        if (!e->addr) {
+            e->addr = addr; e->size = size; e->epoch = 1; e->seen = 0; e->pend = 0;
+            // fall through to the query on the next loop turn (pend != current)
+            uint32_t now = 0;
+            int ch = vk_pages_changed(addr, size, 0, &now);
+            if (ch < 0) e->epoch++;
+            if (ch >= 0) e->seen = now;
+            e->pend = pend;
+            return e->epoch;
+        }
+    }
+    return 0;  // table full: safer to force a copy (epoch 0 never matches a valid plan except fresh)
+}
+static int plan_update_data(MlnPlan *pl, const MlnShaderPair *sp, const MlnLowerState *st, uint8_t *vp) {
     if (!pl->has_dyn) return 1;
     if (!vp) return 0;
     uint32_t max_ubo = g_vk.props.limits.maxUniformBufferRange ? g_vk.props.limits.maxUniformBufferRange : 65536;
     uint32_t max_ssbo = g_vk.props.limits.maxStorageBufferRange ? g_vk.props.limits.maxStorageBufferRange : 134217728;
     for (uint32_t i = 0; i < pl->ndesc; i++) {
-        const MlnPlanDesc *d = &pl->desc[i];
+        MlnPlanDesc *d = &pl->desc[i];
         int slot = st_slot(d->stg);
         const uint32_t *cbsz = d->stg ? sp->fs_cbuf_size : sp->vs_cbuf_size;
         switch (d->kind) {
             case PK_UBO_CONST:
                 if (!d->src) return 0;
                 g_plan_copy_bytes += d->cap; g_plan_kind_bytes[0] += d->cap;
-                memcpy(vp + d->off, (const void *)(uintptr_t)d->src, d->cap);
+                if (plan_cmp_enabled() && memcmp(vp + d->off, (const void *)(uintptr_t)d->src, d->cap) == 0)
+                    g_plan_skip_bytes += d->cap;
+                else memcpy(vp + d->off, (const void *)(uintptr_t)d->src, d->cap);
                 break;
             case PK_UBO_DRV: {
                 uint32_t sz = d->cap;
@@ -4742,8 +4811,37 @@ static int plan_update_data(const MlnPlan *pl, const MlnShaderPair *sp, const Ml
                 if (range > max_ubo) range = max_ubo;
                 if (range < 16) range = 16;
                 if (range > d->cap) return 0;
-                g_plan_copy_bytes += range; g_plan_kind_bytes[2] += range;
-                memcpy(vp + d->off, (const void *)(uintptr_t)ub->addr, range);
+                g_plan_copy_bytes += range; g_plan_kind_bytes[2] += range; g_plan_kind_bytes[4]++;
+                if (!d->cbsz_set) g_plan_kind_bytes[5] += range;
+                { int hb = range <= 256 ? 0 : range <= 512 ? 1 : range <= 1024 ? 2 : range <= 2048 ? 3 : 4;
+                  g_ub_hist_b[hb] += range; g_ub_hist_n[hb]++;
+                  if (range > 2048) {
+                      if (g_ub_big_last == (uint64_t)ub->addr) g_ub_big_same++; g_ub_big_last = (uint64_t)ub->addr;
+                      if (d->aux < 64) { g_big_grp_b[d->stg][d->aux] += range; g_big_grp_n[d->stg][d->aux]++; }
+                      if (range > g_big_max) g_big_max = range;
+                  } }
+                uint32_t v = (uint32_t)(g_plan_var < MLN_PLAN_VARIANTS ? g_plan_var : 0);
+                if (range >= 12288) {  // b332: first 8 KB copied every time; rest via page write tracking
+                    const uint32_t head = 8192;
+                    const uint32_t tsz = range - head;
+                    const uint64_t taddr = (uint64_t)ub->addr + head;
+                    const void *hsrc = (const void *)(uintptr_t)ub->addr;
+                    if (plan_cmp_enabled() && memcmp(vp + d->off, hsrc, head) == 0) g_plan_skip_bytes += head;
+                    else memcpy(vp + d->off, hsrc, head);
+                    uint32_t ep = plan_tail_src_epoch(taddr, tsz);
+                    if (ep && d->tail_addr[v] == taddr && d->tail_epoch[v] == ep) {
+                        g_tail_skip_bytes += tsz;
+                    } else {
+                        memcpy(vp + d->off + head, (const void *)(uintptr_t)taddr, tsz);
+                        g_tail_copy_bytes += tsz;
+                        d->tail_addr[v] = ep ? taddr : 0;
+                        d->tail_epoch[v] = ep;
+                    }
+                } else {
+                    const void *psrc = (const void *)(uintptr_t)ub->addr;
+                    if (plan_cmp_enabled() && memcmp(vp + d->off, psrc, range) == 0) g_plan_skip_bytes += range;
+                    else memcpy(vp + d->off, psrc, range);
+                }
                 break;
             }
             case PK_SSBO_SLOT: {
@@ -4752,7 +4850,7 @@ static int plan_update_data(const MlnPlan *pl, const MlnShaderPair *sp, const Ml
                 uint32_t range = sb2->size ? sb2->size : 256;
                 if (range > max_ssbo) range = max_ssbo;
                 if (range > d->cap) return 0;
-                if (range) { g_plan_copy_bytes += range; g_plan_kind_bytes[1] += range; g_plan_kind_bytes[4]++; g_plan_kind_bytes[5] += range; memcpy(vp + d->off, (const void *)(uintptr_t)sb2->addr, range); }
+                if (range) { g_plan_copy_bytes += range; g_plan_kind_bytes[1] += range; memcpy(vp + d->off, (const void *)(uintptr_t)sb2->addr, range); }
                 break;
             }
             default: break;
@@ -5338,6 +5436,45 @@ static void cswb_drain(void);  // b175: apply finished compute write-backs to th
 static uint32_t g_pd_skipdraws;  // b218: draws dropped by passdbg skipfs (cumulative; printed in the present line block)
 static uint32_t g_pd_attdraws;   // b218: draws re-piped by passdbg attctl (cumulative)
 
+// b325: pre-draw upload check only looks at texture slots this shader pair actually references.
+static int texbind_needs_upload(const MlnLowerTexBind *tb2) {
+    if (!tb2->valid || !tb2->texture) return 0;
+    MlnTexture *tx2 = tb2->texture;
+    if (!tx2->storage_addr || tx2->width <= 0 || tx2->height <= 0) return 0;
+    VkFormat vf2 = vk_format(tx2->format);
+    if (vf2 == VK_FORMAT_UNDEFINED || vf_is_depth(vf2)) return 0;
+    MlnVkTex *vt2 = NULL;
+    int fi2 = vk_tex_find(tx2);
+    if (fi2 >= 0) vt2 = &g_tex[fi2];
+    if (vt2 && !mln_tex_needs_upload(vt2)) return 0;
+    return 1;
+}
+static int draw_needs_preupload(const MlnLowerState *st, const MlnShaderPair *sp) {
+    int full = 0;
+    for (int s2 = 0; s2 < 2 && !full; s2++) {
+        const MlnShaderTexSrc *tx = s2 ? sp->fs_tex : sp->vs_tex;
+        uint32_t nt = s2 ? sp->fs_ntex : sp->vs_ntex;
+        for (uint32_t i = 0; i < nt && i < MLN_SHADER_MAX_TEX; i++)
+            if (tx[i].bindless || tx[i].slot == 0xffff || tx[i].slot >= MLN_LOWER_TEX_SLOTS) { full = 1; break; }
+    }
+    if (full) {
+        for (int s2 = 0; s2 < 2; s2++)
+            for (int q2 = 0; q2 < MLN_LOWER_TEX_SLOTS; q2++)
+                if (texbind_needs_upload(&st->tex[s2][q2])) return 1;
+        return 0;
+    }
+    for (int s2 = 0; s2 < 2; s2++) {
+        const MlnShaderTexSrc *tx = s2 ? sp->fs_tex : sp->vs_tex;
+        uint32_t nt = s2 ? sp->fs_ntex : sp->vs_ntex;
+        for (uint32_t i = 0; i < nt && i < MLN_SHADER_MAX_TEX; i++) {
+            uint32_t sl = tx[i].slot;
+            if (sl >= MLN_LOWER_TEX_SLOTS) continue;
+            if (texbind_needs_upload(&st->tex[0][sl]) || texbind_needs_upload(&st->tex[1][sl])) return 1;
+        }
+    }
+    return 0;
+}
+
 static void vk_draw_inner(void *u, const MlnLowerDraw *d, const MlnLowerState *st) {
     (void)u;
     g_hook_draw++;
@@ -5352,27 +5489,6 @@ static void vk_draw_inner(void *u, const MlnLowerDraw *d, const MlnLowerState *s
     if (!vk_rendering_active()) { MISS(MS_DRAW_NOREND); return; }
     g_bar_pending = 0;  // pending guest barriers were flushed before the pass began; none belong inside it
     g_fb_n = 0;  // b289: feedback snapshots are per draw (vk_feedback_prepare fills them late)
-    uint64_t pft = pfo ? pf_now() : 0;
-    {   // b215: a sampled texture that was never uploaded yet would be uploaded only after this pass -> sample zeros.
-        int need = 0;
-        for (int s2 = 0; s2 < 2 && !need; s2++)
-            for (int q2 = 0; q2 < MLN_LOWER_TEX_SLOTS; q2++) {
-                const MlnLowerTexBind *tb2 = &st->tex[s2][q2];
-                if (!tb2->valid || !tb2->texture) continue;
-                MlnTexture *tx2 = tb2->texture;
-                if (!tx2->storage_addr || tx2->width <= 0 || tx2->height <= 0) continue;
-                VkFormat vf2 = vk_format(tx2->format);
-                if (vf2 == VK_FORMAT_UNDEFINED || vf_is_depth(vf2)) continue;
-                MlnVkTex *vt2 = NULL;
-                int fi2 = vk_tex_find(tx2);
-                if (fi2 >= 0) vt2 = &g_tex[fi2];
-                if (vt2 && !mln_tex_needs_upload(vt2)) continue;  // b222: also retries a TEMPORARY upload failure
-                need = 1; break;
-            }
-        if (need) vk_pass_break_for_upload(st);
-        if (pfo) pf_preup_ns += pf_now() - pft;
-        if (!vk_rendering_active()) { MISS(MS_DRAW_NOREND); return; }
-    }
     const MlnProgram *pr = st->program;
     const MlnShaderStage *vs = NULL, *fs = NULL;
     for (int i = 0; i < MLN_MAX_SHADER_STAGES; i++) {
@@ -5391,6 +5507,12 @@ static void vk_draw_inner(void *u, const MlnLowerDraw *d, const MlnLowerState *s
     uint64_t fskey = 0, vskey = 0;
     const MlnShaderPair *sp = shader_pair_for(pr, vs, fs, flags, &fskey, &vskey);
     if (pfo) pf_pair_ns += pf_now() - pfp;
+    {   // b215/b325: sampled texture not uploaded yet must upload before the draw; only check shader-referenced slots
+        uint64_t pft = pfo ? pf_now() : 0;
+        if (draw_needs_preupload(st, sp)) vk_pass_break_for_upload(st);
+        if (pfo) pf_preup_ns += pf_now() - pft;
+        if (!vk_rendering_active()) { MISS(MS_DRAW_NOREND); return; }
+    }
     uint32_t fk8_ = (uint32_t)(fskey >> 32), vk8_ = (uint32_t)(vskey >> 32);
     uint64_t pfm = pfo ? pf_now() : 0;
     {   // b185: watched-fs diagnostic (LARECOMP_MLN_WATCH_FK)
@@ -5650,7 +5772,7 @@ static void vk_draw_inner(void *u, const MlnLowerDraw *d, const MlnLowerState *s
     if (!vk_feedback_prepare(st, fk8_)) return;  // b289: color-feedback snapshot + pass re-begin before binding
     VkCommandBuffer cb = vk_cmd();
     if (pfo) pf_mid2_ns += pf_now() - pfm2;
-    pft = pfo ? pf_now() : 0;
+    uint64_t pft = pfo ? pf_now() : 0;
     if (g_dsc.valid && g_dsc.pipe == p->pipe) g_dsc_skips[0]++;
     else { vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p->pipe); if (g_dsc.valid) g_dsc.pipe = p->pipe; }
     {   // b199: NVN polygon offset -> Vulkan depth bias (legacy exec.c: on = poly[3] & 4, vkCmdSetDepthBias(f[1], f[2],
@@ -7386,20 +7508,47 @@ void mlnVkPresent(uint64_t guest_tex_handle) {
                 g_low_walk_ns / n / u, g_low_emit_ns / n / u, g_low_pipekey_ns / n / u, g_low_pipeintern_ns / n / u,
                 (g_low_walk_ns > g_low_emit_ns ? (g_low_walk_ns - g_low_emit_ns) : 0) / n / u,
                 (g_low_emit_ns > pf_draw_ns ? (g_low_emit_ns - pf_draw_ns) : 0) / n / u);
-            LOG("[mln] perf4 gaps low=%.1f submit=%.1f present=%.1f plan dataMB=%.2f bypass{push=%.0f fb=%.0f gmap=%.0f gfast=%.0f desc=%.0f occ=%.0f build=%.0f}\n",
+            LOG("[mln] perf4 gaps low=%.1f submit=%.1f present=%.1f plan dataMB=%.2f skipMB=%.2f bypass{push=%.0f fb=%.0f gmap=%.0f gfast=%.0f desc=%.0f occ=%.0f build=%.0f}\n",
                 pf_gap_ns[0] / n / u, pf_gap_ns[1] / n / u, pf_gap_ns[2] / n / u,
-                (double)g_plan_copy_bytes / n / 1048576.0,
+                (double)g_plan_copy_bytes / n / 1048576.0, (double)g_plan_skip_bytes / n / 1048576.0,
                 (double)g_plan_bypass_push / n, (double)g_plan_bypass_fb / n, (double)g_plan_bypass_gmap / n,
                 (double)g_plan_bypass_gfast / n, (double)g_plan_bypass_desc / n, (double)g_plan_bypass_occ / n,
                 (double)g_plan_bypass_build / n);
             g_plan_copy_bytes = 0;
+            g_plan_skip_bytes = 0;
             g_plan_bypass_push = g_plan_bypass_fb = g_plan_bypass_gmap = g_plan_bypass_gfast = 0;
             g_plan_bypass_desc = g_plan_bypass_occ = g_plan_bypass_build = 0;
-            LOG("[mln] perf5 kindMB const=%.2f uboslot=%.2f ssbo=%.2f drv=%.2f nssbo=%.0f avgSSBO=%.0f\n",
-                (double)g_plan_kind_bytes[0] / n / 1048576.0, (double)g_plan_kind_bytes[1] / n / 1048576.0,
-                (double)g_plan_kind_bytes[5] / n / 1048576.0, (double)g_plan_kind_bytes[3] / n / 1048576.0,
-                (double)g_plan_kind_bytes[4] / n, (double)g_plan_kind_bytes[5] / (g_plan_kind_bytes[4] ? g_plan_kind_bytes[4] : 1));
+            LOG("[mln] perf5 kindMB const=%.2f uboslot=%.2f(n=%.0f avg=%.0f zsz=%.2f) ssbo=%.2f drv=%.2f\n",
+                (double)g_plan_kind_bytes[0] / n / 1048576.0, (double)g_plan_kind_bytes[2] / n / 1048576.0,
+                (double)g_plan_kind_bytes[4] / n,
+                (double)g_plan_kind_bytes[2] / (g_plan_kind_bytes[4] ? g_plan_kind_bytes[4] : 1),
+                (double)g_plan_kind_bytes[5] / n / 1048576.0, (double)g_plan_kind_bytes[1] / n / 1048576.0,
+                (double)g_plan_kind_bytes[3] / n / 1048576.0);
             for (int z = 0; z < 6; z++) g_plan_kind_bytes[z] = 0;
+            LOG("[mln] perf6 ubhist MB<=256=%.2f <=512=%.2f <=1k=%.2f <=2k=%.2f >2k=%.2f n>2k=%.0f same=%.0f\n",
+                g_ub_hist_b[0] / n / 1048576.0, g_ub_hist_b[1] / n / 1048576.0, g_ub_hist_b[2] / n / 1048576.0,
+                g_ub_hist_b[3] / n / 1048576.0, g_ub_hist_b[4] / n / 1048576.0, (double)g_ub_hist_n[4] / n,
+                (double)g_ub_big_same / n);
+            for (int z = 0; z < 5; z++) g_ub_hist_b[z] = g_ub_hist_n[z] = 0;
+            g_ub_big_last = 0; g_ub_big_same = 0;
+            if (g_big_max) LOG("[mln] perf7 bigmax=%u\n", g_big_max);
+            for (int pass = 0; pass < 6; pass++) {
+                int bs = -1, bb = -1; uint64_t bv = 0;
+                for (int s = 0; s < 2; s++) for (int b = 0; b < 64; b++)
+                    if (g_big_grp_b[s][b] > bv) { bv = g_big_grp_b[s][b]; bs = s; bb = b; }
+                if (bs < 0) break;
+                LOG("[mln] perf7#%d stg=%d b=%d MB=%.2f n=%.0f\n", pass, bs, bb,
+                    g_big_grp_b[bs][bb] / n / 1048576.0, (double)g_big_grp_n[bs][bb] / n);
+                g_big_grp_b[bs][bb] = 0; g_big_grp_n[bs][bb] = 0;
+            }
+            if (g_tail_skip_bytes || g_tail_copy_bytes)
+                LOG("[mln] perf8 tail skipMB=%.2f copyMB=%.2f frz add=%.0f res=%.0f cloneOps=%.0f cloneMB=%.2f cloneSets=%.0f\n", g_tail_skip_bytes / n / 1048576.0,
+                    g_tail_copy_bytes / n / 1048576.0, (double)g_frozen_adds / n, (double)g_frozen_resolves / n,
+                    (double)g_freeze_ops / n, (double)g_freeze_bytes / n / 1048576.0, (double)g_freeze_calls / n);
+            g_tail_skip_bytes = g_tail_copy_bytes = 0; g_frozen_adds = g_frozen_resolves = 0;
+            g_freeze_ops = g_freeze_bytes = g_freeze_calls = 0;
+            for (int s = 0; s < 2; s++) for (int b = 0; b < 64; b++) g_big_grp_b[s][b] = 0, g_big_grp_n[s][b] = 0;
+            g_big_max = 0;
             memcpy(pf_rp_last, vk_rp_prof, sizeof pf_rp_last);
             pf_plan_key_ns = pf_plan_build_ns = pf_plan_data_ns = pf_plan_bindloop_ns = pf_present_total_ns = pf_plan_wait_ns = 0;
             pf_desc_old_ns = 0; g_low_walk_ns = g_low_emit_ns = g_low_pipekey_ns = g_low_pipeintern_ns = 0;

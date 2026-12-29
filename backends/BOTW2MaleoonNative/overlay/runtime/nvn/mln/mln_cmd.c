@@ -3,7 +3,39 @@
 
 #include <stdlib.h>
 #include <string.h>
+uint64_t g_freeze_ops, g_freeze_bytes, g_freeze_calls;
 
+// b341: recordings hand their ops array to the frozen snapshot and start empty; recycle those arrays per thread
+// instead of malloc/free-ing ~2.7 MB of op buffers every frame.
+#if defined(_MSC_VER)
+#define MLN_TPOOL
+#else
+#define MLN_TPOOL __thread
+#endif
+#define MLN_OPS_POOL_N 96
+static MLN_TPOOL MlnOp *t_ops_pool[MLN_OPS_POOL_N];
+static MLN_TPOOL uint32_t t_ops_pool_cap[MLN_OPS_POOL_N];
+static MLN_TPOOL int t_ops_pool_n;
+static MlnOp *ops_pool_get(uint32_t need, uint32_t *cap_out) {
+    for (int i = t_ops_pool_n - 1; i >= 0; i--) {
+        if (t_ops_pool_cap[i] >= need) {
+            MlnOp *p = t_ops_pool[i]; uint32_t cap = t_ops_pool_cap[i];
+            t_ops_pool[i] = t_ops_pool[--t_ops_pool_n]; t_ops_pool_cap[i] = t_ops_pool_cap[t_ops_pool_n];
+            *cap_out = cap;
+            return p;
+        }
+    }
+    *cap_out = need;
+    return (MlnOp *)malloc((size_t)need * sizeof(MlnOp));
+}
+static void ops_pool_put(MlnOp *p, uint32_t cap) {
+    if (!p) return;
+    if (cap && t_ops_pool_n < MLN_OPS_POOL_N) {
+        t_ops_pool[t_ops_pool_n] = p; t_ops_pool_cap[t_ops_pool_n] = cap; t_ops_pool_n++;
+        return;
+    }
+    free(p);
+}
 static const char *const kOpNames[MLN_OP_COUNT] = {
     "NOP", "BIND_PIPELINE", "BIND_SET", "PUSH_CONSTANTS", "BEGIN_PASS", "END_PASS",
     "SET_VIEWPORT", "SET_SCISSOR", "DRAW", "DRAW_INDEXED", "DISPATCH", "CLEAR", "COPY", "BARRIER",
@@ -19,7 +51,10 @@ static const char *const kOpNames[MLN_OP_COUNT] = {
 
 const char *mlnOpName(uint32_t code) { return code < MLN_OP_COUNT ? kOpNames[code] : "?"; }
 
-MlnCmdBuffer *mlnCmdBufferCreate(void) { return (MlnCmdBuffer *)calloc(1, sizeof(MlnCmdBuffer)); }
+MlnCmdBuffer *mlnCmdBufferCreate(void) {
+    MlnCmdBuffer *c = (MlnCmdBuffer *)calloc(1, sizeof(MlnCmdBuffer));
+    return c;
+}
 
 // b77: UPDATE_UNIFORM ops carry a record-time copy of their payload (MlnOpUpdateUniform.owned)
 static void free_owned_ops(MlnCmdBuffer *cb) {
@@ -28,25 +63,45 @@ static void free_owned_ops(MlnCmdBuffer *cb) {
         if (cb->ops[i].hdr.code == MLN_OP_UPDATE_UNIFORM && cb->ops[i].update_uniform.owned)
             free(cb->ops[i].update_uniform.owned);
 }
+static void cmd_release(MlnCmdBuffer *c);
+static void release_call_ops(MlnCmdBuffer *cb) {
+    if (!cb || !cb->ops) return;
+    for (uint32_t i = 0; i < cb->op_count; i++)
+        if (cb->ops[i].hdr.code == MLN_OP_CALL && cb->ops[i].call.sub) {
+            MlnCmdBuffer *sub = cb->ops[i].call.sub;
+            cb->ops[i].call.sub = NULL;
+            cmd_release(sub);
+        }
+}
 
 static void free_clones(MlnCmdBuffer *cb) {
     MlnCmdBuffer *c = cb->sub_clones;
+    cb->sub_clones = NULL;
     while (c) {
         MlnCmdBuffer *next = c->link;
-        free_owned_ops(c);
-        free(c->ops); free(c->draws); free(c->passes); free(c->pass_descs); free(c->rts);
-        free(c->attrib_snap); free(c->stream_snap);
-        free(c);
+        c->link = NULL;
+        cmd_release(c);
         c = next;
     }
-    cb->sub_clones = NULL;
+}
+static void cmd_release(MlnCmdBuffer *c) {
+    if (!c) return;
+    if (c->refs > 1) { c->refs--; return; }
+    free_owned_ops(c);
+    for (uint32_t i = 0; i < c->op_count; i++)
+        if (c->ops[i].hdr.code == MLN_OP_CALL && c->ops[i].call.sub) cmd_release(c->ops[i].call.sub);
+    free_clones(c);
+    ops_pool_put(c->ops, c->op_cap); free(c->draws); free(c->passes); free(c->pass_descs); free(c->rts);
+    free(c->attrib_snap); free(c->stream_snap);
+    free(c);
 }
 
 void mlnCmdBufferDestroy(MlnCmdBuffer *cb) {
     if (!cb) return;
+    release_call_ops(cb);
     free_clones(cb);
     free_owned_ops(cb);
-    free(cb->ops);
+    ops_pool_put(cb->ops, cb->op_cap);
     free(cb->draws);
     free(cb->passes);
     free(cb->pass_descs);
@@ -57,6 +112,7 @@ void mlnCmdBufferDestroy(MlnCmdBuffer *cb) {
 }
 
 static void side_reset(MlnCmdBuffer *cb) {
+    release_call_ops(cb);
     free_owned_ops(cb);
     free_clones(cb);
     cb->op_count = 0;
@@ -67,6 +123,7 @@ static void side_reset(MlnCmdBuffer *cb) {
     cb->attrib_snap_count = 0;
     cb->stream_snap_count = 0;
     cb->dropped_ops = 0;
+    cb->sealed_op_count = 0;
 }
 
 void mlnCmdBufferBegin(MlnCmdBuffer *cb) {
@@ -91,7 +148,9 @@ static MlnOp *push_op(MlnCmdBuffer *cb, uint32_t code, uint64_t size) {
     if (!cb || !cb->recording) return NULL;
     if (cb->op_count == cb->op_cap) {
         uint32_t cap = cb->op_cap ? cb->op_cap * 2 : 1024;
-        MlnOp *n = (MlnOp *)realloc(cb->ops, (size_t)cap * sizeof(MlnOp));
+        MlnOp *n = NULL;
+        if (!cb->ops) n = ops_pool_get(cap, &cap);
+        else n = (MlnOp *)realloc(cb->ops, (size_t)cap * sizeof(MlnOp));
         if (!n) return NULL;
         cb->ops = n;
         cb->op_cap = cap;
@@ -644,24 +703,27 @@ void mlnCmdSetCopyRowStride(MlnCmdBuffer *cb, uint64_t stride) { cb->copy_row_st
 void mlnCmdSetCopyImageStride(MlnCmdBuffer *cb, uint64_t stride) { cb->copy_image_stride = stride; }
 
 static MlnCmdBuffer *snap_clone(MlnCmdBuffer *owner, const MlnCmdBuffer *src, int depth) {
-    if (!owner || !src || depth > 8) return NULL;
+    (void)owner;
+    if (!src || depth > 8) return NULL;
+    g_freeze_ops += src->op_count; g_freeze_bytes += (uint64_t)src->op_count * sizeof(MlnOp); g_freeze_calls++;
     // reject a bogus handle before touching its arrays (the device crashed here with a non-command-buffer handle)
     if (src->op_count > src->op_cap || src->op_cap > (1u << 20) || src->draw_count > src->draw_cap ||
         src->pass_count > src->pass_cap || src->rt_count > src->rt_cap || src->op_count > (1u << 20)) return NULL;
     MlnCmdBuffer *c = (MlnCmdBuffer *)calloc(1, sizeof(MlnCmdBuffer));
     if (!c) return NULL;
+    c->refs = 1;
     if (src->op_count) {
         c->ops = (MlnOp *)malloc((size_t)src->op_count * sizeof(MlnOp));
         if (!c->ops) { free(c); return NULL; }
         memcpy(c->ops, src->ops, (size_t)src->op_count * sizeof(MlnOp));
         c->op_count = c->op_cap = src->op_count;
-        // b59: a CALL inside the list points at a snapshot owned by the *source* buffer; that owner's next Begin
-        // frees it (free_clones) while this snapshot still references it -> use-after-free while lowering the parent.
-        // Deep-copy nested targets so every snapshot owns its whole tree.
+        // b336: CALL children are immutable snapshots: share them by refcount instead of deep-copying the whole subtree
+        // on every freeze (measured 11.8 MB / 217 clone calls per frame before this).
         for (uint32_t i = 0; i < c->op_count; i++)
             if (c->ops[i].hdr.code == MLN_OP_CALL && c->ops[i].call.sub) {
-                MlnCmdBuffer *sub = snap_clone(owner, c->ops[i].call.sub, depth + 1);
-                c->ops[i].call.sub = sub;  // NULL just drops the call (walk(NULL) is a no-op)
+                MlnCmdBuffer *sub = c->ops[i].call.sub;
+                if (sub->refs) sub->refs++;
+                else c->ops[i].call.sub = snap_clone(NULL, sub, depth + 1);
             }
         // b77: the snapshot owns its own copy of every UPDATE_UNIFORM payload (free_owned_ops frees it with the clone)
         for (uint32_t i = 0; i < c->op_count; i++)
@@ -703,19 +765,52 @@ static MlnCmdBuffer *snap_clone(MlnCmdBuffer *owner, const MlnCmdBuffer *src, in
     c->finalized = true;
     c->recording = false;
     c->content_gen = src->content_gen;
-    c->link = owner->sub_clones;
-    owner->sub_clones = c;
     return c;
 }
 
-MlnCmdBuffer *mlnCmdBufferTakeSnapshot(MlnCmdBuffer *owner, const MlnCmdBuffer *src) { return snap_clone(owner, src, 0); }
+MlnCmdBuffer *mlnCmdBufferTakeSnapshot(MlnCmdBuffer *owner, const MlnCmdBuffer *src) {
+    (void)owner;
+    if (!src) return NULL;
+    if (src->refs) { ((MlnCmdBuffer *)src)->refs++; return (MlnCmdBuffer *)src; }  // already immutable: retain, no copy
+    return snap_clone(NULL, src, 0);
+}
 
-// b116 (0069): freeze a recorded list at EndRecording.  Returns a fresh holder whose sub_clones is the clone tree of
-// `src` (walk with the first entry, destroy the holder with mlnCmdBufferDestroy: the whole tree hangs off it).
-MlnCmdBuffer *mlnCmdBufferFreeze(const MlnCmdBuffer *src) {
+// b338: EndRecording seals the recording.  The live buffer hands its arrays over to an immutable snapshot
+// (zero-copy) and starts empty on the next BeginRecording; the game only queries the used count afterwards.
+MlnCmdBuffer *mlnCmdBufferFreeze(MlnCmdBuffer *src) {
     MlnCmdBuffer *holder = mlnCmdBufferCreate();
     if (!holder) return NULL;
-    if (src && src->op_count && !snap_clone(holder, src, 0)) { mlnCmdBufferDestroy(holder); return NULL; }
+    if (src && src->op_count) {
+        if (src->op_count > src->op_cap || src->op_cap > (1u << 20) || src->draw_count > src->draw_cap ||
+            src->pass_count > src->pass_cap || src->rt_count > src->rt_cap || src->op_count > (1u << 20)) {
+            mlnCmdBufferDestroy(holder); return NULL;
+        }
+        MlnCmdBuffer *root = (MlnCmdBuffer *)calloc(1, sizeof(MlnCmdBuffer));
+        if (!root) { mlnCmdBufferDestroy(holder); return NULL; }
+        root->refs = 1;
+        g_freeze_ops += src->op_count; g_freeze_bytes += (uint64_t)src->op_count * sizeof(MlnOp); g_freeze_calls++;
+        // move ownership of every recording array into the immutable snapshot
+        root->ops = src->ops; root->op_count = root->op_cap = src->op_count;
+        root->draws = src->draws; root->draw_count = root->draw_cap = src->draw_count;
+        root->passes = src->passes; root->pass_count = root->pass_cap = src->pass_count;
+        root->pass_descs = src->pass_descs; root->pass_desc_count = root->pass_desc_cap = src->pass_desc_count;
+        root->rts = src->rts; root->rt_count = root->rt_cap = src->rt_count;
+        root->attrib_snap = src->attrib_snap; root->attrib_snap_count = root->attrib_snap_cap = src->attrib_snap_count;
+        root->stream_snap = src->stream_snap; root->stream_snap_count = src->stream_snap_cap = src->stream_snap_count;
+        src->sealed_op_count = src->op_count;
+        src->ops = NULL; src->op_count = src->op_cap = 0;
+        src->draws = NULL; src->draw_count = src->draw_cap = 0;
+        src->passes = NULL; src->pass_count = src->pass_cap = 0;
+        src->pass_descs = NULL; src->pass_desc_count = src->pass_desc_cap = 0;
+        src->rts = NULL; src->rt_count = src->rt_cap = 0;
+        src->attrib_snap = NULL; src->attrib_snap_count = src->attrib_snap_cap = 0;
+        src->stream_snap = NULL; src->stream_snap_count = src->stream_snap_cap = 0;
+        root->finalized = true;
+        root->recording = false;
+        root->content_gen = src->content_gen;
+        root->link = holder->sub_clones;
+        holder->sub_clones = root;
+    }
     return holder;
 }
 

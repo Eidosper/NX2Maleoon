@@ -235,9 +235,14 @@ void mln_trace_dump_tail(int n) {
 void mln_trace_zero_ret(const char *name, Cpu *c) {
     if (c->x[0] != 0 || !name) return;
     if (strncmp(name, "nvn", 3) != 0) return;
-    if (strcmp(name, "nvnMemoryPoolMap") && strcmp(name, "nvnMemoryPoolGetBufferAddress") &&
-        strcmp(name, "nvnMemoryPoolMapVirtual") && strcmp(name, "nvnBufferMap") && strcmp(name, "nvnBufferGetAddress") &&
-        strcmp(name, "nvnTextureGetTextureAddress") && strcmp(name, "nvnTextureMap")) return;
+    // fast prefilter: only MemoryPool*/Buffer*/Texture* entries can return guest pointers; command-buffer calls are the bulk
+    if (name[3] == 'M') {
+        if (strcmp(name, "nvnMemoryPoolMap") && strcmp(name, "nvnMemoryPoolGetBufferAddress") && strcmp(name, "nvnMemoryPoolMapVirtual")) return;
+    } else if (name[3] == 'B' && name[4] == 'u') {
+        if (strcmp(name, "nvnBufferMap") && strcmp(name, "nvnBufferGetAddress")) return;
+    } else if (name[3] == 'T' && name[4] == 'e') {
+        if (strcmp(name, "nvnTextureGetTextureAddress") && strcmp(name, "nvnTextureMap")) return;
+    } else return;
     static struct { const char *nm; unsigned n; } z[16];
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     pthread_mutex_lock(&mu);

@@ -276,6 +276,8 @@ typedef struct MlnCmdBuffer {
     uint64_t content_gen;
     uint64_t copy_row_stride, copy_image_stride;  // nvnCommandBufferSetCopyRowStride/SetCopyImageStride (0 = packed)
     bool recording, finalized;
+    uint32_t refs;  // b336: refcount for immutable snapshots (CALL children are shared instead of deep-copied)
+    uint32_t sealed_op_count;  // b338: op count of the last frozen recording (GetCommandMemoryUsed after EndRecording)
 } MlnCmdBuffer;
 
 // ---------------------------------------------------------------- backend switch (mln_backend.c)
@@ -365,7 +367,7 @@ void mlnCmdSetCopyImageStride(MlnCmdBuffer *cb, uint64_t stride);
 MlnCmdBuffer *mlnCmdBufferTakeSnapshot(MlnCmdBuffer *owner, const MlnCmdBuffer *src);
 // b117: immutable copy of a recorded list (EndRecording handle).  Returns a holder whose sub_clones is the clone tree;
 // destroy the holder with mlnCmdBufferDestroy.
-MlnCmdBuffer *mlnCmdBufferFreeze(const MlnCmdBuffer *src);
+MlnCmdBuffer *mlnCmdBufferFreeze(MlnCmdBuffer *src);
 
 void mln_trace_note(const char *name, Cpu *c);
 void mln_trace_dump_tail(int n);  // (mln_abi.c: crash-time dump of the MLN call ring)
