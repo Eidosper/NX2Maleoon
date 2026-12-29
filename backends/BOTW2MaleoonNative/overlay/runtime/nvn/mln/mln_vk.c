@@ -694,6 +694,14 @@ typedef struct MlnVkTex {
     uint8_t nalt;
     MlnVkSlice *slice;      // b152: (lv, ly, fmt) slice views for layered / mip-level render targets
     uint32_t nslice, cslice;
+    // b289: color-feedback snapshot (see vk_feedback_prepare): sampled copy of an image that is also a color attachment
+    // of the open pass (Maleoon returns 0 when a currently-bound color attachment is sampled).  fb_view carries the
+    // bound swizzle signature fb_sig.
+    VkImage fb_img;
+    VmaAllocation fb_alloc;
+    VkImageView fb_view;
+    VkFormat fb_fmt;
+    uint32_t fb_w, fb_h, fb_sig;
 } MlnVkTex;
 
 static MlnVkTex *g_tex;
@@ -1738,6 +1746,39 @@ static uint32_t g_rb_nc;
 static int g_rb_has_d, g_rb_has_s, g_rb_valid, g_rb_breaks;
 static void mln_wb_queue_scope(VkCommandBuffer cb);  // b222 (review2-2 #1): used on a failed pass-break re-begin
 static void mln_wb_scope_reset(void);
+// b289: active color attachment images of the open pass + per-draw copies for color-feedback sampling.
+static VkImage g_rb_aimg[MLN_MAX_COLOR_ATTACH];
+static uint32_t g_rb_acnt;
+#define MLN_FB_MAX 4
+static uint32_t g_fb_n;
+static VkImage g_fb_src[MLN_FB_MAX];
+static VkImageView g_fb_view[MLN_FB_MAX];
+static int g_rtfb_on = -1;
+static uint32_t g_rtfb_logs, g_rtfb_copies;
+static int vk_pass_rebegin(int counted) {
+    for (uint32_t i = 0; i < g_rb_nc && i < MLN_MAX_COLOR_ATTACH; i++) g_rb_ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+    if (g_rb_has_d) g_rb_da.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+    if (g_rb_has_s) g_rb_sa.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+    g_rb_ri.colorAttachmentCount = g_rb_nc;
+    g_rb_ri.pColorAttachments = g_rb_nc ? g_rb_ca : NULL;
+    g_rb_ri.pDepthAttachment = g_rb_has_d ? &g_rb_da : NULL;
+    g_rb_ri.pStencilAttachment = g_rb_has_s ? &g_rb_sa : NULL;
+    g_rb_valid = 0;
+    if (!vk_begin_rendering(vk_cmd(), &g_rb_ri, g_rb_fmts, g_rb_dsf != VK_FORMAT_UNDEFINED ? g_rb_dsf : g_rb_ssf,
+                            VK_SAMPLE_COUNT_1_BIT)) {
+        LOG("[mln] %s: re-begin failed %ux%u nc=%u dsf=%x\n", counted ? "pass-break" : "rtfb",
+            g_rb_ri.renderArea.extent.width, g_rb_ri.renderArea.extent.height, g_rb_nc, (unsigned)g_rb_dsf);
+        return 0;
+    }
+    g_rb_valid = 1;
+    if (counted) {
+        g_rb_breaks++;
+        if (g_rb_breaks <= 24 || (g_rb_breaks % 256) == 0)
+            LOG("[mln] pass-break#%u %ux%u nc=%u dsf=%x\n", g_rb_breaks, g_rb_ri.renderArea.extent.width,
+                g_rb_ri.renderArea.extent.height, g_rb_nc, (unsigned)g_rb_dsf);
+    }
+    return 1;
+}
 static void vk_pass_break_for_upload(const MlnLowerState *st) {
     if (!g_rb_valid || !vk_rendering_active()) return;
     VkCommandBuffer cb = vk_cmd();
@@ -1748,18 +1789,7 @@ static void vk_pass_break_for_upload(const MlnLowerState *st) {
             if (tb->valid && tb->texture) vk_tex_get(tb->texture);  // creates + uploads now (not rendering any more)
         }
     vk_tex_flush_pending();
-    for (uint32_t i = 0; i < g_rb_nc && i < MLN_MAX_COLOR_ATTACH; i++) g_rb_ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-    if (g_rb_has_d) g_rb_da.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-    if (g_rb_has_s) g_rb_sa.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-    g_rb_ri.colorAttachmentCount = g_rb_nc;
-    g_rb_ri.pColorAttachments = g_rb_nc ? g_rb_ca : NULL;
-    g_rb_ri.pDepthAttachment = g_rb_has_d ? &g_rb_da : NULL;
-    g_rb_ri.pStencilAttachment = g_rb_has_s ? &g_rb_sa : NULL;
-    g_rb_valid = 0;
-    if (!vk_begin_rendering(cb, &g_rb_ri, g_rb_fmts, g_rb_dsf != VK_FORMAT_UNDEFINED ? g_rb_dsf : g_rb_ssf,
-                            VK_SAMPLE_COUNT_1_BIT)) {
-        LOG("[mln] pass-break: re-begin failed %ux%u nc=%u dsf=%x\n", g_rb_ri.renderArea.extent.width,
-            g_rb_ri.renderArea.extent.height, g_rb_nc, (unsigned)g_rb_dsf);
+    if (!vk_pass_rebegin(1)) {
         // b222 (review2-2 #1): the pass was closed for the upload break and cannot be reopened.  The half pass that
         // did render must still be closed out: queue the write-back scope it recorded (the copies see its writes after
         // a full barrier) and reset the scope, so the next begin_render starts clean instead of silently dropping the
@@ -1767,13 +1797,153 @@ static void vk_pass_break_for_upload(const MlnLowerState *st) {
         vk_full_barrier(cb);
         mln_wb_queue_scope(cb);
         mln_wb_scope_reset();
-        return;
     }
-    g_rb_valid = 1;
-    g_rb_breaks++;
-    if (g_rb_breaks <= 24 || (g_rb_breaks % 256) == 0)
-        LOG("[mln] pass-break#%u %ux%u nc=%u dsf=%x\n", g_rb_breaks, g_rb_ri.renderArea.extent.width,
-            g_rb_ri.renderArea.extent.height, g_rb_nc, (unsigned)g_rb_dsf);
+}
+// b289: Maleoon returns 0 when a sampled texture is the color attachment of the currently open render pass (the
+// game's G-buffer overlay pass 76d62e68 samples the live c1/c3 it is drawing into).  Before such a draw: close the
+// pass, copy every conflicting active color image to a private snapshot image, re-begin the pass with LOAD, and let
+// descriptor binding point the sampled view at the snapshot.  The snapshot is refreshed for every conflicting draw
+// (draws in between may have written the attachment again).  LARECOMP_MLN_RTFB=0 disables it.
+static void vk_rtfb_barrier(VkCommandBuffer cb, VkPipelineStageFlags2 ss, VkAccessFlags2 sa,
+                            VkPipelineStageFlags2 ds, VkAccessFlags2 da) {
+    VkMemoryBarrier2 mb;
+    memset(&mb, 0, sizeof mb);
+    mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+    mb.srcStageMask = ss; mb.srcAccessMask = sa; mb.dstStageMask = ds; mb.dstAccessMask = da;
+    VkDependencyInfo di;
+    memset(&di, 0, sizeof di);
+    di.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+    di.memoryBarrierCount = 1; di.pMemoryBarriers = &mb;
+    vkCmdPipelineBarrier2(cb, &di);
+}
+static int vk_feedback_prepare(const MlnLowerState *st, uint32_t fk8) {
+    g_fb_n = 0;
+    if (g_rtfb_on < 0) {
+        const char *e = getenv("LARECOMP_MLN_RTFB");
+        g_rtfb_on = !(e && *e == '0' && !e[1]);
+    }
+    if (!g_rtfb_on || !g_rb_valid || !g_rb_acnt || !vk_rendering_active()) return 1;
+    int cidx[MLN_FB_MAX];
+    const MlnLowerTexBind *cbind[MLN_FB_MAX];
+    VkImage cimg[MLN_FB_MAX];
+    int n = 0;
+    for (int s = 0; s < 2; s++)
+        for (int q = 0; q < MLN_LOWER_TEX_SLOTS && n < MLN_FB_MAX; q++) {
+            const MlnLowerTexBind *tb = &st->tex[s][q];
+            if (!tb->valid || !tb->texture) continue;
+            int fi = vk_tex_find(tb->texture);
+            if (fi < 0) continue;
+            MlnVkTex *vt = &g_tex[fi];
+            if (!vt->img) continue;
+            int hit = 0;
+            for (uint32_t a = 0; a < g_rb_acnt && a < MLN_MAX_COLOR_ATTACH; a++)
+                if (g_rb_aimg[a] == vt->img) { hit = 1; break; }
+            if (!hit) continue;
+            if (vt->layers != 1 || vt->levels != 1 || vt->is3d) continue;  // b289: plain 2D level-0 target only
+            if (tb->has_view && (tb->view.setmask & 3u)) continue;
+            int dup = 0;
+            for (int k = 0; k < n; k++) if (cimg[k] == vt->img) { dup = 1; break; }
+            if (dup) continue;
+            cidx[n] = fi; cbind[n] = tb; cimg[n] = vt->img; n++;
+        }
+    if (!n) return 1;
+    VkCommandBuffer cb = vk_cmd();
+    vk_end_rendering(cb);
+    g_rb_valid = 0;
+    // b289: render-pass colour writes -> copy read (narrow barrier instead of ALL_COMMANDS; 15x/frame otherwise)
+    vk_rtfb_barrier(cb, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                    VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+    uint32_t nf = 0;
+    for (int k = 0; k < n; k++) {
+        MlnVkTex *vt = &g_tex[cidx[k]];
+        int fresh = 0;
+        if (vt->fb_img && (vt->fb_w != vt->w || vt->fb_h != vt->h || vt->fb_fmt != vt->fmt)) {
+            if (vt->fb_view) vkDestroyImageView(g_vk.dev, vt->fb_view, NULL);
+            vt->fb_view = VK_NULL_HANDLE; vt->fb_sig = 0;
+            vmaDestroyImage(g_vk.vma, vt->fb_img, vt->fb_alloc);
+            vt->fb_img = VK_NULL_HANDLE; vt->fb_alloc = NULL;
+        }
+        if (!vt->fb_img) {
+            VkImageCreateInfo ci;
+            memset(&ci, 0, sizeof ci);
+            ci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+            ci.imageType = VK_IMAGE_TYPE_2D;
+            ci.format = vt->fmt;
+            ci.extent.width = vt->w; ci.extent.height = vt->h; ci.extent.depth = 1;
+            ci.mipLevels = 1; ci.arrayLayers = 1; ci.samples = VK_SAMPLE_COUNT_1_BIT;
+            ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+            ci.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+            ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            VmaAllocationCreateInfo aci;
+            memset(&aci, 0, sizeof aci);
+            aci.usage = VMA_MEMORY_USAGE_AUTO;
+            if (vmaCreateImage(g_vk.vma, &ci, &aci, &vt->fb_img, &vt->fb_alloc, NULL) != VK_SUCCESS) {
+                vt->fb_img = VK_NULL_HANDLE; vt->fb_alloc = NULL;
+                LOG("[mln] rtfb: snapshot image create failed %ux%u fmt=%x\n", vt->w, vt->h, (unsigned)vt->fmt);
+                continue;
+            }
+            vt->fb_w = vt->w; vt->fb_h = vt->h; vt->fb_fmt = vt->fmt;
+            vt->fb_view = VK_NULL_HANDLE; vt->fb_sig = 0;
+            fresh = 1;
+            vk_image_init_layout(cb, vt->fb_img, VK_IMAGE_ASPECT_COLOR_BIT);
+        }
+        uint32_t sig = 0;
+        VkComponentMapping sm = mln_bind_swz_map(cbind[k], &sig);
+        if (!vt->fb_view || vt->fb_sig != sig) {
+            if (vt->fb_view) vkDestroyImageView(g_vk.dev, vt->fb_view, NULL);
+            VkImageViewCreateInfo vci;
+            memset(&vci, 0, sizeof vci);
+            vci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+            vci.image = vt->fb_img;
+            vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            vci.format = vt->fmt;
+            vci.components = sm;
+            vci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            vci.subresourceRange.levelCount = 1;
+            vci.subresourceRange.layerCount = 1;
+            vt->fb_view = VK_NULL_HANDLE;
+            if (vkCreateImageView(g_vk.dev, &vci, NULL, &vt->fb_view) != VK_SUCCESS) {
+                vt->fb_view = VK_NULL_HANDLE;
+                vt->fb_sig = 0;
+                LOG("[mln] rtfb: snapshot view create failed %ux%u fmt=%x\n", vt->w, vt->h, (unsigned)vt->fmt);
+                continue;
+            }
+            vt->fb_sig = sig;
+        }
+        VkImageCopy rc;
+        memset(&rc, 0, sizeof rc);
+        rc.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        rc.srcSubresource.layerCount = 1;
+        rc.dstSubresource = rc.srcSubresource;
+        rc.extent.width = vt->w; rc.extent.height = vt->h; rc.extent.depth = 1;
+        vkCmdCopyImage(cb, vt->img, VK_IMAGE_LAYOUT_GENERAL, vt->fb_img, VK_IMAGE_LAYOUT_GENERAL, 1, &rc);
+        g_fb_src[nf] = cimg[k]; g_fb_view[nf] = vt->fb_view; nf++;
+        (void)fresh;
+    }
+    g_fb_n = nf;
+    if (!g_fb_n) {  // no snapshot could actually be created: just re-begin the pass
+        if (!vk_pass_rebegin(0)) return 0;
+        return vk_rendering_active() ? 1 : 0;
+    }
+    vk_rtfb_barrier(cb, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                    VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                    VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+                        VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+    g_rtfb_copies += g_fb_n;
+    if (g_rtfb_logs < 8) {
+        g_rtfb_logs++;
+        LOG("[mln] rtfb#%u fk=%08x n=%u", g_rtfb_logs, fk8, g_fb_n);
+        for (uint32_t k = 0; k < g_fb_n; k++) {
+            MlnVkTex *vt = &g_tex[cidx[k]];
+            LOG(" img%u=%llx %ux%u fmt=%x", k, (unsigned long long)(uintptr_t)vt->img, vt->w, vt->h, (unsigned)vt->fmt);
+        }
+        LOG("\n");
+    }
+    if (!vk_pass_rebegin(0)) { g_fb_n = 0; return 0; }
+    if (!vk_rendering_active()) { g_fb_n = 0; return 0; }
+    return 1;
 }
 
 // b208: legacy parity probe+fix - exec.c:4356 calls vk_tex_upload_for_load() on every colour target of a pass whose loadOp
@@ -2656,6 +2826,12 @@ static void vk_begin_render_inner(void *u, const MlnRenderTargets *rt, uint32_t 
         }
     }
     g_rb_valid = 1;
+    // b289: remember the open pass' color attachment images for color-feedback detection (vk_feedback_prepare)
+    g_rb_acnt = nc <= MLN_MAX_COLOR_ATTACH ? nc : MLN_MAX_COLOR_ATTACH;
+    for (uint32_t i = 0; i < g_rb_acnt; i++) {
+        MlnVkTex *t = (att_tex[i] && att_tex[i] <= g_ntex) ? &g_tex[att_tex[i] - 1] : NULL;
+        g_rb_aimg[i] = (t && ca[i].imageView) ? t->img : VK_NULL_HANDLE;
+    }
     // b223 (review3 #3): the pass really began - only now record the attachments as written (has_content) / GPU-owned.
     // A failed begin above leaves both flags alone: nothing was written, so a retry still clears an invalid image and a
     // previously valid one still loads.  Layout tracking (layout_ok) is independent: the init transition did happen.
@@ -3653,6 +3829,9 @@ static void vk_desc_bind_inner(VkCommandBuffer cb, const MlnVkPipe *p, const Mln
                                               ? vk_tex_arr_view(vt, tb)
                                               : vk_tex_swz_view(vt, tb);
                 }
+                // b289: color-feedback snapshot substitute (vk_feedback_prepare copied the live attachment this pass)
+                for (uint32_t f = 0; f < g_fb_n; f++)
+                    if (g_fb_src[f] == vt->img) { iinfo[nw].imageView = g_fb_view[f]; break; }
                 iinfo[nw].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
                 memset(&wr[nw], 0, sizeof wr[nw]);
                 wr[nw].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -4097,6 +4276,7 @@ static void vk_draw_inner(void *u, const MlnLowerDraw *d, const MlnLowerState *s
     if (pfo) pf_head_ns += pf_now() - pfht;
     if (!vk_on() || !have_device() || !d || !d->key || !st || !st->program) { MISS(MS_DRAW_CTX); return; }
     if (!vk_rendering_active()) { MISS(MS_DRAW_NOREND); return; }
+    g_fb_n = 0;  // b289: feedback snapshots are per draw (vk_feedback_prepare fills them late)
     uint64_t pft = pfo ? pf_now() : 0;
     {   // b215: a sampled texture that was never uploaded yet would be uploaded only after this pass -> sample zeros.
         int need = 0;
@@ -4392,6 +4572,7 @@ static void vk_draw_inner(void *u, const MlnLowerDraw *d, const MlnLowerState *s
         }
     }
     VDBG("draw pipe=%p state=%d\n", (void *)p, p->state);
+    if (!vk_feedback_prepare(st, fk8_)) return;  // b289: color-feedback snapshot + pass re-begin before binding
     VkCommandBuffer cb = vk_cmd();
     if (pfo) pf_mid2_ns += pf_now() - pfm2;
     pft = pfo ? pf_now() : 0;
@@ -5731,6 +5912,7 @@ static void vk_end_render_inner(void *u, uint32_t scope_id) {
     } else {
         mln_wb_scope_reset();
     }
+    g_rb_acnt = 0; g_fb_n = 0;
     if (g_pd_id >= 0) mln_pass_img_dump();  // b94: armed-frame pass image -> passdump/f<frame>/p<id>.png
     if (g_db10n) db10_flush();             // b253: DUMPB10 queued 0x3d textures (pass is closed here, copy is legal)
     db10t_flush();                         // b255: DUMPB10T queued 0x3d render targets
