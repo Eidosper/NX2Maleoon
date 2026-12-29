@@ -3871,8 +3871,8 @@ static void draw_dump_state(const MlnLowerDraw *d, const MlnLowerState *st, cons
     {   // b202: match against the key list; 6 dumps per key, 48 total
         int ki = -1;
         for (int i = 0; i < g_df_nkeys; i++) if ((uint32_t)(fskey >> 32) == (uint32_t)g_df_keys[i]) { ki = i; break; }
-        if (ki < 0 || g_df_cnt[ki] >= 6) return;
-        if (g_df_n >= 48) return;
+        if (ki < 0 || g_df_cnt[ki] >= 32) return;
+        if (g_df_n >= 64) return;
         g_df_cnt[ki]++;
     }
     g_df_n++;
@@ -3964,6 +3964,7 @@ static void draw_dump_state(const MlnLowerDraw *d, const MlnLowerState *st, cons
     if (st->uni[1][0].valid && st->uni[1][0].addr) df_hex("uni1_0(cb3)", st->uni[1][0].addr, st->uni[1][0].size);
     if (st->uni[0][10].valid && st->uni[0][10].addr) df_hex("uni0_10(cb13)", st->uni[0][10].addr, 32);
     if (st->uni[1][1].valid && st->uni[1][1].addr) df_hex("uni1_1(cb4)", st->uni[1][1].addr, 16);
+    if (st->uni[0][1].valid && st->uni[0][1].addr) df_hex("uni0_1(vs_cb4)", st->uni[0][1].addr, st->uni[0][1].size);
     // b127: remaining uniform blocks of both stages (VS cb5; FS cb5 / cb6 / cb7 - cb7 are 1ad85f81's material params)
     if (st->uni[0][2].valid && st->uni[0][2].addr) df_hex("uni0_2(cb5)", st->uni[0][2].addr, st->uni[0][2].size);
     if (st->uni[1][2].valid && st->uni[1][2].addr) df_hex("uni1_2(cb5)", st->uni[1][2].addr, st->uni[1][2].size);
@@ -4279,6 +4280,13 @@ static void vk_draw_inner(void *u, const MlnLowerDraw *d, const MlnLowerState *s
                 (unsigned long long)vs->code_addr, (unsigned long long)fs->code_addr, (unsigned long long)flags);
         MISS(MS_DRAW_NOPAIR);
         return;
+    }
+    // b299 DEBUG: LARECOMP_MLN_SKIPVS=<vs8[,vs8...]> - skip draws whose VS key prefix matches
+    {
+        static int sv_init, sv_n; static uint32_t sv_k[16];
+        if (!sv_init) { sv_init = 1; const char *e = getenv("LARECOMP_MLN_SKIPVS"); if (e && *e) { char tmp[256]; snprintf(tmp, sizeof tmp, "%s", e);
+            for (char *p = tmp; p && *p && sv_n < 16;) { char *c = strchr(p, ','); if (c) *c = 0; if (*p) sv_k[sv_n++] = (uint32_t)strtoul(p, NULL, 16); p = c ? c + 1 : NULL; } } }
+        if (sv_n) for (int i = 0; i < sv_n; i++) if ((uint32_t)(vskey >> 32) == sv_k[i]) { g_pd_skipdraws++; return; }
     }
     if (!g_wb_scope_vs && !g_wb_scope_fs) {  // b201: first draw of the open pass (which shader wrote an eligible target)
         g_wb_scope_vs = vskey;
