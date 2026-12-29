@@ -2350,6 +2350,12 @@ void vk_frame_end(const char *shot_path) {
     if (s) s->submit = plat_now_ns();
 #endif
     vk_submit_extra(cur_frame.acquired, done_sem[img], VK_NULL_HANDLE);
+    // b355: record the submission that actually carries the acquire-semaphore wait / done-semaphore signal.  The
+    // early slot_seq set at acquire only covered the frame's first submission; frame_begin's vk_wait_seq(slot_seq[slot])
+    // could then return while this frame's present submission still held acquire_sem[slot], so the semaphore was reused
+    // with a pending wait left (inconsistent on slower/high-load frames).  Waiting the present submission's seq before
+    // reusing the slot guarantees the acquire wait has been consumed on the GPU.
+    slot_seq[slot] = seq;
 #if defined(__ANDROID__) || defined(__OHOS__)
     if (s) s->submitted = plat_now_ns();
 #endif

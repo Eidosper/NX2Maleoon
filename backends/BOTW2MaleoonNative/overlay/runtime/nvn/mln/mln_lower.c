@@ -116,6 +116,7 @@ static void lower_bind_tex(MlnLowerer *L, uint32_t stage, uint32_t slot, uint64_
     b->handle = (uint32_t)handle;
     b->valid = 1;
     b->sig = lower_texbind_sig(b);
+    st->tex_valid_mask[s] |= 1u << sl;
     L->stats.texbinds++;
 }
 

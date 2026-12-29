@@ -66,6 +66,7 @@ typedef struct MlnLowerState {
     // across submits like legacy exec.c's st.tpool / st.spool.  Texture handles are resolved here at apply time,
     // not at record time in the shim.
     void *tpool, *spool;
+    uint32_t tex_valid_mask[MLN_LOWER_STAGES];  // b354: bit q set once st->tex[s][q] has ever been bound (reset with state)
 } MlnLowerState;
 
 // Graphics pipeline key: every field that reaches VkGraphicsPipelineCreateInfo (dynamic states: viewport, scissor,

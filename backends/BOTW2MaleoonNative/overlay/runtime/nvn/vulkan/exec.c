@@ -1604,6 +1604,14 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
     pipe_evict();
     prog_evict();
     if (prof) { uint64_t x_ = plat_now_ns(); prof3_evict += x_ - c0; prof3_subpost += x_ - pt0; }
+#if defined(__ANDROID__) || defined(__OHOS__)
+    // b355: with the submit worker on, an async enqueue can leave the very submission that signals the present
+    // semaphore (and any work queued right before it) still in the worker's software queue when the caller goes on to
+    // vkQueuePresentKHR: the present then races ahead of the rendering work / waits on a semaphore whose signal has not
+    // been submitted yet (load-dependent tearing / stripe artifacts).  Present submissions are rare (once a frame):
+    // wait until the worker has handed everything through this point to the driver before returning.
+    if (wait != VK_NULL_HANDLE || signal != VK_NULL_HANDLE) submit_thread_drain();
+#endif
 }
 
 void renderer_submit(void) { vk_submit_extra(VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE); }

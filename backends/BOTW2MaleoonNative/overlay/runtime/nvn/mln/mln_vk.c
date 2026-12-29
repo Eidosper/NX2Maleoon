@@ -1915,11 +1915,15 @@ static void vk_pass_break_for_upload(const MlnLowerState *st) {
     if (!g_rb_valid || !vk_rendering_active()) return;
     VkCommandBuffer cb = vk_cmd();
     vk_end_rendering(cb);
-    for (int s = 0; s < 2; s++)
-        for (int q = 0; q < MLN_LOWER_TEX_SLOTS; q++) {
+    for (int s = 0; s < 2; s++) {
+        uint32_t mask_ = st->tex_valid_mask[s];
+        while (mask_) {
+            int q = __builtin_ctz(mask_);
+            mask_ &= mask_ - 1;
             const MlnLowerTexBind *tb = &st->tex[s][q];
             if (tb->valid && tb->texture) vk_tex_get(tb->texture);  // creates + uploads now (not rendering any more)
         }
+    }
     vk_tex_flush_pending();
     if (!vk_pass_rebegin(1)) {
         // b222 (review2-2 #1): the pass was closed for the upload break and cannot be reopened.  The half pass that
@@ -1959,8 +1963,11 @@ static int vk_feedback_prepare(const MlnLowerState *st, uint32_t fk8) {
     const MlnLowerTexBind *cbind[MLN_FB_MAX];
     VkImage cimg[MLN_FB_MAX];
     int n = 0;
-    for (int s = 0; s < 2; s++)
-        for (int q = 0; q < MLN_LOWER_TEX_SLOTS && n < MLN_FB_MAX; q++) {
+    for (int s = 0; s < 2 && n < MLN_FB_MAX; s++) {
+        uint32_t mask_ = st->tex_valid_mask[s];
+        while (mask_ && n < MLN_FB_MAX) {
+            int q = __builtin_ctz(mask_);
+            mask_ &= mask_ - 1;
             const MlnLowerTexBind *tb = &st->tex[s][q];
             if (!tb->valid || !tb->texture) continue;
             int fi = -1;
@@ -1976,6 +1983,7 @@ static int vk_feedback_prepare(const MlnLowerState *st, uint32_t fk8) {
             if (dup) continue;
             cidx[n] = fi; cbind[n] = tb; cimg[n] = vt->img; n++;
         }
+    }
     if (!n) return 1;
     g_rtfb_calls++;
     if (g_rtfb_reuse < 0) {
