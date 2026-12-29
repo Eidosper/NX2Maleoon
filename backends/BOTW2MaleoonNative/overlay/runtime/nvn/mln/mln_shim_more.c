@@ -21,7 +21,8 @@
 #define SH_F(i) (*(float *)&c->v[(i)])
 #define SH_HOSTP(guest) (*(void **)(uintptr_t)(guest))
 
-#define MSHIM(name) static void mshim_##name##_impl(Cpu *c); static void mshim_##name(Cpu *c) { mln_trace_note(#name, c); mshim_##name##_impl(c); mln_trace_zero_ret(#name, c); } static void mshim_##name##_impl(Cpu *c)
+extern int g_mln_trace_fast;
+#define MSHIM(name) static void mshim_##name##_impl(Cpu *c); static void mshim_##name(Cpu *c) { if (g_mln_trace_fast) mln_trace_note(#name, c); mshim_##name##_impl(c); if (g_mln_trace_fast && c->x[0] == 0) mln_trace_zero_ret(#name, c); } static void mshim_##name##_impl(Cpu *c)
 
 #define MLN_OBJ_TAG 0x4d4c4e54u  // 'MLNT'
 

@@ -194,9 +194,10 @@ static void *mln_tr_thread(void *arg) {
     return NULL;
 }
 
+int g_mln_trace_fast = -1;
 void mln_trace_note(const char *name, Cpu *c) {
     static int on = -1, tr = -1;
-    if (on < 0) { tr = tr_on(); on = tr || calls_on(); }
+    if (on < 0) { tr = tr_on(); on = tr || calls_on(); g_mln_trace_fast = on; }
     if (!on) return;
     if (!g_led_started) {
         if (__atomic_exchange_n(&g_led_started, 1, __ATOMIC_SEQ_CST) == 0) {

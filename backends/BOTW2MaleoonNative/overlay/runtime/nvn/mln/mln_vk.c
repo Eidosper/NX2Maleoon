@@ -592,14 +592,46 @@ static uint64_t g_span_seq;
 static uint32_t g_span_act[SPAN_SLOTS];
 static uint32_t g_span_nact;
 
+// b351: 64K-bit Bloom filter of the 4 KB pages covered by active spans.  UpdateUniform is frequent (~430/frame) but
+// almost never overlaps a vertex/uniform span; a definite "no shared page" skips the O(active) overlap scan below.
+#define SPAN_BLOOM_BITS (1u << 16)
+#define SPAN_BLOOM_WORDS (SPAN_BLOOM_BITS / 64)
+static uint64_t g_span_bloom[SPAN_BLOOM_WORDS];
+static inline uint32_t span_bloom_idx(uint64_t page) {
+    uint64_t h = page * 0x9E3779B97F4A7C15ull;
+    return (uint32_t)((h ^ (h >> 32)) & (SPAN_BLOOM_BITS - 1));
+}
+static void span_bloom_add(uint64_t addr, uint32_t size) {
+    if (!size) return;
+    uint64_t p0 = addr >> 12, p1 = (addr + size - 1) >> 12;
+    for (uint64_t p = p0; p <= p1; p++) {
+        uint32_t b = span_bloom_idx(p);
+        g_span_bloom[b >> 6] |= 1ull << (b & 63);
+        if (p == ~0ull) break;
+    }
+}
+static int span_bloom_maybe(uint64_t lo, uint64_t hi) {
+    uint64_t p0 = lo >> 12, p1 = (hi - 1) >> 12;
+    if (p1 - p0 > 4096) return 1;
+    for (uint64_t p = p0; p <= p1; p++) {
+        uint32_t b = span_bloom_idx(p);
+        if (g_span_bloom[b >> 6] & (1ull << (b & 63))) return 1;
+    }
+    return 0;
+}
+
 static void span_sync_seq(void) {
     uint64_t s = vk_pending_seq();
-    if (s != g_span_seq) { g_span_seq = s; g_span_epoch++; g_span_nact = 0; }
+    if (s != g_span_seq) {
+        g_span_seq = s; g_span_epoch++; g_span_nact = 0;
+        memset(g_span_bloom, 0, sizeof g_span_bloom);
+    }
 }
 
 static void span_invalidate(uint64_t dst, uint32_t size) {
-    if (!dst || !size) return;
+    if (!dst || !size || !g_span_nact) return;
     uint64_t lo = dst, hi = dst + size;
+    if (!span_bloom_maybe(lo, hi)) return;
     if (g_span_nact >= SPAN_SLOTS) {
         for (uint32_t i = 0; i < SPAN_SLOTS; i++) {
             MlnSpanEnt *e = &g_span[i];
@@ -617,6 +649,11 @@ static void span_invalidate(uint64_t dst, uint32_t size) {
     }
 }
 
+// b353: tiny direct-mapped (addr -> slot) cache in front of the 8192-slot table.  Repeated binds of the same VB/IB in
+// one submission (43k hits vs 2.5k inserts per frame) would otherwise probe the 48-byte-entry table with cache misses.
+#define SPAN_FC_N 512
+static struct { uint64_t epoch; uint64_t addr; uint32_t idx; } g_span_fc[SPAN_FC_N];
+static inline uint32_t span_fc_idx(uint64_t addr) { return (uint32_t)(((addr >> 6) * 2654435761u) ^ (addr >> 20)) & (SPAN_FC_N - 1); }
 static int g_span_nocache = -1;  // b131: LARECOMP_MLN_NOSPAN=1 -> never reuse a snapshot (fresh copy every call)
 static VkSpan span_copy(uint64_t addr, uint32_t size, uint32_t align) {
     if (!addr) return (VkSpan){0};
@@ -625,6 +662,15 @@ static VkSpan span_copy(uint64_t addr, uint32_t size, uint32_t align) {
     span_sync_seq();
     if (g_span_nocache < 0) { const char *e = getenv("LARECOMP_MLN_NOSPAN"); g_span_nocache = e && *e && atoi(e) != 0; }
     if (g_span_nocache) { g_span_new++; pf_spannew++; pf_spanbytes += size; return vk_transient_copy((const void *)(uintptr_t)addr, size, align); }
+    uint32_t fh = span_fc_idx(addr);
+    if (g_span_fc[fh].epoch == g_span_epoch && g_span_fc[fh].addr == addr) {
+        MlnSpanEnt *fe = &g_span[g_span_fc[fh].idx];
+        if (fe->used && fe->epoch == g_span_epoch && fe->addr == addr && fe->size >= size) {
+            g_span_hit++; pf_spanhit++;
+            if (fe->size != size) { g_span_cover++; pf_spancover += size; }
+            return fe->sp;
+        }
+    }
     uint32_t h = (uint32_t)(((addr >> 4) ^ (addr >> 12)) * 2654435761u) & (SPAN_SLOTS - 1);
     for (uint32_t i = 0; i < 24; i++) {
         MlnSpanEnt *e = &g_span[(h + i) & (SPAN_SLOTS - 1)];
@@ -633,6 +679,8 @@ static VkSpan span_copy(uint64_t addr, uint32_t size, uint32_t align) {
             if (!sp.buf) return sp;
             e->used = 1; e->addr = addr; e->size = size; e->epoch = g_span_epoch; e->sp = sp;
             if (g_span_nact < SPAN_SLOTS) g_span_act[g_span_nact++] = (h + i) & (SPAN_SLOTS - 1);
+            span_bloom_add(addr, size);
+            g_span_fc[fh].epoch = g_span_epoch; g_span_fc[fh].addr = addr; g_span_fc[fh].idx = (h + i) & (SPAN_SLOTS - 1);
             g_span_new++; pf_spannew++; pf_spanbytes += size;
             return sp;
         }
@@ -640,6 +688,7 @@ static VkSpan span_copy(uint64_t addr, uint32_t size, uint32_t align) {
             if (e->size >= size) {
                 g_span_hit++; pf_spanhit++;
                 if (e->size != size) { g_span_cover++; pf_spancover += size; }
+                g_span_fc[fh].epoch = g_span_epoch; g_span_fc[fh].addr = addr; g_span_fc[fh].idx = (h + i) & (SPAN_SLOTS - 1);
                 return e->sp;
             }
             // b344: same source grown to a larger range: copy it and replace the entry (the larger span serves
@@ -647,6 +696,8 @@ static VkSpan span_copy(uint64_t addr, uint32_t size, uint32_t align) {
             VkSpan sp = vk_transient_copy((const void *)(uintptr_t)addr, size, align);
             if (!sp.buf) return sp;
             e->size = size; e->sp = sp;
+            span_bloom_add(addr, size);
+            g_span_fc[fh].epoch = g_span_epoch; g_span_fc[fh].addr = addr; g_span_fc[fh].idx = (h + i) & (SPAN_SLOTS - 1);
             g_span_new++; pf_spannew++; pf_spanbytes += size;
             return sp;
         }
@@ -802,6 +853,19 @@ static int vk_tex_find(const MlnTexture *t) {
         s = (s + 1) & (g_tex_ht_cap - 1);
     }
     return -1;
+}
+
+// b350: direct-mapped src -> g_tex index cache.  g_tex only grows (an entry's index never changes), so positive
+// hits stay valid; negative results are not cached because a texture is inserted on first use.
+#define MLN_TEX_FC_N 512
+static struct { const MlnTexture *src; int idx; } g_tex_fc[MLN_TEX_FC_N];
+static inline int vk_tex_find_fast(const MlnTexture *t) {
+    if (!t) return -1;
+    uint32_t h = vk_tex_ptr_hash(t) & (MLN_TEX_FC_N - 1);
+    if (g_tex_fc[h].src == t && g_tex_fc[h].idx >= 0) return g_tex_fc[h].idx;
+    int idx = vk_tex_find(t);
+    if (idx >= 0) { g_tex_fc[h].src = t; g_tex_fc[h].idx = idx; }
+    return idx;
 }
 
 static int vf_is_depth(VkFormat f) {
@@ -1808,6 +1872,8 @@ static void mln_wb_queue_scope(VkCommandBuffer cb);  // b222 (review2-2 #1): use
 static void mln_wb_scope_reset(void);
 // b289: active color attachment images of the open pass + per-draw copies for color-feedback sampling.
 static VkImage g_rb_aimg[MLN_MAX_COLOR_ATTACH];
+static const MlnTexture *g_rb_asrc[MLN_MAX_COLOR_ATTACH];  // b350: source texture of each active color attachment
+static int g_rb_aidx[MLN_MAX_COLOR_ATTACH];                 //       its g_tex index (-1 when none)
 static uint32_t g_rb_acnt;
 #define MLN_FB_MAX 4
 static uint32_t g_fb_n;
@@ -1897,14 +1963,12 @@ static int vk_feedback_prepare(const MlnLowerState *st, uint32_t fk8) {
         for (int q = 0; q < MLN_LOWER_TEX_SLOTS && n < MLN_FB_MAX; q++) {
             const MlnLowerTexBind *tb = &st->tex[s][q];
             if (!tb->valid || !tb->texture) continue;
-            int fi = vk_tex_find(tb->texture);
-            if (fi < 0) continue;
+            int fi = -1;
+            for (uint32_t a = 0; a < g_rb_acnt && a < MLN_MAX_COLOR_ATTACH; a++)
+                if (g_rb_asrc[a] == tb->texture) { fi = g_rb_aidx[a]; break; }
+            if (fi < 0 || (uint32_t)fi >= g_ntex) continue;
             MlnVkTex *vt = &g_tex[fi];
             if (!vt->img) continue;
-            int hit = 0;
-            for (uint32_t a = 0; a < g_rb_acnt && a < MLN_MAX_COLOR_ATTACH; a++)
-                if (g_rb_aimg[a] == vt->img) { hit = 1; break; }
-            if (!hit) continue;
             if (vt->layers != 1 || vt->levels != 1 || vt->is3d) continue;  // b289: plain 2D level-0 target only
             if (tb->has_view && (tb->view.setmask & 3u)) continue;
             int dup = 0;
@@ -2954,8 +3018,11 @@ static void vk_begin_render_inner(void *u, const MlnRenderTargets *rt, uint32_t 
     // b289: remember the open pass' color attachment images for color-feedback detection (vk_feedback_prepare)
     g_rb_acnt = nc <= MLN_MAX_COLOR_ATTACH ? nc : MLN_MAX_COLOR_ATTACH;
     for (uint32_t i = 0; i < g_rb_acnt; i++) {
-        MlnVkTex *t = (att_tex[i] && att_tex[i] <= g_ntex) ? &g_tex[att_tex[i] - 1] : NULL;
+        int ti = (att_tex[i] && att_tex[i] <= g_ntex) ? (int)att_tex[i] - 1 : -1;
+        MlnVkTex *t = ti >= 0 ? &g_tex[ti] : NULL;
         g_rb_aimg[i] = (t && ca[i].imageView) ? t->img : VK_NULL_HANDLE;
+        g_rb_asrc[i] = (t && ca[i].imageView && t->src) ? t->src : NULL;
+        g_rb_aidx[i] = (t && ca[i].imageView) ? ti : -1;
     }
     // b223 (review3 #3): the pass really began - only now record the attachments as written (has_content) / GPU-owned.
     // A failed begin above leaves both flags alone: nothing was written, so a retry still clears an invalid image and a
@@ -3446,10 +3513,9 @@ static MlnVkPipe *vk_pipe_get_inner(const MlnPipeKey *k, const MlnShaderPair *pr
     bool in_pass = vk_rendering_active() && g_ra_ncolor;
     for (uint32_t t = 0; t < k->color_count && t < MLN_MAX_COLOR_ATTACH; t++) {
         if (in_pass && t < g_ra_ncolor) cf[t] = g_ra_cf[t];
-        else cf[t] = k->color_format[t] ? vk_format(k->color_format[t]) : VK_FORMAT_UNDEFINED;
+        else if (!in_pass) cf[t] = k->color_format[t] ? vk_format(k->color_format[t]) : VK_FORMAT_UNDEFINED;
     }
-    VkFormat dformat = k->has_depth ? vk_format(k->depth_format) : VK_FORMAT_UNDEFINED;
-    if (in_pass) dformat = g_ra_dsf;  // the depth/stencil format of the pass (UNDEFINED: the pass has none)
+    VkFormat dformat = in_pass ? g_ra_dsf : (k->has_depth ? vk_format(k->depth_format) : VK_FORMAT_UNDEFINED);
     if (in_pass && (k->color_count != g_ra_ncolor || (k->has_depth != 0) != (g_ra_dsf != VK_FORMAT_UNDEFINED))) {
         static int mismatch_logged;
         if (mismatch_logged++ < 8)
@@ -4249,6 +4315,8 @@ typedef struct MlnPlan {
     uint32_t occ;
     uint32_t ndesc, bytes;
     uint8_t has_dyn;
+    uint16_t ndyn;               // b352: compact list of descriptors plan_update_data actually processes
+    uint16_t *dyn;
     VkPipelineLayout layout;
     VkPipeline pipe;
     uint64_t vs_code, fs_code;
@@ -4348,6 +4416,10 @@ static uint64_t plan_struct_key(const MlnVkPipe *p, const MlnShaderPair *sp, con
     PH(sp->vs_code); PH(sp->fs_code); PH(sp->flags);
     PH(sp->vs_const_addr); PH(sp->vs_const_size); PH(sp->fs_const_addr); PH(sp->fs_const_size);
     for (int s = 0; s < 4; s++) PH(sp->desc_cnt[s]);
+    // b354: color-feedback snapshot views are part of the plan structure (a plan built with a snapshot view must not be
+    // reused by a draw without one, or with another snapshot).
+    PH(g_fb_n);
+    for (uint32_t k = 0; k < g_fb_n; k++) { PH(g_fb_src[k]); PH(g_fb_view[k]); }
     // Only bindings the shader pair actually samples belong to the plan's structure.  Unreferenced bound texture
     // units change all the time (the game leaves stale bindings around) and must not invalidate a plan.
     for (int s = 0; s < 4; s++) {
@@ -4565,6 +4637,7 @@ static int plan_reserve(uint32_t *cur, uint32_t bytes, uint32_t *out) {
 }
 static void plan_free(MlnPlan *pl) {
     if (!pl) return;
+    free(pl->dyn);
     free(pl->desc);
     free(pl);
 }
@@ -4688,6 +4761,9 @@ static MlnPlan *plan_build(uint64_t skey, uint32_t occ, uint64_t key, const MlnV
                         d->view = (tx && (tx->type == TEXTYPE_2D_ARRAY || tx->type == TEXTYPE_CUBE_ARRAY))
                                       ? vk_tex_arr_view(vt, tb) : vk_tex_swz_view(vt, tb);
                     }
+                    // b354: snapshot substitute for color-feedback binds (same rule as the old descriptor path)
+                    for (uint32_t f = 0; f < g_fb_n; f++)
+                        if (g_fb_src[f] == vt->img) { d->view = g_fb_view[f]; break; }
                 }
             } else {
                 d->kind = PK_NONE;
@@ -4697,6 +4773,25 @@ static MlnPlan *plan_build(uint64_t skey, uint32_t occ, uint64_t key, const MlnV
     }
     if (!ok || di <= 0) { free(desc); free(pl); return NULL; }
     pl->desc = desc; pl->ndesc = (uint32_t)di; pl->bytes = cur;
+    {   // b352: dynamic descriptors only (static PK_IMG / zero / rscale are skipped every frame otherwise)
+        uint32_t nd = 0;
+        for (uint32_t i = 0; i < pl->ndesc; i++) {
+            uint8_t kd = desc[i].kind;
+            if ((kd == PK_UBO_CONST || kd == PK_UBO_DRV || kd == PK_UBO_SLOT || kd == PK_SSBO_SLOT) && desc[i].cap) nd++;
+        }
+        if (nd) {
+            pl->dyn = (uint16_t *)malloc((size_t)nd * sizeof *pl->dyn);
+            if (!pl->dyn) { pl->desc = NULL; plan_free(pl); return NULL; }
+            uint32_t j = 0;
+            for (uint32_t i = 0; i < pl->ndesc; i++) {
+                uint8_t kd = desc[i].kind;
+                if ((kd == PK_UBO_CONST || kd == PK_UBO_DRV || kd == PK_UBO_SLOT || kd == PK_SSBO_SLOT) && desc[i].cap)
+                    pl->dyn[j++] = (uint16_t)i;
+            }
+            pl->ndyn = (uint16_t)nd;
+        }
+        pl->has_dyn = nd ? 1 : 0;
+    }
     return pl;
 }
 static MlnPlan *plan_lookup(uint64_t key, uint64_t skey, uint32_t occ, const MlnVkPipe *p, const MlnShaderPair *sp) {
@@ -4769,26 +4864,24 @@ static uint32_t plan_tail_src_epoch(uint64_t addr, uint64_t size) {
     }
     return 0;  // table full: safer to force a copy (epoch 0 never matches a valid plan except fresh)
 }
-static int plan_update_data(MlnPlan *pl, const MlnShaderPair *sp, const MlnLowerState *st, uint8_t *vp) {
+static int plan_update_data(MlnPlan *pl, const MlnShaderPair *sp, const MlnLowerState *st, uint8_t *vp, int pfo) {
     if (!pl->has_dyn) return 1;
     if (!vp) return 0;
     uint32_t max_ubo = g_vk.props.limits.maxUniformBufferRange ? g_vk.props.limits.maxUniformBufferRange : 65536;
     uint32_t max_ssbo = g_vk.props.limits.maxStorageBufferRange ? g_vk.props.limits.maxStorageBufferRange : 134217728;
-    for (uint32_t i = 0; i < pl->ndesc; i++) {
-        MlnPlanDesc *d = &pl->desc[i];
+    for (uint32_t jj = 0; jj < pl->ndyn; jj++) {
+        MlnPlanDesc *d = &pl->desc[pl->dyn[jj]];
         int slot = st_slot(d->stg);
         const uint32_t *cbsz = d->stg ? sp->fs_cbuf_size : sp->vs_cbuf_size;
         switch (d->kind) {
             case PK_UBO_CONST:
                 if (!d->src) return 0;
-                g_plan_copy_bytes += d->cap; g_plan_kind_bytes[0] += d->cap;
-                if (plan_cmp_enabled() && memcmp(vp + d->off, (const void *)(uintptr_t)d->src, d->cap) == 0)
-                    g_plan_skip_bytes += d->cap;
-                else memcpy(vp + d->off, (const void *)(uintptr_t)d->src, d->cap);
+                if (pfo) { g_plan_copy_bytes += d->cap; g_plan_kind_bytes[0] += d->cap; }
+                memcpy(vp + d->off, (const void *)(uintptr_t)d->src, d->cap);
                 break;
             case PK_UBO_DRV: {
                 uint32_t sz = d->cap;
-                g_plan_kind_bytes[3] += sz;
+                if (pfo) g_plan_kind_bytes[3] += sz;
                 uint8_t *dst = vp + d->off;
                 memset(dst, 0, sz);
                 uint32_t base = 0x110 + 0x100 * (d->stg ? 4 : 0);
@@ -4811,29 +4904,29 @@ static int plan_update_data(MlnPlan *pl, const MlnShaderPair *sp, const MlnLower
                 if (range > max_ubo) range = max_ubo;
                 if (range < 16) range = 16;
                 if (range > d->cap) return 0;
-                g_plan_copy_bytes += range; g_plan_kind_bytes[2] += range; g_plan_kind_bytes[4]++;
-                if (!d->cbsz_set) g_plan_kind_bytes[5] += range;
-                { int hb = range <= 256 ? 0 : range <= 512 ? 1 : range <= 1024 ? 2 : range <= 2048 ? 3 : 4;
-                  g_ub_hist_b[hb] += range; g_ub_hist_n[hb]++;
-                  if (range > 2048) {
-                      if (g_ub_big_last == (uint64_t)ub->addr) g_ub_big_same++; g_ub_big_last = (uint64_t)ub->addr;
-                      if (d->aux < 64) { g_big_grp_b[d->stg][d->aux] += range; g_big_grp_n[d->stg][d->aux]++; }
-                      if (range > g_big_max) g_big_max = range;
-                  } }
+                if (pfo) {
+                    g_plan_copy_bytes += range; g_plan_kind_bytes[2] += range; g_plan_kind_bytes[4]++;
+                    if (!d->cbsz_set) g_plan_kind_bytes[5] += range;
+                    int hb = range <= 256 ? 0 : range <= 512 ? 1 : range <= 1024 ? 2 : range <= 2048 ? 3 : 4;
+                    g_ub_hist_b[hb] += range; g_ub_hist_n[hb]++;
+                    if (range > 2048) {
+                        if (g_ub_big_last == (uint64_t)ub->addr) g_ub_big_same++; g_ub_big_last = (uint64_t)ub->addr;
+                        if (d->aux < 64) { g_big_grp_b[d->stg][d->aux] += range; g_big_grp_n[d->stg][d->aux]++; }
+                        if (range > g_big_max) g_big_max = range;
+                    }
+                }
                 uint32_t v = (uint32_t)(g_plan_var < MLN_PLAN_VARIANTS ? g_plan_var : 0);
                 if (range >= 12288) {  // b332: first 8 KB copied every time; rest via page write tracking
                     const uint32_t head = 8192;
                     const uint32_t tsz = range - head;
                     const uint64_t taddr = (uint64_t)ub->addr + head;
-                    const void *hsrc = (const void *)(uintptr_t)ub->addr;
-                    if (plan_cmp_enabled() && memcmp(vp + d->off, hsrc, head) == 0) g_plan_skip_bytes += head;
-                    else memcpy(vp + d->off, hsrc, head);
+                    memcpy(vp + d->off, (const void *)(uintptr_t)ub->addr, head);
                     uint32_t ep = plan_tail_src_epoch(taddr, tsz);
                     if (ep && d->tail_addr[v] == taddr && d->tail_epoch[v] == ep) {
-                        g_tail_skip_bytes += tsz;
+                        if (pfo) g_tail_skip_bytes += tsz;
                     } else {
                         memcpy(vp + d->off + head, (const void *)(uintptr_t)taddr, tsz);
-                        g_tail_copy_bytes += tsz;
+                        if (pfo) g_tail_copy_bytes += tsz;
                         d->tail_addr[v] = ep ? taddr : 0;
                         d->tail_epoch[v] = ep;
                     }
@@ -4850,7 +4943,10 @@ static int plan_update_data(MlnPlan *pl, const MlnShaderPair *sp, const MlnLower
                 uint32_t range = sb2->size ? sb2->size : 256;
                 if (range > max_ssbo) range = max_ssbo;
                 if (range > d->cap) return 0;
-                if (range) { g_plan_copy_bytes += range; g_plan_kind_bytes[1] += range; memcpy(vp + d->off, (const void *)(uintptr_t)sb2->addr, range); }
+                if (range) {
+                    if (pfo) { g_plan_copy_bytes += range; g_plan_kind_bytes[1] += range; }
+                    memcpy(vp + d->off, (const void *)(uintptr_t)sb2->addr, range);
+                }
                 break;
             }
             default: break;
@@ -4874,7 +4970,7 @@ static int plan_replay(VkCommandBuffer cb, MlnPlan *pl, const MlnVkPipe *p, cons
     VkBuffer vbuf = pl->var[v].buf;
     uint64_t vbase = pl->var[v].base;
     uint64_t pdt0 = pfo ? pf_now() : 0;
-    int data_ok = !pl->has_dyn || plan_update_data(pl, sp, st, vp);
+    int data_ok = !pl->has_dyn || plan_update_data(pl, sp, st, vp, pfo);
     if (pfo) pf_plan_data_ns += pf_now() - pdt0;
     if (!data_ok) { g_plan_fail++; return 0; }
     uint64_t pbl0 = pfo ? pf_now() : 0;
@@ -4990,7 +5086,7 @@ static int plan_try_bind(VkCommandBuffer cb, const MlnVkPipe *p, const MlnShader
     if (on < 0) { const char *e = getenv("LARECOMP_MLN_PLAN"); on = !(e && *e && atoi(e) == 0); }
     if (!on) return 0;
     if (mln_push_on()) { g_plan_bypass_push++; return 0; }
-    if (g_fb_n) { g_plan_bypass_fb++; return 0; }
+    // b354: feedback draws are plan-cacheable too (the snapshot view is part of plan_struct_key)
     if (g_gmap_span.buf) { g_plan_bypass_gmap++; return 0; }
     if (g_gfast.buf) { g_plan_bypass_gfast++; return 0; }
     int total = 0;
@@ -5441,12 +5537,12 @@ static int texbind_needs_upload(const MlnLowerTexBind *tb2) {
     if (!tb2->valid || !tb2->texture) return 0;
     MlnTexture *tx2 = tb2->texture;
     if (!tx2->storage_addr || tx2->width <= 0 || tx2->height <= 0) return 0;
-    VkFormat vf2 = vk_format(tx2->format);
-    if (vf2 == VK_FORMAT_UNDEFINED || vf_is_depth(vf2)) return 0;
     MlnVkTex *vt2 = NULL;
-    int fi2 = vk_tex_find(tx2);
+    int fi2 = vk_tex_find_fast(tx2);
     if (fi2 >= 0) vt2 = &g_tex[fi2];
     if (vt2 && !mln_tex_needs_upload(vt2)) return 0;
+    VkFormat vf2 = vk_format(tx2->format);
+    if (vf2 == VK_FORMAT_UNDEFINED || vf_is_depth(vf2)) return 0;
     return 1;
 }
 static int draw_needs_preupload(const MlnLowerState *st, const MlnShaderPair *sp) {

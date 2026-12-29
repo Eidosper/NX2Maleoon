@@ -20,7 +20,8 @@ uint64_t mlnShimWindowTexture(uint64_t win_guest, int idx);  // (defined below)
 #define SH_AP(i) ((void *)(uintptr_t)c->x[(i)])
 #define SH_RET(v) (c->x[0] = (uint64_t)(v))
 
-#define MSHIM(name) static void mshim_##name##_impl(Cpu *c); static void mshim_##name(Cpu *c) { mln_trace_note(#name, c); mshim_##name##_impl(c); mln_trace_zero_ret(#name, c); } static void mshim_##name##_impl(Cpu *c)
+extern int g_mln_trace_fast;
+#define MSHIM(name) static void mshim_##name##_impl(Cpu *c); static void mshim_##name(Cpu *c) { if (g_mln_trace_fast) mln_trace_note(#name, c); mshim_##name##_impl(c); if (g_mln_trace_fast && c->x[0] == 0) mln_trace_zero_ret(#name, c); } static void mshim_##name##_impl(Cpu *c)
 
 // ---- BlendState (8 bytes): [0]=target [1]=srcC [2]=dstC [3]=srcA [4]=dstA [5]=eqC [6]=eqA [7]=advanced
 MSHIM(nvnBlendStateSetDefaults) {
