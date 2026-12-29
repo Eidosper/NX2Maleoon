@@ -123,6 +123,7 @@ enum MlnOpCode {
     MLN_OP_CLEAR_COLOR,          // nvnCommandBufferClearColor(index, color[4], mask)
     MLN_OP_CLEAR_DEPTH_STENCIL,  // nvnCommandBufferClearDepthStencil
     MLN_OP_CLEAR_TEXTURE,        // nvnCommandBufferClearTexture(tex, view, region, color, mask)
+    MLN_OP_COPY_BUFFER_TO_TEXTURE,  // nvnCommandBufferCopyBufferToTexture(buffer, tex, view, region)
     MLN_OP_COUNT
 };
 
@@ -176,6 +177,7 @@ typedef struct MlnOpUpdateUniform { MlnOpHdr hdr; uint64_t dst_addr; uint32_t si
 typedef struct MlnOpClearColor { MlnOpHdr hdr; uint32_t index, mask; float color[4]; } MlnOpClearColor;
 typedef struct MlnOpClearDepthStencil { MlnOpHdr hdr; uint32_t depth_enable, stencil_value, stencil_mask, kind; float depth; uint32_t _pad; } MlnOpClearDepthStencil;
 typedef struct MlnOpClearTexture { MlnOpHdr hdr; MlnTexture *texture; MlnTextureView view; uint8_t has_view; uint8_t _pad[7]; uint32_t mask; int32_t region[6]; float color[4]; } MlnOpClearTexture;
+typedef struct MlnOpCopyBufferToTexture { MlnOpHdr hdr; uint64_t src; MlnTexture *texture; MlnTextureView view; uint8_t has_view; uint8_t _pad[7]; int32_t region[6]; uint64_t row_stride, image_stride; } MlnOpCopyBufferToTexture;
 
 typedef union MlnOp {
     MlnOpHdr hdr;
@@ -221,6 +223,7 @@ typedef union MlnOp {
     MlnOpClearColor clear_color;
     MlnOpClearDepthStencil clear_depth_stencil;
     MlnOpClearTexture clear_texture;
+    MlnOpCopyBufferToTexture copy_buffer_to_texture;
 } MlnOp;
 
 // ---------------------------------------------------------------- baked results
@@ -271,6 +274,7 @@ typedef struct MlnCmdBuffer {
     struct MlnCmdBuffer *link;        // owner's clone list link
     uint32_t dropped_ops;
     uint64_t content_gen;
+    uint64_t copy_row_stride, copy_image_stride;  // nvnCommandBufferSetCopyRowStride/SetCopyImageStride (0 = packed)
     bool recording, finalized;
 } MlnCmdBuffer;
 
@@ -352,6 +356,9 @@ void mlnCmdUpdateUniform(MlnCmdBuffer *cb, uint64_t dst_addr, const void *src, u
 void mlnCmdClearColor(MlnCmdBuffer *cb, uint32_t index, const float color[4], uint32_t mask);
 void mlnCmdClearDepthStencil(MlnCmdBuffer *cb, uint32_t depth_enable, float depth, uint32_t stencil_value, uint32_t stencil_mask);
 void mlnCmdClearTexture(MlnCmdBuffer *cb, MlnTexture *texture, const MlnTextureView *view, bool has_view, const int32_t region[6], const float color[4], uint32_t mask);
+void mlnCmdCopyBufferToTexture(MlnCmdBuffer *cb, uint64_t src, MlnTexture *texture, const MlnTextureView *view, bool has_view, const int32_t region[6]);
+void mlnCmdSetCopyRowStride(MlnCmdBuffer *cb, uint64_t stride);
+void mlnCmdSetCopyImageStride(MlnCmdBuffer *cb, uint64_t stride);
 
 // Snapshot a nested pre-encoded list for CallCommands (legacy copies the sub-list's contents at call time: BOTW
 // re-records sub-lists before the parent is submitted).  The clone is owned by `owner` and freed on reset/destroy.

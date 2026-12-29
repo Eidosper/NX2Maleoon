@@ -223,6 +223,8 @@ typedef struct {
     VkDescriptorPool pools[16];
     int npools, cur_pool, cur_pool_sets;
     SetBatch sb[SET_BATCH_SLOTS];  // (CPU-2: descriptor sets allocated in batches per layout)
+    VkCommandBuffer chain[8];      // b277 experiment: closed command buffers of this submission (renderer_cb_split)
+    uint8_t nchain;
 } Sub;
 static Sub subs[SUBS];
 static int cur_sub;
@@ -1029,6 +1031,7 @@ static Sub *sub(void) {
         if (s->cpool) vkResetCommandPool(g_vk.dev, s->cpool, 0);
         s->seq = submit_seq + 1;
         s->main_begun = s->upload_begun = false;
+        s->nchain = 0;
     }
     return s;
 }
@@ -1454,7 +1457,7 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
     vk_end_pass();
     Sub *s = sub();
     if (!s->main_begun && !s->upload_begun && !wait && !signal) return;
-    VkCommandBufferSubmitInfo cbs[2];
+    VkCommandBufferSubmitInfo cbs[16];
     int n = 0;
     vc_flush();
 #if defined(__ANDROID__) || defined(__OHOS__)
@@ -1466,6 +1469,9 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
         cbs[n++] = (VkCommandBufferSubmitInfo){.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = s->upload};
     }
     vk_cmd();  // (an empty main buffer still carries the semaphores)
+    for (int ci = 0; ci < (int)s->nchain; ci++)  // b277: command buffers closed by renderer_cb_split, in order
+        cbs[n++] = (VkCommandBufferSubmitInfo){.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = s->chain[ci]};
+    s->nchain = 0;
     if (dchain_after) {
         vk_full_barrier(s->main);
         dchain_after = false;
@@ -1601,6 +1607,28 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
 }
 
 void renderer_submit(void) { vk_submit_extra(VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE); }
+
+// b277 experiment (LARECOMP_MLN_FLUSHFS_MODE=split): close the current main command buffer and continue the frame in a
+// fresh one from the same pool, with NO queue submission, no wait, no CPU-side submit side effects (upload/cmd-buffer
+// flush, descriptor update flush, slot rotation, collects). Separates "command buffer boundary" from "queue submit".
+void renderer_cb_split(void) {
+    Sub *s = sub();
+    if (!s->main_begun || !s->main || !s->cpool || s->nchain >= 8) return;
+    VK_CHECK(vkEndCommandBuffer(s->main));
+    s->chain[s->nchain++] = s->main;
+    s->main = VK_NULL_HANDLE;
+    s->main_begun = false;
+    VkCommandBufferAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = s->cpool,
+                                      .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
+    VkCommandBuffer nb = VK_NULL_HANDLE;
+    VK_CHECK(vkAllocateCommandBuffers(g_vk.dev, &ai, &nb));
+    VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                                   .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+    VK_CHECK(vkBeginCommandBuffer(nb, &bi));
+    s->main = nb;
+    s->main_begun = true;
+    ss_forget();
+}
 
 #if defined(__ANDROID__) || defined(__OHOS__)
 static void submit_profiled_split(enum GpSplit reason) {

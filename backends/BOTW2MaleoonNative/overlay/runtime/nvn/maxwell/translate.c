@@ -27,6 +27,7 @@
 
 uint64_t maxwell_gmem_base, maxwell_gmem_size;
 bool maxwell_gmem_map_all;
+bool maxwell_merge_sets;  // b286 (MLN): VS and FS share descriptor set 0; FS bindings get +128
 bool maxwell_no_int64;
 bool maxwell_gmem_miss_log;
 unsigned maxwell_gmem_miss_stages = ~0u;
@@ -2969,7 +2970,8 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
     for (int i = 0; i < info->ntex; i++)
         if (info->tex[i].shadow && info->tex[i].type == TEXTYPE_3D) fail(c, "3d shadow texture");
     if (c->fail) { free(body.buf); free(c->body.buf); free(c); return info; }
-    int set = stage == STAGE_FRAGMENT ? 1 : 0;
+    int set = (stage == STAGE_FRAGMENT && !maxwell_merge_sets) ? 1 : 0;
+    int boff = (stage == STAGE_FRAGMENT && maxwell_merge_sets) ? 128 : 0;  // b286: disjoint VS/FS bindings in one set
     // RT-P1 (OHOS): the capture variant of a vertex shader records post-projection clip positions for the ray tracing
     // BLAS. Binding 30 is the capture vertex SSBO (vec4 per vertex, supplied by exec.c), binding 31 the per-draw
     // parameters (clip->camera-relative-world matrix + meta: x = vec4 slot base, y = vertex index base, z = capacity).
@@ -3013,25 +3015,25 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
         if (c->cbuf_need[i] > n) n = c->cbuf_need[i];
         if ((info->cbuf_dynamic & (1u << i)) && n < 4096) n = 4096;
         if (!n) n = 1;
-        sp(&s, "layout(std140, set = %d, binding = %d) uniform CB%d { uvec4 cb%d[%u]; };\n", set, i, i, i, n);
+        sp(&s, "layout(std140, set = %d, binding = %d) uniform CB%d { uvec4 cb%d[%u]; };\n", set, boff + i, i, i, n);
         if (info->cbwin_mask >> i & 1u) {  // (maxwell_cb_window: shader.h)
             if (!(info->cbwin_mask & ((1u << i) - 1u)))
                 sp(&s, "layout(std140, set = %d, binding = %d) uniform CBP { uvec4 cbp_m; uvec4 cbp[64]; };\n", set,
-                   CBPATCH_BUFFER_INDEX);
+                   boff + CBPATCH_BUFFER_INDEX);
             sp(&s, "uvec4 cbw%d(uint i) { uint j = i - cbp_m.y; return cbp_m.x == %du && j < cbp_m.z ? cbp[min(j, 63u)] : cb%d[i]; }\n",
                i, i + 1, i);
             sp(&s, "#define cbrw%d(off) cbw%d(min((off) >> 4, %uu))[((off) >> 2) & 3u]\n", i, i, n - 1);
         }
     }
     if (rt_cap)
-        sp(&s, "layout(std430, set = 0, binding = 30) writeonly buffer RTCapBuf { vec4 v[]; } rtcap_;\n"
-               "layout(std140, set = 0, binding = 31) uniform RTCapParam { mat4 clip_to_rt; uvec4 meta; } rtcap_p_;\n");
+        sp(&s, "layout(std430, set = 0, binding = %d) writeonly buffer RTCapBuf { vec4 v[]; } rtcap_;\n"
+               "layout(std140, set = 0, binding = %d) uniform RTCapParam { mat4 clip_to_rt; uvec4 meta; } rtcap_p_;\n", boff + 30, boff + 31);
     if (info->uses_gmem)
-        sp(&s, "layout(std430, set = %d, binding = %d) %sbuffer GMem { uint w[]; } gmem_;\n", set, GMEM_BUFFER_INDEX,
+        sp(&s, "layout(std430, set = %d, binding = %d) %sbuffer GMem { uint w[]; } gmem_;\n", set, boff + GMEM_BUFFER_INDEX,
            c->uses_gmem_store ? "" : "readonly ");
     if (info->uses_gmem_map) {  // (compute) the dispatch's storage buffers, device-local: gmap[i] = heap offset, size, word
-        sp(&s, "layout(std140, set = %d, binding = %d) uniform GMap { uvec4 gmap[%d]; };\n", set, GMAP_BUFFER_INDEX, GMAP_MAX + 1);
-        sp(&s, "layout(std430, set = %d, binding = %d) %sbuffer GFast { uint w[]; } gfast_;\n", set, GFAST_BUFFER_INDEX,
+        sp(&s, "layout(std140, set = %d, binding = %d) uniform GMap { uvec4 gmap[%d]; };\n", set, boff + GMAP_BUFFER_INDEX, GMAP_MAX + 1);
+        sp(&s, "layout(std430, set = %d, binding = %d) %sbuffer GFast { uint w[]; } gfast_;\n", set, boff + GFAST_BUFFER_INDEX,
            c->uses_gmem_store ? "" : "readonly ");
         if (maxwell_gmem_map_all) {  // (Android's copy mode: the tables are sorted by address and grew with the ranges
                                    // learned from misses - a binary search: the lighting reads the light list in its
@@ -3056,25 +3058,25 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
                "uint n = gmap[%d].x; for (uint i = 0u; i < n; i++) { uvec4 e = gmap[i]; o = g - e.x; "
                "if (g >= e.x && o < e.y) { gc_ = e.xyz; return e.z + (o >> 2); } } return 0xFFFFFFFFu; }\n", GMAP_MAX);
         if (GMISS_ON(stage)) {
-            sp(&s, "layout(std430, set = %d, binding = %d) buffer GMiss { uint w[]; } gmiss_;\n", set, GMISS_BUFFER_INDEX);
+            sp(&s, "layout(std430, set = %d, binding = %d) buffer GMiss { uint w[]; } gmiss_;\n", set, boff + GMISS_BUFFER_INDEX);
             sp(&s, "uint gmiss(%s ga) { uint k = atomicAdd(gmiss_.w[0], 1u); if (k < 64u) gmiss_.w[1u + k] = uint(ga); "
                    "return 0u; }\n", maxwell_no_int64 ? "uint" : "uint64_t");
         }
     }
     if (c->uses_rscale) {  // (vertex shaders too: texel fetches from scaled targets)
-        sp(&s, "layout(std140, set = %d, binding = 18) uniform RScale { vec4 rscale[%d]; };\n", set,
+        sp(&s, "layout(std140, set = %d, binding = %d) uniform RScale { vec4 rscale[%d]; };\n", set, boff + 18,
            key && key->flip_x ? 66 : 65);  // ([65]: mirror mode's render target width)
         info->uses_rscale = true;
     }
     bool tint = stage == STAGE_FRAGMENT && !dbg && (c->omap_target & 0x7) == 0x7 && (!key || key->rt_kind[0] == 0) &&
                 !(key && (key->perf & MW_PERF_NOTINT));
     if (tint) {
-        sp(&s, "layout(std140, set = %d, binding = 19) uniform Tint { vec4 ltint[2]; };\n", set);
+        sp(&s, "layout(std140, set = %d, binding = %d) uniform Tint { vec4 ltint[2]; };\n", set, boff + 19);
         info->uses_tint = true;
     }
     for (int i = 0; i < info->ntex; i++) {
         ShaderTexture *t = &info->tex[i];
-        sp(&s, "layout(set = %d, binding = %d) uniform %s t%d;\n", set, 32 + i, glsl_sampler_type(t), i);
+        sp(&s, "layout(set = %d, binding = %d) uniform %s t%d;\n", set, boff + 32 + i, glsl_sampler_type(t), i);
         // size of level l as (width, height, depth or layers)
         switch (t->type) {
         case TEXTYPE_1D: sp(&s, "ivec3 tsize%d(int l) { return ivec3(textureSize(t%d, l), 1, 1); }\n", i, i); break;

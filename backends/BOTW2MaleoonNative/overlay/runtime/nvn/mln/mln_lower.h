@@ -118,6 +118,8 @@ typedef struct MlnLowerHooks {
                                 int32_t sx, int32_t sy, int32_t sw, int32_t sh);
     void (*clear_texture)(void *user, MlnTexture *t, const MlnTextureView *v, bool has_view, const int32_t region[6],
                           const float color[4], uint32_t mask);
+    void (*copy_buffer_to_texture)(void *user, uint64_t src, MlnTexture *t, const MlnTextureView *v, bool has_view,
+                                   const int32_t region[6], uint64_t row_stride, uint64_t image_stride);
     void (*draw)(void *user, const MlnLowerDraw *d, const MlnLowerState *st);
     void (*dispatch)(void *user, uint64_t program, uint32_t gx, uint32_t gy, uint32_t gz, const MlnLowerState *st);
     void (*update_uniform)(void *user, uint64_t dst_addr, uint32_t size, const void *src);

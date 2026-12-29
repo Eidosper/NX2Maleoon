@@ -334,6 +334,21 @@ switch ($Command.ToLower()) {
     "log: $kept lines (of $idx) -> $local"
   }
 
+  'cheat' {
+    # One cheat command line (or several separated by ';') written to the runtime's files/cheat_cmd.txt.
+    # The runtime (b289+, coop_cheats.inc cheat_cli_poll) executes a changed file ending in "#END" once.
+    if (-not $Arg) { throw 'usage: nx2m cheat "infhealth 1; hearts 30; teleport x y z"' }
+    $seq = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+    $lines = @(($Arg -replace ';', "`n").Split("`n") | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    $text = "# seq $seq`n" + ($lines -join "`n") + "`n#END`n"
+    $tmp = Join-Path $work 'cheat_cmd.txt'
+    [IO.File]::WriteAllText($tmp, $text, [Text.Encoding]::ASCII)
+    $remote = "/data/storage/el2/base/haps/entry/files/cheat_cmd.txt"
+    $out = Invoke-HdcRaw @('file', 'send', '-b', $bundle, $tmp, $remote)
+    Start-Sleep -Milliseconds 500
+    "cheat sent seq=$seq ($($out.Trim()))"
+  }
+
   'stop' {
     if (Test-AppAlive) {
       try { $null = Send-Cmd @{ cmd = 'stop' } } catch { }

@@ -543,6 +543,16 @@ static void apply_op(MlnLowerer *L, const MlnCmdBuffer *cb, const MlnOp *op) {
             L->stats.clears++;
             if (L->hooks.clear_texture) L->hooks.clear_texture(L->hooks.user, op->clear_texture.texture, &op->clear_texture.view, op->clear_texture.has_view != 0, op->clear_texture.region, op->clear_texture.color, op->clear_texture.mask);
             break;
+        case MLN_OP_COPY_BUFFER_TO_TEXTURE:
+            // b290: movie (Demo165_5) uploads its decoded frame with copy-buffer-to-texture; a copy runs outside any
+            // render pass (legacy exec.c copy_buffer_to_texture ends the pass first), so close the current scope.
+            close_scope(L);
+            if (L->hooks.copy_buffer_to_texture)
+                L->hooks.copy_buffer_to_texture(L->hooks.user, op->copy_buffer_to_texture.src, op->copy_buffer_to_texture.texture,
+                                                &op->copy_buffer_to_texture.view, op->copy_buffer_to_texture.has_view != 0,
+                                                op->copy_buffer_to_texture.region, op->copy_buffer_to_texture.row_stride,
+                                                op->copy_buffer_to_texture.image_stride);
+            break;
         case MLN_OP_DISPATCH:
             close_scope(L);
             L->stats.dispatches++;

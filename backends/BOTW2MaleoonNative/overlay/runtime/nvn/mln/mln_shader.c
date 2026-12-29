@@ -647,6 +647,11 @@ static int compile_stage(uint64_t code, uint32_t max_size, uint32_t csize, int s
     maxwell_gmem_base = HEAP_BASE;
     maxwell_gmem_size = HEAP_MAX;
     maxwell_gmem_map_all = true;
+    {
+        static int msets = -1;
+        if (msets < 0) { const char *e = getenv("LARECOMP_MLN_MERGE_SETS"); msets = !(e && *e && strcmp(e, "0") == 0); }
+        maxwell_merge_sets = msets != 0;  // b286: VS+FS in one descriptor set (FS bindings +128)
+    }
     // b147: the rest of the NVN-path translator mode (exec.c translate_program, OHOS). Until now the MLN path translated
     // with the translate.c defaults (switch(pc) state machine, dynamic stacks, bitwise half, safe minmax); the第八期
     // 8-2 GLSL dump diff showed the NVN golden shaders are the structured form (if/for, static stacks, native half,

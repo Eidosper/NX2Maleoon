@@ -14,7 +14,7 @@ static const char *const kOpNames[MLN_OP_COUNT] = {
     "SET_STENCIL_VALUE_MASK", "SET_DEPTH_BOUNDS", "SET_POLYGON_OFFSET", "SET_LINE_WIDTH", "SET_POINT_SIZE",
     "SET_DEPTH_CLAMP", "SET_RASTERIZER_DISCARD", "SET_TEXTURE_POOL", "SET_SAMPLER_POOL", "REPORT_COUNTER",
     "RESET_COUNTER", "SET_TILED_CACHE", "SET_SCRATCH_MEMORY", "UPDATE_UNIFORM",
-    "CLEAR_COLOR", "CLEAR_DEPTH_STENCIL", "CLEAR_TEXTURE",
+    "CLEAR_COLOR", "CLEAR_DEPTH_STENCIL", "CLEAR_TEXTURE", "COPY_BUFFER_TO_TEXTURE",
 };
 
 const char *mlnOpName(uint32_t code) { return code < MLN_OP_COUNT ? kOpNames[code] : "?"; }
@@ -627,6 +627,21 @@ void mlnCmdClearTexture(MlnCmdBuffer *cb, MlnTexture *texture, const MlnTextureV
     if (color) memcpy(op->clear_texture.color, color, sizeof op->clear_texture.color);
     op->clear_texture.mask = mask;
 }
+
+void mlnCmdCopyBufferToTexture(MlnCmdBuffer *cb, uint64_t src, MlnTexture *texture, const MlnTextureView *view, bool has_view, const int32_t region[6]) {
+    MlnOp *op = push_op(cb, MLN_OP_COPY_BUFFER_TO_TEXTURE, sizeof(MlnOpCopyBufferToTexture));
+    if (!op) return;
+    op->copy_buffer_to_texture.src = src;
+    op->copy_buffer_to_texture.texture = texture;
+    if (view) op->copy_buffer_to_texture.view = *view;
+    op->copy_buffer_to_texture.has_view = has_view ? 1 : 0;
+    if (region) memcpy(op->copy_buffer_to_texture.region, region, sizeof op->copy_buffer_to_texture.region);
+    op->copy_buffer_to_texture.row_stride = cb->copy_row_stride;
+    op->copy_buffer_to_texture.image_stride = cb->copy_image_stride;
+}
+
+void mlnCmdSetCopyRowStride(MlnCmdBuffer *cb, uint64_t stride) { cb->copy_row_stride = stride; }
+void mlnCmdSetCopyImageStride(MlnCmdBuffer *cb, uint64_t stride) { cb->copy_image_stride = stride; }
 
 static MlnCmdBuffer *snap_clone(MlnCmdBuffer *owner, const MlnCmdBuffer *src, int depth) {
     if (!owner || !src || depth > 8) return NULL;

@@ -1330,6 +1330,46 @@ MSHIM(nvnCommandBufferClearTexture) {
     if (!mask) mask = 0xF;
     mlnCmdClearTexture(m->cb, t, &v, has_view, (const int32_t *)SH_AP(3), (const float *)SH_AP(4), mask);
 }
+MSHIM(nvnCommandBufferCopyBufferToTexture) {
+    MshCmd *m = sh_cmd(SH_A(0));
+    if (!m) return;
+    MlnTexture *t = tex_of(SH_A(2));
+    if (!t) return;
+    MlnTextureView v; memset(&v, 0, sizeof v);
+    bool has_view = false;
+    if (SH_A(3)) { mlnTextureViewFromGuest(&v, (const uint8_t *)SH_AP(3)); has_view = true; }
+    mlnCmdCopyBufferToTexture(m->cb, SH_A(1), t, &v, has_view, (const int32_t *)SH_AP(4));
+}
+MSHIM(nvnCommandBufferCopyTextureToBuffer) {
+    // b290: autosave reads the save thumbnail back with this command.  The legacy NVN fallback crashed reading an MLN
+    // command buffer as an NVN one; the thumbnail is cosmetic, so drop the readback safely instead of dying.
+    static uint32_t nlog;
+    if (nlog++ < 8) LOG("[mln] copy_texture_to_buffer: skipped (thumbnail readback) dst=%#llx\n", (unsigned long long)SH_A(4));
+}
+MSHIM(nvnCommandBufferCopyTextureToTexture) {
+    static uint32_t nlog;
+    if (nlog++ < 8) LOG("[mln] copy_texture_to_texture: skipped\n");
+}
+MSHIM(nvnCommandBufferCopyBufferToBuffer) {
+    static uint32_t nlog;
+    if (nlog++ < 8) LOG("[mln] copy_buffer_to_buffer: skipped\n");
+}
+MSHIM(nvnCommandBufferSetCopyRowStride) {
+    MshCmd *m = sh_cmd(SH_A(0));
+    if (m) mlnCmdSetCopyRowStride(m->cb, SH_A(1));
+}
+MSHIM(nvnCommandBufferSetCopyImageStride) {
+    MshCmd *m = sh_cmd(SH_A(0));
+    if (m) mlnCmdSetCopyImageStride(m->cb, SH_A(1));
+}
+MSHIM(nvnCommandBufferGetCopyRowStride) {
+    MshCmd *m = sh_cmd(SH_A(0));
+    SH_RET(m ? m->cb->copy_row_stride : 0);
+}
+MSHIM(nvnCommandBufferGetCopyImageStride) {
+    MshCmd *m = sh_cmd(SH_A(0));
+    SH_RET(m ? m->cb->copy_image_stride : 0);
+}
 
 MSHIM(nvnCommandBufferDispatchCompute) {
     MshCmd *m = sh_cmd(SH_A(0));
@@ -1487,6 +1527,14 @@ static const struct { const char *name; HostFn fn; } kShimsMore[] = {
     {"nvnCommandBufferClearColor", mshim_nvnCommandBufferClearColor},
     {"nvnCommandBufferClearDepthStencil", mshim_nvnCommandBufferClearDepthStencil},
     {"nvnCommandBufferClearTexture", mshim_nvnCommandBufferClearTexture},
+    {"nvnCommandBufferCopyBufferToTexture", mshim_nvnCommandBufferCopyBufferToTexture},
+    {"nvnCommandBufferCopyTextureToBuffer", mshim_nvnCommandBufferCopyTextureToBuffer},
+    {"nvnCommandBufferCopyTextureToTexture", mshim_nvnCommandBufferCopyTextureToTexture},
+    {"nvnCommandBufferCopyBufferToBuffer", mshim_nvnCommandBufferCopyBufferToBuffer},
+    {"nvnCommandBufferSetCopyRowStride", mshim_nvnCommandBufferSetCopyRowStride},
+    {"nvnCommandBufferSetCopyImageStride", mshim_nvnCommandBufferSetCopyImageStride},
+    {"nvnCommandBufferGetCopyRowStride", mshim_nvnCommandBufferGetCopyRowStride},
+    {"nvnCommandBufferGetCopyImageStride", mshim_nvnCommandBufferGetCopyImageStride},
     {"nvnCommandBufferDispatchCompute", mshim_nvnCommandBufferDispatchCompute},
     {"nvnCommandBufferDrawArraysInstanced", mshim_nvnCommandBufferDrawArraysInstanced},
     {"nvnCommandBufferDrawElements", mshim_nvnCommandBufferDrawElements},
