@@ -188,7 +188,13 @@ void ohos_hdr_load(void) {
     if (root && *root) snprintf(path, sizeof path, "%s/botwrecomp_launcher.ini", root);
     else snprintf(path, sizeof path, "botwrecomp_launcher.ini");
     char v[128] = {0};
-    if (ini_get(path, "hdr", v, sizeof v)) {
+    const char *he = getenv("LARECOMP_HDR");  // diagnostic override: off / hdr10 / vivid
+    if (he && *he) {
+        if (strcasecmp(he, "hdr10") == 0) g_req = OHOS_HDR_MODE_HDR10;
+        else if (strcasecmp(he, "vivid") == 0) g_req = OHOS_HDR_MODE_VIVID;
+        else g_req = OHOS_HDR_MODE_OFF;
+        LOG("[hdr] requested override from LARECOMP_HDR=%s\n", he);
+    } else if (ini_get(path, "hdr", v, sizeof v)) {
         if (strcasecmp(v, "hdr10") == 0) g_req = OHOS_HDR_MODE_HDR10;
         else if (strcasecmp(v, "vivid") == 0) g_req = OHOS_HDR_MODE_VIVID;
         else g_req = OHOS_HDR_MODE_OFF;

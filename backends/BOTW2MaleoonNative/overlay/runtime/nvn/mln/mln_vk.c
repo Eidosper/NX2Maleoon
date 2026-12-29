@@ -165,20 +165,40 @@ static int g_curpass_pdfsel_hit;
 // whose fs key8 matches - NO barrier, NO copy, NO dump. (b274: dumping the 800x450 mask pass 00869514 [b481157a /
 // 0d9a9bac / 0f68c27d / 5b0d2fcc] with a flush after each attachment every frame brings the water back; copy-only
 // without the flush does not. This isolates the flush.)
+// b297: default fix for #25 water: split the command buffer after the 800x450 six-target lighting pass that draws
+// fs 5b0d2fcc (pass 00869514). Proven in b277 (24/24 water restored on slot6) and also covers the same lighting pass
+// in other scenes (slot3 pass 65). LARECOMP_MLN_FLUSHFS=<fs8[,fs8...]> overrides the key list for experiments;
+// LARECOMP_MLN_FLUSHFS=off disables. MODE=submit|wait switches the action for A/B runs.
 static int g_ffs_on, g_ffs_hit, g_ffs_nowait, g_ffs_split;
-static uint32_t g_ffs_fs8;
+static uint32_t g_ffs_fs8[16];
+static int g_ffs_n;
 static void pdfsel_init(void) {
     if (g_pdfsel_init) return;
     g_pdfsel_init = 1;
     const char *e = getenv("LARECOMP_MLN_PDPNG_FS");
     if (e && *e) { g_pdfsel_fs8 = (uint32_t)strtoul(e, NULL, 16); g_pdfsel_on = 1; }
+    g_ffs_on = 1; g_ffs_split = 1; g_ffs_n = 1; g_ffs_fs8[0] = 0x5b0d2fcc;  // default: water/lighting cb split
     const char *e2 = getenv("LARECOMP_MLN_FLUSHFS");
-    if (e2 && *e2) { g_ffs_fs8 = (uint32_t)strtoul(e2, NULL, 16); g_ffs_on = 1; }
+    if (e2 && *e2) {
+        if (!strcmp(e2, "0") || !strcmp(e2, "off") || !strcmp(e2, "none")) { g_ffs_on = 0; g_ffs_n = 0; }
+        else {
+            g_ffs_n = 0;
+            char tmp[256]; snprintf(tmp, sizeof tmp, "%s", e2);
+            for (char *p = tmp; p && *p && g_ffs_n < 16;) {
+                char *c = strchr(p, ',');
+                if (c) *c = 0;
+                if (*p) g_ffs_fs8[g_ffs_n++] = (uint32_t)strtoul(p, NULL, 16);
+                p = c ? c + 1 : NULL;
+            }
+            g_ffs_on = g_ffs_n > 0;
+        }
+    }
     const char *e3 = getenv("LARECOMP_MLN_FLUSHFS_NOWAIT");  // b276: submit only (no vk_wait_seq)
-    if (e3 && *e3 && strcmp(e3, "0") != 0) g_ffs_nowait = 1;
-    // b277: LARECOMP_MLN_FLUSHFS_MODE=split -> end the current command buffer and continue in a fresh one, NO submit
+    if (e3 && *e3 && strcmp(e3, "0") != 0) { g_ffs_nowait = 1; g_ffs_split = 0; }
     const char *e4 = getenv("LARECOMP_MLN_FLUSHFS_MODE");
-    if (e4 && !strcmp(e4, "split")) g_ffs_split = 1;
+    if (e4 && *e4) g_ffs_split = (!strcmp(e4, "split") || !strcmp(e4, "cbsplit"));
+    if (g_ffs_on) LOG("[mln] b297 flushfs: keys=%d first=%08x split=%d nowait=%d (default water cb split)\n",
+                       g_ffs_n, g_ffs_n ? g_ffs_fs8[0] : 0, g_ffs_split, g_ffs_nowait);
 }
 static uint32_t g_tex_new, g_tex_uploads, g_tex_skip_comp, g_tex_skip_fmt, g_tex_skip_size, g_tex_upload_fail;
 static uint32_t g_tex_bc;  // b107: BC textures created (CPU-decoded at upload)
@@ -4298,7 +4318,7 @@ static void vk_draw_inner(void *u, const MlnLowerDraw *d, const MlnLowerState *s
         static uint32_t g_fk_seen[65536];
         static uint32_t g_fknew_n;
         if (g_pdfsel_on && fk8_ == g_pdfsel_fs8) g_curpass_pdfsel_hit = 1;  // b274
-        if (g_ffs_on && fk8_ == g_ffs_fs8) g_ffs_hit = 1;                   // b275 (FLUSHFS)
+        if (g_ffs_on) for (int j_ = 0; j_ < g_ffs_n; j_++) if (fk8_ == g_ffs_fs8[j_]) { g_ffs_hit = 1; break; } // b297 list
         uint32_t h_ = (fk8_ * 2654435761u) >> 16;
         int hit_ = 0;
         for (uint32_t j_ = 0; j_ < 8; j_++) {

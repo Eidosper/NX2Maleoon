@@ -2067,14 +2067,18 @@ void vk_frame_resume(void) {
 VkExtent2D vk_frame_extent(void) { return g_vk.sc_extent; }
 void *vk_frame_cmd(void) { return (void *)vk_cmd(); }
 
-static void save_window_image(VkCommandBuffer cb, VkSpan *out) {
+static void readback_window_image(VkCommandBuffer cb, VkImage img, VkSpan *out) {
     uint32_t w = g_vk.sc_extent.width, h = g_vk.sc_extent.height;
     *out = vk_readback((uint64_t)w * h * 4);
-    image_barrier(cb, g_vk.sc_images[cur_frame.image], VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    image_barrier(cb, img, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     VkBufferImageCopy rg = {.bufferOffset = out->off, .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
                             .imageExtent = {w, h, 1}};
-    vkCmdCopyImageToBuffer(cb, g_vk.sc_images[cur_frame.image], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, out->buf, 1, &rg);
-    image_barrier(cb, g_vk.sc_images[cur_frame.image], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    vkCmdCopyImageToBuffer(cb, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, out->buf, 1, &rg);
+    image_barrier(cb, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+}
+
+static void save_window_image(VkCommandBuffer cb, VkSpan *out) {
+    readback_window_image(cb, g_vk.sc_images[cur_frame.image], out);
 }
 
 #if defined(__ANDROID__) || defined(__OHOS__)
@@ -2157,6 +2161,136 @@ bool backend_vsync_offset(uint64_t t, uint64_t grid, int64_t *off, uint64_t *per
 static uint64_t g_present_at;
 #endif
 
+static int g_swcap_limit = -1, g_swcap_n;
+static FILE *g_swcap_fp;
+extern const char *rt_data_root(void);
+extern uint64_t renderer_present_count(void);
+
+// b292: LARECOMP_MLN_SWCAP=<frames> - write every MLN-presented swapchain image as a 480x270 RGB thumbnail
+// (8-byte frame + 480*270*3 bytes per record) into <root>/android/swcap.raw.  Each output texel keeps the brightest
+// pixel of its ~5x5 source cell, so thin bright scanline/dash artifacts are not averaged away by downsampling.
+static int swcap_want(void) {
+    if (g_swcap_limit < 0) {
+        const char *e = getenv("LARECOMP_MLN_SWCAP");
+        g_swcap_limit = (e && *e) ? atoi(e) : 0;
+        if (g_swcap_limit > 0) {
+            const char *root = rt_data_root();
+            char dir[1300], path[1400];
+            if (root && *root) {
+                snprintf(dir, sizeof dir, "%s/android", root);
+                mkdir(dir, 0755);
+                snprintf(path, sizeof path, "%s/swcap.raw", dir);
+                g_swcap_fp = fopen(path, "wb");
+                LOG("[vk] swcap: %s limit=%d fmt=%d %s\n", path, g_swcap_limit, (int)g_vk.sc_format, g_swcap_fp ? "open" : "FAILED");
+            }
+        }
+    }
+    return g_swcap_limit > 0 && g_swcap_n < g_swcap_limit && g_swcap_fp != NULL;
+}
+
+static inline void swcap_px(const uint8_t *p, VkFormat fmt, uint8_t *r, uint8_t *g, uint8_t *b) {
+    switch (fmt) {
+    case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+    case VK_FORMAT_A2B10G10R10_SNORM_PACK32: {
+        uint32_t v; memcpy(&v, p, 4);  // little-endian: R[9:0] G[19:10] B[29:20] A[31:30]
+        *r = (uint8_t)((v & 1023) >> 2); *g = (uint8_t)(((v >> 10) & 1023) >> 2); *b = (uint8_t)(((v >> 20) & 1023) >> 2);
+        break;
+    }
+    case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
+    case VK_FORMAT_A2R10G10B10_SNORM_PACK32: {
+        uint32_t v; memcpy(&v, p, 4);
+        *b = (uint8_t)((v & 1023) >> 2); *g = (uint8_t)(((v >> 10) & 1023) >> 2); *r = (uint8_t)(((v >> 20) & 1023) >> 2);
+        break;
+    }
+    case VK_FORMAT_R8G8B8A8_UNORM:
+    case VK_FORMAT_R8G8B8A8_SRGB: *r = p[0]; *g = p[1]; *b = p[2]; break;
+    case VK_FORMAT_B8G8R8A8_UNORM:
+    case VK_FORMAT_B8G8R8A8_SRGB: *r = p[2]; *g = p[1]; *b = p[0]; break;
+    default: *r = p[2]; *g = p[1]; *b = p[0]; break;
+    }
+}
+
+static void swcap_write_thumb(const uint8_t *px, uint32_t w, uint32_t h, VkFormat fmt, uint64_t fno) {
+    enum { TW = 480, TH = 270 };
+    static uint8_t thumb[TW * TH * 3];
+    for (int ty = 0; ty < TH; ty++) {
+        uint32_t y0 = (uint32_t)((uint64_t)ty * h / TH), y1 = (uint32_t)((uint64_t)(ty + 1) * h / TH);
+        if (y1 <= y0) y1 = y0 + 1;
+        for (int tx = 0; tx < TW; tx++) {
+            uint32_t x0 = (uint32_t)((uint64_t)tx * w / TW), x1 = (uint32_t)((uint64_t)(tx + 1) * w / TW);
+            if (x1 <= x0) x1 = x0 + 1;
+            int best = -1; uint8_t br = 0, bg = 0, bb = 0;
+            for (uint32_t yy = y0; yy < y1; yy++) {
+                const uint8_t *row = px + (size_t)yy * w * 4;
+                for (uint32_t xx = x0; xx < x1; xx++) {
+                    uint8_t r, g, b;
+                    swcap_px(row + (size_t)xx * 4, fmt, &r, &g, &b);
+                    int m = r > g ? r : g; if (b > m) m = b;
+                    if (m > best && m > 0) { best = m; br = r; bg = g; bb = b; }
+                }
+            }
+            if (best < 0) { br = bg = bb = 0; }
+            uint8_t *q = thumb + ((size_t)ty * TW + tx) * 3;
+            q[0] = br; q[1] = bg; q[2] = bb;
+        }
+    }
+    fwrite(&fno, sizeof fno, 1, g_swcap_fp);
+    fwrite(thumb, 1, sizeof thumb, g_swcap_fp);
+    fflush(g_swcap_fp);
+    g_swcap_n++;
+    if ((g_swcap_n % 30) == 1) LOG("[vk] swcap #%d frame=%llu\n", g_swcap_n, (unsigned long long)fno);
+    if (g_swcap_n >= g_swcap_limit) {
+        fclose(g_swcap_fp); g_swcap_fp = NULL;
+        LOG("[vk] swcap done n=%d last_frame=%llu\n", g_swcap_n, (unsigned long long)fno);
+    }
+}
+
+// Four-deep ring of host-visible buffers: a frame's window image is copied into the next slot and the CPU reads
+// it only when that slot is reused four frames later, so vk_frame_end never waits on the GPU just for the capture.
+// Every presented frame is recorded at full rate.
+typedef struct SwcapSlot {
+    VkBuffer buf; VmaAllocation mem; uint8_t *ptr; uint64_t seq, frame; uint32_t w, h; VkFormat fmt;
+    uint64_t bytes; int active;
+} SwcapSlot;
+static SwcapSlot g_swcap_slots[4];
+static uint32_t g_swcap_issue;
+
+static void swcap_flush_slot(int k) {
+    SwcapSlot *s = &g_swcap_slots[k];
+    if (!s->active) return;
+    vk_wait_seq(s->seq);
+    vmaInvalidateAllocation(g_vk.vma, s->mem, 0, s->bytes);
+    swcap_write_thumb(s->ptr, s->w, s->h, s->fmt, s->frame);
+    s->active = 0;
+}
+
+static void swcap_schedule(VkCommandBuffer cb, VkImage img, uint32_t w, uint32_t h, VkFormat fmt, uint64_t frame) {
+    if (!swcap_want()) return;
+    int k = (int)(g_swcap_issue % 4);
+    swcap_flush_slot(k);
+    if (!g_swcap_fp) return;
+    SwcapSlot *s = &g_swcap_slots[k];
+    uint64_t bytes = (uint64_t)w * h * 4;
+    if (!s->buf || s->bytes != bytes) {
+        if (s->buf) { if (s->seq) vk_wait_seq(s->seq); vmaDestroyBuffer(g_vk.vma, s->buf, s->mem); s->buf = VK_NULL_HANDLE; }
+        VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = bytes,
+                                 .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+        VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+                                      .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT};
+        VmaAllocationInfo info;
+        VK_CHECK(vmaCreateBuffer(g_vk.vma, &bi, &ai, &s->buf, &s->mem, &info));
+        s->ptr = info.pMappedData; s->bytes = bytes;
+    }
+    s->w = w; s->h = h; s->fmt = fmt; s->frame = frame;
+    image_barrier(cb, img, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    VkBufferImageCopy rg = {.bufferOffset = 0, .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                            .imageExtent = {w, h, 1}};
+    vkCmdCopyImageToBuffer(cb, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s->buf, 1, &rg);
+    image_barrier(cb, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    s->seq = vk_pending_seq(); s->active = 1;
+    g_swcap_issue++;
+}
+
 // End rendering into the window image and present it. shot_path: also save the window image as PNG.
 void vk_frame_end(const char *shot_path) {
     if (!cur_frame.ok) return;
@@ -2174,7 +2308,8 @@ void vk_frame_end(const char *shot_path) {
     VkCommandBuffer cb = vk_cmd();
     vk_end_rendering(cb);
     VkSpan shot = {0};
-    if (shot_path) save_window_image(cb, &shot);
+    bool swcap = shot_path && !strcmp(shot_path, "@swcap");
+    if (shot_path && !swcap) save_window_image(cb, &shot);
     uint32_t img = cur_frame.image;
 #if defined(__ANDROID__) || defined(__OHOS__)
     if (prerot && img < prerot_n) {
@@ -2193,10 +2328,14 @@ void vk_frame_end(const char *shot_path) {
         extern void vk_present_rotate(VkCommandBuffer cb, VkImageView src, int mode);
         vk_present_rotate(cb, g_vk.sc_views[img], prerot_mode);
         vk_end_rendering(cb);
+        if (swcap) swcap_schedule(cb, prerot_img[img], prerot_ext.width, prerot_ext.height, g_vk.sc_format, renderer_present_count() + 1);
         image_barrier(cb, prerot_img[img], VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
     } else
 #endif
-    image_barrier(cb, g_vk.sc_images[img], VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+    {
+        if (swcap) swcap_schedule(cb, g_vk.sc_images[img], g_vk.sc_extent.width, g_vk.sc_extent.height, g_vk.sc_format, renderer_present_count() + 1);
+        image_barrier(cb, g_vk.sc_images[img], VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+    }
     if (!done_sem[img]) done_sem[img] = binary_semaphore();
     uint64_t seq = vk_pending_seq();
 #if defined(__ANDROID__) || defined(__OHOS__)
@@ -2249,7 +2388,7 @@ void vk_frame_end(const char *shot_path) {
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) recreate_swapchain();
 #endif
     cur_frame.ok = false;
-    if (shot_path) {
+    if (shot_path && !swcap) {
         vk_wait_seq(seq);
         uint32_t w = g_vk.sc_extent.width, h = g_vk.sc_extent.height;
         vk_readback_ready((uint64_t)w * h * 4);
@@ -3509,7 +3648,7 @@ bool vk_mln_present_image(VkImage img, VkImageView view, int old_layout, int src
     extern void vk_present_image_copy(VkCommandBuffer cb, VkImageView src);
     // b122: plain SDR copy into the window image; the HDR conversion (compose pass) is done once by vk_frame_end.
     vk_present_image_copy(cb, view);
-    vk_frame_end(NULL);
+    vk_frame_end(swcap_want() ? "@swcap" : NULL);
     // MLN presents skip vk_present_now: count the frame here so renderer_present_count() (boot status on the loading
     // overlay, framepace, input, overlay FPS) advances just like a legacy present.
     __atomic_add_fetch(&total_frames, 1, __ATOMIC_RELAXED);
