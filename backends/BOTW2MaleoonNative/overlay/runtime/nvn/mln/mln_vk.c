@@ -81,7 +81,7 @@ static uint64_t pf_bind_ns, pf_state_ns;
 static uint64_t pf_desc_resolve_ns, pf_desc_alloc_ns, pf_desc_upd_ns, pf_desc_bind_ns;
 static uint64_t pf_begin_ns, pf_end_ns, pf_presentvulkan_ns, pf_texget_ns, pf_smp_ns, pf_span_ns;
 static uint64_t pf_uniform_ns, pf_clear_ns, pf_barrier_ns, pf_sync_ns, pf_submitframe_ns;
-static uint64_t pf_brflush_ns, pf_brtexget_ns, pf_brload_ns, pf_brbeginapi_ns;
+static uint64_t pf_brflush_ns, pf_brtexget_ns, pf_brload_ns, pf_brbeginapi_ns, pf_br_active_ns, pf_br_slice_ns;
 static uint32_t pf_draws, pf_descsets, pf_descalloc, pf_descupd, pf_descwrites, pf_spannew, pf_spanhit;
 static uint32_t pf_descsig_total, pf_descsig_dup, pf_sync_calls, pf_barrier_calls, pf_desc_cache_hit;
 static uint32_t pf_dyn_ntex, pf_dyn_q, pf_dyn_h, pf_dyn_calls;
@@ -91,6 +91,42 @@ static uint64_t pf_rp_last[8];
 static uint64_t pf_wall_acc_ns, pf_wall_last_ns, pf_last_presents;
 static uint32_t pf_print_n;
 static int g_bar_pending, pf_barskip;  // b281: adjacent MLN barriers collapse to one (no GPU work between them)
+static int g_guest_bar_pending, g_bar_inpass_skip;  // b299: guest barriers deferred to the next real GPU op
+
+static inline void barrier_flush(void) {
+    if (!g_guest_bar_pending) return;
+    int pfo = pf_on();
+    uint64_t t = pfo ? pf_now() : 0;
+    vk_full_barrier(vk_cmd());
+    if (pfo) { pf_barrier_ns += pf_now() - t; pf_barrier_calls++; }
+    g_guest_bar_pending = 0;
+    g_bar_pending = 1;
+}
+
+// b298: per-pass draw state cache.  The lowered command stream repeats the same pipeline / viewport / scissor / blend /
+// depth-bias / vertex-stream / index-buffer state across consecutive draws; skip the redundant Vulkan set commands.
+// Descriptor sets are cached per set index as well.  Reset at every pass boundary (and before each lowered command
+// buffer) so layout changes or pass transitions can never reuse stale bindings.
+typedef struct MlnDrawStateCache {
+    int valid;
+    VkPipeline pipe;
+    int vp_v, sc_v, bc_v, bias_v, bias_on;
+    VkViewport vp;
+    VkRect2D sc;
+    float bc[4];
+    float bias_c, bias_s, bias_l;
+    VkBuffer vb[MLN_MAX_VERTEX_STREAMS];
+    VkDeviceSize vbo[MLN_MAX_VERTEX_STREAMS];
+    VkBuffer ib;
+    VkDeviceSize ibo;
+    VkIndexType ibt;
+    VkPipelineLayout dslayout;
+    VkDescriptorSet ds[4];
+    int ds_v[4];
+} MlnDrawStateCache;
+static MlnDrawStateCache g_dsc;
+static uint32_t g_dsc_skips[8];  // pipe, state, vb, ib, desc, bias, 0, 0
+static inline void draw_state_reset(void) { memset(&g_dsc, 0, sizeof g_dsc); g_dsc.valid = 1; }
 
 static inline uint64_t pf_mix64(uint64_t h, uint64_t v) { h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2); return h; }
 static uint64_t pf_sig_hash_writes(const VkWriteDescriptorSet *wr, uint32_t nw) {
@@ -1755,6 +1791,12 @@ static VkImage g_fb_src[MLN_FB_MAX];
 static VkImageView g_fb_view[MLN_FB_MAX];
 static int g_rtfb_on = -1;
 static uint32_t g_rtfb_logs, g_rtfb_copies;
+// b291: per-pass snapshot cache (LARECOMP_MLN_RTFB_REUSE=0 restores the per-draw refresh of b290)
+static int g_rtfb_reuse = -1;
+static VkImage g_fb_pass_src[MLN_FB_MAX];
+static VkImageView g_fb_pass_view[MLN_FB_MAX];
+static uint32_t g_fb_pass_n;
+static uint64_t g_rtfb_calls, g_rtfb_hits;
 static int vk_pass_rebegin(int counted) {
     for (uint32_t i = 0; i < g_rb_nc && i < MLN_MAX_COLOR_ATTACH; i++) g_rb_ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
     if (g_rb_has_d) g_rb_da.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
@@ -1847,6 +1889,30 @@ static int vk_feedback_prepare(const MlnLowerState *st, uint32_t fk8) {
             cidx[n] = fi; cbind[n] = tb; cimg[n] = vt->img; n++;
         }
     if (!n) return 1;
+    g_rtfb_calls++;
+    if (g_rtfb_reuse < 0) {
+        const char *re = getenv("LARECOMP_MLN_RTFB_REUSE");
+        g_rtfb_reuse = !(re && (re[0] == '0' || re[0] == 'd' || re[0] == 'D'));
+    }
+    if (g_rtfb_reuse) {
+        int all = 1;
+        for (int k = 0; k < n; k++) {
+            int found = 0;
+            for (uint32_t j = 0; j < g_fb_pass_n; j++)
+                if (g_fb_pass_src[j] == cimg[k]) { found = 1; break; }
+            if (!found) { all = 0; break; }
+        }
+        if (all) {
+            uint32_t m = 0;
+            for (int k = 0; k < n && m < MLN_FB_MAX; k++)
+                for (uint32_t j = 0; j < g_fb_pass_n; j++)
+                    if (g_fb_pass_src[j] == cimg[k]) {
+                        g_fb_src[m] = cimg[k]; g_fb_view[m] = g_fb_pass_view[j]; m++; break;
+                    }
+            g_fb_n = m; g_rtfb_hits++;
+            return 1;
+        }
+    }
     VkCommandBuffer cb = vk_cmd();
     vk_end_rendering(cb);
     g_rb_valid = 0;
@@ -1858,7 +1924,7 @@ static int vk_feedback_prepare(const MlnLowerState *st, uint32_t fk8) {
         MlnVkTex *vt = &g_tex[cidx[k]];
         int fresh = 0;
         if (vt->fb_img && (vt->fb_w != vt->w || vt->fb_h != vt->h || vt->fb_fmt != vt->fmt)) {
-            if (vt->fb_view) vkDestroyImageView(g_vk.dev, vt->fb_view, NULL);
+            if (vt->fb_view) { vk_view_gen++; vkDestroyImageView(g_vk.dev, vt->fb_view, NULL); }
             vt->fb_view = VK_NULL_HANDLE; vt->fb_sig = 0;
             vmaDestroyImage(g_vk.vma, vt->fb_img, vt->fb_alloc);
             vt->fb_img = VK_NULL_HANDLE; vt->fb_alloc = NULL;
@@ -1891,7 +1957,7 @@ static int vk_feedback_prepare(const MlnLowerState *st, uint32_t fk8) {
         uint32_t sig = 0;
         VkComponentMapping sm = mln_bind_swz_map(cbind[k], &sig);
         if (!vt->fb_view || vt->fb_sig != sig) {
-            if (vt->fb_view) vkDestroyImageView(g_vk.dev, vt->fb_view, NULL);
+            if (vt->fb_view) { vk_view_gen++; vkDestroyImageView(g_vk.dev, vt->fb_view, NULL); }
             VkImageViewCreateInfo vci;
             memset(&vci, 0, sizeof vci);
             vci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
@@ -1932,6 +1998,17 @@ static int vk_feedback_prepare(const MlnLowerState *st, uint32_t fk8) {
                     VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
                         VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
     g_rtfb_copies += g_fb_n;
+    if (g_rtfb_reuse) {
+        for (uint32_t m = 0; m < g_fb_n; m++) {
+            int found = 0;
+            for (uint32_t j = 0; j < g_fb_pass_n; j++)
+                if (g_fb_pass_src[j] == g_fb_src[m]) { g_fb_pass_view[j] = g_fb_view[m]; found = 1; break; }
+            if (!found && g_fb_pass_n < MLN_FB_MAX) {
+                g_fb_pass_src[g_fb_pass_n] = g_fb_src[m]; g_fb_pass_view[g_fb_pass_n] = g_fb_view[m];
+                g_fb_pass_n++;
+            }
+        }
+    }
     if (g_rtfb_logs < 8) {
         g_rtfb_logs++;
         LOG("[mln] rtfb#%u fk=%08x n=%u", g_rtfb_logs, fk8, g_fb_n);
@@ -2036,6 +2113,15 @@ static VkCompareOp nvn_compare_fn(uint8_t f) {
 typedef struct MlnVkSmp { MlnSampler k; VkSampler s; } MlnVkSmp;
 static MlnVkSmp *g_smps;
 static uint32_t g_nsmp, g_csmp;
+// b292: sampler lookup hash (was a linear memcmp over every sampler on every texture binding of every draw; ~2.4ms/frame)
+#define SMP_HT_SZ 4096
+static int32_t g_smp_ht[SMP_HT_SZ];  // stored index + 1
+static uint32_t smp_key_hash(const MlnSampler *k) {
+    const uint8_t *b = (const uint8_t *)k;
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < sizeof(*k); i++) { h ^= b[i]; h *= 16777619u; }
+    return h;
+}
 static VkSampler g_smp_default;
 
 static VkSampler vk_sampler_default(void) {
@@ -2054,8 +2140,12 @@ static VkSampler vk_smp_for_inner(const MlnSampler *src) {
     if (!src) return vk_sampler_default();
     MlnSampler key = *src;
     key.finalized = true;
-    for (uint32_t i = 0; i < g_nsmp; i++)
-        if (memcmp(&g_smps[i].k, &key, sizeof key) == 0) return g_smps[i].s;
+    uint32_t hsi = smp_key_hash(&key) & (SMP_HT_SZ - 1);
+    while (g_smp_ht[hsi]) {
+        uint32_t ei = (uint32_t)g_smp_ht[hsi] - 1;
+        if (ei < g_nsmp && memcmp(&g_smps[ei].k, &key, sizeof key) == 0) return g_smps[ei].s;
+        hsi = (hsi + 1) & (SMP_HT_SZ - 1);
+    }
     VkSamplerCreateInfo si;
     memset(&si, 0, sizeof si);
     si.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
@@ -2107,7 +2197,9 @@ static VkSampler vk_smp_for_inner(const MlnSampler *src) {
         if (!n) return s;
         g_smps = n; g_csmp = cap;
     }
-    g_smps[g_nsmp].k = key; g_smps[g_nsmp].s = s; g_nsmp++;
+    g_smps[g_nsmp].k = key; g_smps[g_nsmp].s = s;
+    if (g_nsmp < SMP_HT_SZ - 1) g_smp_ht[hsi] = (int32_t)g_nsmp + 1;
+    g_nsmp++;
     return s;
 }
 static VkSampler vk_smp_for(const MlnSampler *src) {
@@ -2509,15 +2601,22 @@ static void mln_wb_queue_scope(VkCommandBuffer cb) {
 static void vk_begin_render_inner(void *u, const MlnRenderTargets *rt, uint32_t scope_id) {
     (void)u; (void)scope_id;
     int pfo = pf_on();
-    g_bar_pending = 0;
+    g_fb_pass_n = 0;  // b291: new render scope, snapshot cache starts empty
     g_hook_begin++;
     if (!vk_on() || !have_device() || !rt) { MISS(MS_BR_CTX); return; }
+    draw_state_reset();
     if (vk_rendering_active()) {
+        uint64_t _ta = pfo ? pf_now() : 0;
         VkCommandBuffer cb0 = vk_cmd();
         vk_end_rendering(cb0);
         g_rb_valid = 0;
         vk_full_barrier(cb0);
+        g_guest_bar_pending = 0;  // covered by the pass-end full barrier (before it, an in-pass barrier is expensive)
         mln_wb_queue_scope(cb0);  // b199: pass closed without end_render hook -> still write its targets back
+        if (pfo) pf_br_active_ns += pf_now() - _ta;
+    } else {
+        barrier_flush();
+        g_bar_pending = 0;
     }
     mln_wb_scope_reset();
     pdfsel_init();           // b274: pass-content selection for the pass dump
@@ -2613,7 +2712,9 @@ static void vk_begin_render_inner(void *u, const MlnRenderTargets *rt, uint32_t 
         if (vlv || vly || wfmt != t->fmt || t->layers > 1 || t->levels > 1 || t->is3d) {
             // b223 (review3): strict - a failed slice view leaves this slot unused (fmts UNDEFINED) instead of silently
             // rendering the parent view (level 0 / layer 0) into this view's extent.
+            uint64_t _tsv = pfo ? pf_now() : 0;
             att_view = vk_tex_slice_view_ex(t, vlv, vly, wfmt, 0);
+            if (pfo) pf_br_slice_ns += pf_now() - _tsv;
             fmts[i] = att_view ? wfmt : VK_FORMAT_UNDEFINED;
         }
         // b220 (review2-B): the extent of the view drawn through = level elv of the image: max(1, base >> lv).  The
@@ -2910,6 +3011,7 @@ static void vk_clear_color(void *u, uint32_t index, const float color[4], uint32
     if (!r.rect.extent.width || !r.rect.extent.height) return;
     if (r.rect.offset.x || r.rect.offset.y || r.rect.extent.width != g_ra_w || r.rect.extent.height != g_ra_h) g_clr_sub++;
     ring_push(2, index, (uint32_t)(color ? (uint32_t)(color[0] * 255.0f) : 0), 0, 0);
+    barrier_flush();
     g_bar_pending = 0;
     vkCmdClearAttachments(vk_cmd(), 1, &a, 1, &r);
     if (pfo) pf_clear_ns += pf_now() - pft;
@@ -2940,6 +3042,7 @@ static void vk_clear_depth_stencil(void *u, uint32_t depth_enable, float depth, 
     if (!r.rect.extent.width || !r.rect.extent.height) return;
     if (r.rect.offset.x || r.rect.offset.y || r.rect.extent.width != g_ra_w || r.rect.extent.height != g_ra_h) g_clr_sub++;
     ring_push(3, depth_enable, (uint32_t)(depth * 1000.0f), stencil_value, 0);
+    barrier_flush();
     g_bar_pending = 0;
     vkCmdClearAttachments(vk_cmd(), 1, &a, 1, &r);
     if (pfo) pf_clear_ns += pf_now() - pft;
@@ -2959,7 +3062,6 @@ static void vk_clear_texture(void *u, MlnTexture *t, const MlnTextureView *v, bo
         if ((v->setmask & 1) && v->level_min >= 0) clv = (uint32_t)v->level_min;
     }
     g_hook_clear++;
-    g_bar_pending = 0;
     if (!vk_on() || !have_device() || !t) { MISS(MS_CLRTEX); return; }
     MlnVkTex *vt = vk_tex_get(t);
     if (!vt || vf_is_depth(vt->fmt)) { MISS(MS_CLRTEX); return; }
@@ -2978,6 +3080,8 @@ static void vk_clear_texture(void *u, MlnTexture *t, const MlnTextureView *v, bo
         mln_wb_queue_scope(cb);
     }
     mln_wb_scope_reset();
+    barrier_flush();
+    g_bar_pending = 0;
     vk_tex_flush_pending();
     if (clv >= vt->levels) clv = 0;
     if (cly >= vt->layers) cly = 0;
@@ -3240,6 +3344,30 @@ static void pipe_ht_put(uint32_t idx) {
     g_pipe_ht[s] = idx + 1;
 }
 
+// b297: push descriptor layouts for MLN graphics pipes.  VK_KHR_push_descriptor removes per-draw descriptor pool
+// allocation and vkUpdateDescriptorSets; the driver records the binding directly in the command buffer.
+static int mln_push_on(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("LARECOMP_MLN_PUSH"); v = e && *e && atoi(e) != 0; }
+    return v && g_vk.push_desc;
+}
+static VkDescriptorSetLayout mln_set_layout_push(const VkBindingInfo *b, int n, uint32_t set, VkShaderStageFlags stages) {
+    if (!mln_push_on()) return vk_set_layout(b, n, set, stages);
+    VkDescriptorSetLayoutBinding lb[96];
+    uint32_t k = 0;
+    for (int i = 0; i < n && k < 96; i++)
+        if (b[i].set == set) {
+            VkShaderStageFlags sf = b[i].type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT ? VK_SHADER_STAGE_FRAGMENT_BIT : stages;
+            lb[k++] = (VkDescriptorSetLayoutBinding){b[i].binding, b[i].type, 1, sf, NULL};
+        }
+    VkDescriptorSetLayoutCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                                          .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR,
+                                          .bindingCount = k, .pBindings = lb};
+    VkDescriptorSetLayout l = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateDescriptorSetLayout(g_vk.dev, &ci, NULL, &l));
+    return l;
+}
+
 static VkPipelineLayout vk_pipe_layout(const MlnShaderPair *pr, VkDescriptorSetLayout out[4]) {
     VkDescriptorSetLayout sets[4];
     memset(sets, 0, sizeof sets);
@@ -3260,13 +3388,13 @@ static VkPipelineLayout vk_pipe_layout(const MlnShaderPair *pr, VkDescriptorSetL
                     bi[n].set = (uint32_t)s; bi[n].binding = pr->fs_binds[i].binding; bi[n].type = (VkDescriptorType)pr->fs_binds[i].type; n++;
                 }
             }
-        if (n) { sets[s] = vk_set_layout(bi, n, (uint32_t)s, stages); if (sets[s]) last = s; }
+        if (n) { sets[s] = mln_set_layout_push(bi, n, (uint32_t)s, stages); if (sets[s]) last = s; }
     }
     int nsets = last + 1;
     // b58: gaps must be EMPTY layouts, never VK_NULL_HANDLE.  Pairs with 0 VS binds and 2 FS binds (set 1 only) left
     // pSetLayouts[0] == NULL -> the driver crashed reading address 0 inside vkCreatePipelineLayout.
     for (int s = 0; s < nsets; s++)
-        if (!sets[s]) sets[s] = vk_set_layout(NULL, 0, (uint32_t)s, stages);
+        if (!sets[s]) sets[s] = mln_set_layout_push(NULL, 0, (uint32_t)s, stages);
     VkPipelineLayoutCreateInfo pli;
     memset(&pli, 0, sizeof pli);
     pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
@@ -3612,29 +3740,73 @@ static void gmem_prepare(const MlnLowerState *st, const MlnShaderPair *sp) {
     g_gmem_kb += (uint32_t)(total >> 10);
 }
 
+// b292: same-submission descriptor set dedupe.  Descriptor pools are reset on submit (vk_pending_seq advances at
+// submit), so entries are valid only within one recording epoch; a hit skips both vkAllocateDescriptorSets and
+// vkUpdateDescriptorSets and binds the identical set recorded earlier in this submission.
+#define DESC_CACHE_SZ 8192
+typedef struct { uint64_t h; VkDescriptorSet ds; } MlnDescCacheEnt;
+static MlnDescCacheEnt g_dc[DESC_CACHE_SZ];
+static uint64_t g_dc_seq;
+static uint32_t g_dc_hits, g_dc_miss;
+static uint32_t g_dp_hits, g_dp_allocs;
+static uint64_t g_drain_waits, g_drain_skips;
+static uint64_t dc_mix(uint64_t h, uint64_t v) { h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2); return h; }
+static void desc_writes_hash2(const VkWriteDescriptorSet *wr, int nw, VkDescriptorSetLayout layout,
+                              uint64_t *out1, uint64_t *out2) {
+    uint64_t h1 = 1469598103934665603ull, h2 = 0xcbf29ce484222325ull;
+    #define DWH(v) do { uint64_t _v = (uint64_t)(v); h1 = dc_mix(h1, _v); h2 = dc_mix(h2, _v * 0xbf58476d1ce4e5b9ull + 0x94d049bb133111ebull); } while (0)
+    DWH((uint64_t)(uintptr_t)layout);
+    DWH((uint64_t)nw);
+    for (int i = 0; i < nw; i++) {
+        DWH(((uint64_t)wr[i].dstBinding << 32) ^ (uint64_t)(uint32_t)wr[i].descriptorType);
+        DWH(wr[i].descriptorCount);
+        if (wr[i].pBufferInfo) {
+            DWH((uint64_t)(uintptr_t)wr[i].pBufferInfo->buffer);
+            DWH(wr[i].pBufferInfo->offset);
+            DWH(wr[i].pBufferInfo->range);
+        } else if (wr[i].pImageInfo) {
+            DWH((uint64_t)(uintptr_t)wr[i].pImageInfo->sampler);
+            DWH((uint64_t)(uintptr_t)wr[i].pImageInfo->imageView);
+            DWH(wr[i].pImageInfo->imageLayout);
+        }
+    }
+    #undef DWH
+    *out1 = h1 ? h1 : 1;
+    *out2 = h2 ? h2 : 1;
+}
+static void desc_cache_sync(void) {
+    uint64_t sq = vk_pending_seq();
+    if (sq != g_dc_seq) { memset(g_dc, 0, sizeof g_dc); g_dc_seq = sq; g_dc_hits = g_dc_miss = 0; }
+}
+static VkDescriptorSet desc_cache_find(uint64_t h) {
+    uint32_t si = (uint32_t)(h ^ (h >> 32)) & (DESC_CACHE_SZ - 1);
+    for (int k = 0; k < 32; k++) {
+        if (!g_dc[si].h) return VK_NULL_HANDLE;
+        if (g_dc[si].h == h) return g_dc[si].ds;
+        si = (si + 1) & (DESC_CACHE_SZ - 1);
+    }
+    return VK_NULL_HANDLE;
+}
+static void desc_cache_add(uint64_t h, VkDescriptorSet ds) {
+    uint32_t si = (uint32_t)(h ^ (h >> 32)) & (DESC_CACHE_SZ - 1);
+    for (int k = 0; k < 32; k++) {
+        if (!g_dc[si].h) { g_dc[si].h = h; g_dc[si].ds = ds; return; }
+        si = (si + 1) & (DESC_CACHE_SZ - 1);
+    }
+}
+
 static void vk_desc_bind_inner(VkCommandBuffer cb, const MlnVkPipe *p, const MlnShaderPair *sp, const MlnLowerState *st) {
     int pfo = pf_on();
     uint32_t max_ubo = g_vk.props.limits.maxUniformBufferRange ? g_vk.props.limits.maxUniformBufferRange : 65536;
     uint32_t max_ssbo = g_vk.props.limits.maxStorageBufferRange ? g_vk.props.limits.maxStorageBufferRange : 134217728;
     for (int s = 0; s < 4; s++) {
         if (!p->sets[s]) continue;
-        MlnShaderBind bl[MLN_SHADER_MAX_BINDS * 2]; int n = 0; uint8_t fs[MLN_SHADER_MAX_BINDS * 2];
-        for (int stg = 0; stg < 2; stg++) {
-            const MlnShaderBind *sb = stg ? sp->fs_binds : sp->vs_binds;
-            int nb = stg ? sp->fs_nbinds : sp->vs_nbinds;
-            for (int i = 0; i < nb && n < MLN_SHADER_MAX_BINDS * 2; i++) {
-                if ((int)sb[i].set != s) continue;
-                int dup = 0;
-                for (int j = 0; j < n; j++) if (bl[j].binding == sb[i].binding) dup = 1;
-                if (!dup) { bl[n] = sb[i]; fs[n] = (uint8_t)stg; n++; }
-            }
-        }
-        if (!n) continue;
+        if (!sp->desc_cnt[s]) continue;
+        int n = sp->desc_cnt[s];
+        const MlnShaderBind *bl = &sp->desc_b[sp->desc_off[s]];
+        const uint8_t *fs = &sp->desc_stg[sp->desc_off[s]];
         VDBG("desc set=%d nb=%d layout=%p\n", s, n, (void *)p->sets[s]);
-        uint64_t pfa0 = pfo ? pf_now() : 0;
-        VkDescriptorSet ds = vk_alloc_set(p->sets[s]);
-        if (pfo) { pf_desc_alloc_ns += pf_now() - pfa0; pf_descalloc++; pf_descsets++; }
-        if (!ds) { MISS(MS_DESC_ALLOC); continue; }
+        VkDescriptorSet ds = VK_NULL_HANDLE;
         VkDescriptorBufferInfo binfo[MLN_SHADER_MAX_BINDS * 2];
         VkDescriptorImageInfo iinfo[MLN_SHADER_MAX_BINDS * 2];
         VkWriteDescriptorSet wr[MLN_SHADER_MAX_BINDS * 2];
@@ -3856,13 +4028,67 @@ static void vk_desc_bind_inner(VkCommandBuffer cb, const MlnVkPipe *p, const Mln
             }
             pf_descsig_total++; if (found) pf_descsig_dup++;
         }
-        uint64_t pfu0 = pfo ? pf_now() : 0;
-        vkUpdateDescriptorSets(g_vk.dev, nw, wr, 0, NULL);
-        if (pfo) { pf_desc_upd_ns += pf_now() - pfu0; pf_descupd++; pf_descwrites += nw; }
+        // b297: push descriptors record directly into the command buffer; no pool allocation / vkUpdateDescriptorSets.
+        // (measured slower than pool sets on Maleoon 935: driver validates/copies each push -> opt-in only)
+        if (mln_push_on()) {
+            for (int wi = 0; wi < nw; wi++) wr[wi].dstSet = VK_NULL_HANDLE;
+            uint64_t pfp0 = pfo ? pf_now() : 0;
+            vkCmdPushDescriptorSetKHR(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p->layout, (uint32_t)s, (uint32_t)nw, wr);
+            if (pfo) pf_desc_bind_ns += pf_now() - pfp0;
+            continue;
+        }
+        // b292: same-submission descriptor set dedupe: identical descriptor contents reuse the set already allocated
+        // and updated in this submission (pool lifetime = this submission, so no in-flight hazard across frames).
+        desc_cache_sync();
+        uint64_t dch = 0, dch2 = 0;
+        desc_writes_hash2(wr, nw, p->sets[s], &dch, &dch2);
+        VkDescriptorSet cds = desc_cache_find(dch);
+        if (cds) {
+            ds = cds;
+            g_dc_hits++;
+        } else {
+            static int dp_on = -1;
+            if (dp_on < 0) { const char *e = getenv("LARECOMP_MLN_DP"); dp_on = e && *e && atoi(e) != 0; }
+            int from_dp = 0, dp_alloc = 0;
+            if (dp_on && vk_ds_persist_available()) {
+                // b295: cross-submission descriptor cache (same persistent pools the legacy path uses).  Per-submission
+                // transient arenas give a stable frame the same spans every arena cycle, so the descriptor content
+                // hashes equal and the set from the previous cycle can be bound as-is.
+                VkDescriptorSet pds = vk_ds_persist_lookup(p->sets[s], dch, dch2);
+                if (pds) { ds = pds; from_dp = 1; g_dp_hits++; }
+                else if (vk_ds_persist_admit(p->sets[s], dch, dch2)) {
+                    pds = vk_ds_persist_alloc(p->sets[s]);
+                    if (pds) { ds = pds; dp_alloc = 1; g_dp_allocs++; }
+                }
+            }
+            if (!ds) {
+                uint64_t pfa0 = pfo ? pf_now() : 0;
+                ds = vk_alloc_set(p->sets[s]);
+                if (pfo) { pf_desc_alloc_ns += pf_now() - pfa0; pf_descalloc++; pf_descsets++; }
+            }
+            if (!ds) { MISS(MS_DESC_ALLOC); continue; }
+            if (!from_dp) {
+                for (int wi = 0; wi < nw; wi++) wr[wi].dstSet = ds;
+                uint64_t pfu0 = pfo ? pf_now() : 0;
+                vkUpdateDescriptorSets(g_vk.dev, nw, wr, 0, NULL);
+                if (pfo) { pf_desc_upd_ns += pf_now() - pfu0; pf_descupd++; pf_descwrites += nw; }
+                if (dp_alloc) vk_ds_persist_store(p->sets[s], dch, dch2, ds);
+                g_dc_miss++;
+            }
+            desc_cache_add(dch, ds);
+        }
         uint32_t offs[1] = {0};
-        uint64_t pfb0 = pfo ? pf_now() : 0;
-        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p->layout, (uint32_t)s, 1, &ds, 0, offs);
-        if (pfo) pf_desc_bind_ns += pf_now() - pfb0;
+        if (g_dsc.valid && g_dsc.dslayout == p->layout && g_dsc.ds_v[s] && g_dsc.ds[s] == ds) {
+            g_dsc_skips[4]++;
+        } else {
+            uint64_t pfb0 = pfo ? pf_now() : 0;
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p->layout, (uint32_t)s, 1, &ds, 0, offs);
+            if (pfo) pf_desc_bind_ns += pf_now() - pfb0;
+        }
+        if (g_dsc.valid) {
+            if (g_dsc.dslayout != p->layout) { memset(g_dsc.ds_v, 0, sizeof g_dsc.ds_v); g_dsc.dslayout = p->layout; }
+            g_dsc.ds[s] = ds; g_dsc.ds_v[s] = 1;
+        }
     }
 }
 static void vk_desc_bind(VkCommandBuffer cb, const MlnVkPipe *p, const MlnShaderPair *sp, const MlnLowerState *st) {
@@ -4266,7 +4492,6 @@ static uint32_t g_pd_attdraws;   // b218: draws re-piped by passdbg attctl (cumu
 static void vk_draw_inner(void *u, const MlnLowerDraw *d, const MlnLowerState *st) {
     (void)u;
     g_hook_draw++;
-    g_bar_pending = 0;
     int pfo = pf_on();
     if (pfo) pf_draws++;
     uint64_t pfht = pfo ? pf_now() : 0;
@@ -4276,6 +4501,7 @@ static void vk_draw_inner(void *u, const MlnLowerDraw *d, const MlnLowerState *s
     if (pfo) pf_head_ns += pf_now() - pfht;
     if (!vk_on() || !have_device() || !d || !d->key || !st || !st->program) { MISS(MS_DRAW_CTX); return; }
     if (!vk_rendering_active()) { MISS(MS_DRAW_NOREND); return; }
+    g_bar_pending = 0;  // pending guest barriers were flushed before the pass began; none belong inside it
     g_fb_n = 0;  // b289: feedback snapshots are per draw (vk_feedback_prepare fills them late)
     uint64_t pft = pfo ? pf_now() : 0;
     {   // b215: a sampled texture that was never uploaded yet would be uploaded only after this pass -> sample zeros.
@@ -4576,7 +4802,8 @@ static void vk_draw_inner(void *u, const MlnLowerDraw *d, const MlnLowerState *s
     VkCommandBuffer cb = vk_cmd();
     if (pfo) pf_mid2_ns += pf_now() - pfm2;
     pft = pfo ? pf_now() : 0;
-    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p->pipe);
+    if (g_dsc.valid && g_dsc.pipe == p->pipe) g_dsc_skips[0]++;
+    else { vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p->pipe); if (g_dsc.valid) g_dsc.pipe = p->pipe; }
     {   // b199: NVN polygon offset -> Vulkan depth bias (legacy exec.c: on = poly[3] & 4, vkCmdSetDepthBias(f[1], f[2],
         // f[0]); D16 targets kept as D32/D24 get the constant bias x256 like legacy)
         static int nobias = -1;
@@ -4592,8 +4819,13 @@ static void vk_draw_inner(void *u, const MlnLowerDraw *d, const MlnLowerState *s
         int wide = on && vk_depth16_wide(k->depth_format, g_ra_dsf);
         float cf = on ? st->offset_units : 0.0f, sf = on ? st->offset_scale : 0.0f, cl = on ? st->offset_clamp : 0.0f;
         if (wide) cf *= d16k;
-        vkCmdSetDepthBias(cb, cf, cl, sf);
-        if (g_vk.eds2) vkCmdSetDepthBiasEnable(cb, on ? VK_TRUE : VK_FALSE);
+        if (g_dsc.valid && g_dsc.bias_v && g_dsc.bias_on == on && g_dsc.bias_c == cf && g_dsc.bias_s == sf && g_dsc.bias_l == cl) {
+            g_dsc_skips[5]++;
+        } else {
+            vkCmdSetDepthBias(cb, cf, cl, sf);
+            if (g_vk.eds2) vkCmdSetDepthBiasEnable(cb, on ? VK_TRUE : VK_FALSE);
+            if (g_dsc.valid) { g_dsc.bias_v = 1; g_dsc.bias_on = on; g_dsc.bias_c = cf; g_dsc.bias_s = sf; g_dsc.bias_l = cl; }
+        }
         if (on && (cf != 0.0f || sf != 0.0f || cl != 0.0f) && nbias_log < 6) {
             nbias_log++;
             LOG("[mln] depth bias on: const=%g slope=%g clamp=%g depthFmt=%#x vk=%d wide=%d eds2=%d\n", cf, sf, cl,
@@ -4619,7 +4851,8 @@ static void vk_draw_inner(void *u, const MlnLowerDraw *d, const MlnLowerState *s
     float zf = st->depth_far < 0 ? 0 : (st->depth_far > 1 ? 1 : st->depth_far);
     vp.x = st->vp_x; vp.y = st->vp_y + h; vp.width = w; vp.height = -h;
     vp.minDepth = zn; vp.maxDepth = zf;
-    vkCmdSetViewport(cb, 0, 1, &vp);
+    if (g_dsc.valid && g_dsc.vp_v && memcmp(&g_dsc.vp, &vp, sizeof vp) == 0) g_dsc_skips[1]++;
+    else { vkCmdSetViewport(cb, 0, 1, &vp); if (g_dsc.valid) { g_dsc.vp = vp; g_dsc.vp_v = 1; } }
     VkRect2D sc;
     int32_t sx = st->sc_x, sy = st->sc_y, sw = st->sc_w, sh = st->sc_h;
     if (sx < 0) { sw += sx; sx = 0; }
@@ -4632,9 +4865,12 @@ static void vk_draw_inner(void *u, const MlnLowerDraw *d, const MlnLowerState *s
     if (sh < 0) sh = 0;
     sc.offset.x = sx; sc.offset.y = sy;
     sc.extent.width = (uint32_t)sw; sc.extent.height = (uint32_t)sh;
-    vkCmdSetScissor(cb, 0, 1, &sc);
+    if (g_dsc.valid && g_dsc.sc_v && g_dsc.sc.offset.x == sx && g_dsc.sc.offset.y == sy &&
+        g_dsc.sc.extent.width == (uint32_t)sw && g_dsc.sc.extent.height == (uint32_t)sh) g_dsc_skips[1]++;
+    else { vkCmdSetScissor(cb, 0, 1, &sc); if (g_dsc.valid) { g_dsc.sc = sc; g_dsc.sc_v = 1; } }
     const float *bc = st->blend_const;
-    vkCmdSetBlendConstants(cb, bc);
+    if (g_dsc.valid && g_dsc.bc_v && memcmp(g_dsc.bc, bc, sizeof g_dsc.bc) == 0) g_dsc_skips[1]++;
+    else { vkCmdSetBlendConstants(cb, bc); if (g_dsc.valid) { memcpy(g_dsc.bc, bc, sizeof g_dsc.bc); g_dsc.bc_v = 1; } }
     ring_push(5, d->indexed ? d->index_count : d->vertex_count, d->instance_count, d->pipe_hash, (uint64_t)vs->code_addr);
     if (pfo) pf_state_ns += pf_now() - pft;
     VDBG("draw state set\n");
@@ -4650,7 +4886,8 @@ static void vk_draw_inner(void *u, const MlnLowerDraw *d, const MlnLowerState *s
             uint64_t stride = k->stream_stride[s] ? k->stream_stride[s] : 16;
             bo += (VkDeviceSize)d->base_instance * stride;
         }
-        vkCmdBindVertexBuffers(cb, s, 1, &b, &bo);
+        if (g_dsc.valid && g_dsc.vb[s] == b && g_dsc.vbo[s] == bo) g_dsc_skips[2]++;
+        else { vkCmdBindVertexBuffers(cb, s, 1, &b, &bo); if (g_dsc.valid) { g_dsc.vb[s] = b; g_dsc.vbo[s] = bo; } }
     }
     if (pfo) pf_vb_ns += pf_now() - pft;
     if (d->indexed) {
@@ -4672,7 +4909,8 @@ static void vk_draw_inner(void *u, const MlnLowerDraw *d, const MlnLowerState *s
             const uint8_t *src = (const uint8_t *)(uintptr_t)(d->index_addr + d->first_index);
             uint16_t *o = (uint16_t *)dst.ptr;
             for (uint32_t i = 0; i < n; i++) o[i] = src[i];
-            vkCmdBindIndexBuffer(cb, dst.buf, dst.off, VK_INDEX_TYPE_UINT16);
+            if (g_dsc.valid && g_dsc.ib == dst.buf && g_dsc.ibo == dst.off && g_dsc.ibt == VK_INDEX_TYPE_UINT16) g_dsc_skips[3]++;
+            else { vkCmdBindIndexBuffer(cb, dst.buf, dst.off, VK_INDEX_TYPE_UINT16); if (g_dsc.valid) { g_dsc.ib = dst.buf; g_dsc.ibo = dst.off; g_dsc.ibt = VK_INDEX_TYPE_UINT16; } }
             if (pfo) { pf_ib_ns += pf_now() - pft; pft = pf_now(); }
             if (!mln_nodraw() && !dskip) vkCmdDrawIndexed(cb, n, d->instance_count ? d->instance_count : 1, 0, d->vertex_offset, fbi);
             if (pfo) pf_cmd_ns += pf_now() - pft;
@@ -4680,7 +4918,9 @@ static void vk_draw_inner(void *u, const MlnLowerDraw *d, const MlnLowerState *s
             pft = pfo ? pf_now() : 0;
             VkSpan ib = span_copy(d->index_addr, (uint32_t)need, 256);
             if (!ib.buf) { MISS(MS_DRAW_IB); return; }
-            vkCmdBindIndexBuffer(cb, ib.buf, ib.off, isz == 2 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
+            VkIndexType it = isz == 2 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
+            if (g_dsc.valid && g_dsc.ib == ib.buf && g_dsc.ibo == ib.off && g_dsc.ibt == it) g_dsc_skips[3]++;
+            else { vkCmdBindIndexBuffer(cb, ib.buf, ib.off, it); if (g_dsc.valid) { g_dsc.ib = ib.buf; g_dsc.ibo = ib.off; g_dsc.ibt = it; } }
             if (pfo) { pf_ib_ns += pf_now() - pft; pft = pf_now(); }
             if (!mln_nodraw() && !dskip) vkCmdDrawIndexed(cb, d->index_count, d->instance_count ? d->instance_count : 1, d->first_index, d->vertex_offset, fbi);
             if (pfo) pf_cmd_ns += pf_now() - pft;
@@ -5087,13 +5327,36 @@ static void cswb_drain(void) {
 // Now the wait really waits for the GPU and applies pending compute write-backs first.  LARECOMP_MLN_SYNC_DRAIN=0
 // restores the old instant-wait behaviour.
 void mlnVkSyncDrain(void) {
-    static int on = -1;
-    if (on < 0) { const char *e = getenv("LARECOMP_MLN_SYNC_DRAIN"); on = !(e && *e && strcmp(e, "0") == 0); }
-    if (!on) return;
+    // LARECOMP_MLN_SYNC_DRAIN: "0" = old instant return; "1" = old blocking wait (wait for the last submission
+    // whenever a write-back is pending); default (lazy) = never block here, just apply whatever has already completed.
+    static int mode = -1;
+    if (mode < 0) {
+        const char *e = getenv("LARECOMP_MLN_SYNC_DRAIN");
+        mode = !e || !*e ? 2 : (atoi(e) == 0 ? 0 : 1);
+    }
+    if (mode == 0) return;
     int pfo = pf_on();
     uint64_t t0 = pfo ? pf_now() : 0;
     uint64_t pend = vk_pending_seq();           // submit_seq + 1: the last submission already made is pend - 1
-    if (pend > 1 && vk_completed_seq() < pend - 1) vk_wait_seq(pend - 1);
+    if (mode == 1) {
+        int wb_pending = 0;
+        pthread_mutex_lock(&g_wb_lock);
+        for (int i = 0; i < MLN_WB_SLOTS; i++)
+            if (g_wb_ent[i].busy && g_wb_ent[i].seq < pend) { wb_pending = 1; break; }
+        pthread_mutex_unlock(&g_wb_lock);
+        if (pend > 1 && (g_cswb_npend || wb_pending)) {
+            g_drain_waits++;
+            if (vk_completed_seq() < pend - 1) vk_wait_seq(pend - 1);
+        } else {
+            g_drain_skips++;
+        }
+    } else {
+        // b294: lazy sync.  A plain frame-fence wait serialized the CPU lowering of the next frame behind the GPU
+        // (A/B with SYNC_DRAIN=0: 5.93 -> 9.55 fps).  MLN never writes guest memory except through the queued
+        // compute/texture write-backs, and those are applied below as soon as their submission has completed (and
+        // again before/after every lowering, draw and present).  Blocking here is only kept as the "1" fallback.
+        g_drain_skips++;
+    }
     if (g_cswb_npend) cswb_drain();
     mln_wb_drain(vk_completed_seq());  // b199: GPU->CPU texture write-backs land before the guest reads the heap
     if (pfo) { pf_sync_ns += pf_now() - t0; pf_sync_calls++; }
@@ -5363,6 +5626,7 @@ static VkDescriptorSet cs_desc_bind(const MlnVkCPipe *p, const MlnShaderCompute 
 static void vk_dispatch(void *u, uint64_t program, uint32_t gx, uint32_t gy, uint32_t gz, const MlnLowerState *st) {
     (void)u;
     g_hook_dispatch++;
+    g_guest_bar_pending = 0;  // the dispatch's own full barrier below covers any deferred guest barrier
     g_bar_pending = 0;
     ring_push(6, gx, gy, gz, program);
     nvn_probe_cnt("dispatch");
@@ -5905,6 +6169,7 @@ static void vk_end_render_inner(void *u, uint32_t scope_id) {
         VDBG("end_render end_rendering ok\n");
         vk_full_barrier(cb);  // GENERAL layout everywhere: publish colour/depth writes to sampling / copies
         g_bar_pending = 1;    // b285: a guest barrier right after this exact duplicate has no GPU work between
+        g_guest_bar_pending = 0;  // b299: any deferred guest barrier is subsumed by this full pass barrier
         uint32_t wbn = g_wb_nscope;
         mln_wb_queue_scope(cb);  // b199: copy eligible colour targets out for the CPU (before passdbg dump/present)
         if (wbn) g_bar_pending = 0;  // write-back queued its own barrier + copy
@@ -5912,7 +6177,8 @@ static void vk_end_render_inner(void *u, uint32_t scope_id) {
     } else {
         mln_wb_scope_reset();
     }
-    g_rb_acnt = 0; g_fb_n = 0;
+    g_rb_acnt = 0; g_fb_n = 0; g_fb_pass_n = 0;
+    draw_state_reset();
     if (g_pd_id >= 0) mln_pass_img_dump();  // b94: armed-frame pass image -> passdump/f<frame>/p<id>.png
     if (g_db10n) db10_flush();             // b253: DUMPB10 queued 0x3d textures (pass is closed here, copy is legal)
     db10t_flush();                         // b255: DUMPB10T queued 0x3d render targets
@@ -5980,12 +6246,16 @@ static void vk_barrier(void *u, const MlnOpBarrier *b) {
     (void)u; (void)b;
     g_hook_barrier++;
     if (!vk_on() || !have_device()) return;
+    // b299: inside a render pass, the pass-end full barrier (vk_end_render) covers ordering; a full barrier here
+    // splits the classic render pass / costs ~85us on Maleoon.  Legacy ignores CMD_BARRIER too; color-feedback
+    // dependencies inside a pass are handled by vk_feedback_prepare snapshots.
+    if (vk_rendering_active()) { g_bar_inpass_skip++; return; }
     if (g_bar_pending) { pf_barskip++; return; }  // b281: same barrier again with no GPU work between
-    int pfo = pf_on();
-    uint64_t pft = pfo ? pf_now() : 0;
-    vk_full_barrier(vk_cmd());
-    g_bar_pending = 1;
-    if (pfo) { pf_barrier_ns += pf_now() - pft; pf_barrier_calls++; }
+    static int nobar = -1;
+    if (nobar < 0) { const char *e = getenv("LARECOMP_MLN_NOBARRIER"); nobar = e && *e && atoi(e) != 0; }
+    if (nobar) { pf_barskip++; return; }  // A/B: are the guest's barriers already implied by our pass/dispatch barriers?
+    // b299: defer until the next GPU op / pass boundary (many barriers are followed by no GPU work).
+    g_guest_bar_pending = 1;
 }
 
 static const MlnLowerHooks g_hooks = {
@@ -6007,6 +6277,7 @@ static const MlnLowerHooks g_hooks = {
 uint32_t mlnVkLower(MlnCmdBuffer *cb) {
     int pfo = pf_on();
     uint64_t pfl0 = pfo ? pf_now() : 0, pft;
+    g_guest_bar_pending = 0;
     if (!g_low_init) {
         mlnLowererInit(&g_low, &g_hooks);
         g_low_init = 1;
@@ -6023,6 +6294,7 @@ uint32_t mlnVkLower(MlnCmdBuffer *cb) {
     }
     pft = pfo ? pf_now() : 0;
     g_bar_pending = 0;
+    draw_state_reset();
     vk_tex_refresh_dyn();  // b96: re-upload CPU-rewritten (linear) textures whose guest bytes changed
     if (pfo) { pf_dyn_ns += pf_now() - pft; pft = pf_now(); }
     mln_wb_drain(vk_completed_seq());  // b199: land finished texture write-backs (frees slots too)
@@ -6048,6 +6320,7 @@ void mlnVkSubmitFrame(void) {
     int pfo = pf_on();
     uint64_t pft = pfo ? pf_now() : 0;
     g_bar_pending = 0;
+    g_guest_bar_pending = 0;
     if (g_cswb_npend) cswb_drain();
     mln_wb_drain(vk_completed_seq());
     VDBG("submit_frame active=%d\n", (int)vk_rendering_active());
@@ -6057,6 +6330,7 @@ void mlnVkSubmitFrame(void) {
         vk_end_rendering(cb);
         g_rb_valid = 0;
         vk_full_barrier(cb);
+        g_guest_bar_pending = 0;
         mln_wb_queue_scope(cb);
     } else {
         mln_wb_scope_reset();
@@ -6186,6 +6460,11 @@ void mlnVkPresent(uint64_t guest_tex_handle) {
             (unsigned long)(g_cs_ns_fin / 1000000ull), (unsigned long)(g_cs_ns_drain / 1000000ull), g_cs_inpass);
     if ((g_presents & 15) == 1)
         LOG("[mln] passdbg skipdraws=%u attdraws=%u\n", g_pd_skipdraws, g_pd_attdraws);  // b218: skipfs/attctl fire counter
+    if ((g_presents & 15) == 1)
+        LOG("[mln] rtfb calls=%llu copies=%llu hits=%llu reuse=%d passcache=%u breaks=%u dc_hits=%u dc_miss=%u dp_hits=%u dp_alloc=%u smp=%u drain_wait=%llu drain_skip=%llu\n",
+            (unsigned long long)g_rtfb_calls, (unsigned long long)g_rtfb_copies, (unsigned long long)g_rtfb_hits,
+            g_rtfb_reuse, g_fb_pass_n, g_rb_breaks, g_dc_hits, g_dc_miss, g_dp_hits, g_dp_allocs, g_nsmp,
+            (unsigned long long)g_drain_waits, (unsigned long long)g_drain_skips);
     if ((g_presents & 15) == 1) {
         extern void mlnShimFrozenStats(uint64_t *, uint64_t *, uint64_t *, uint64_t *, uint32_t *, uint32_t *);
         uint64_t fu = 0, fe = 0, fr = 0, fh = 0; uint32_t fn = 0, fc = 0;
@@ -6218,7 +6497,7 @@ void mlnVkPresent(uint64_t guest_tex_handle) {
         pf_wall_last_ns = pfw0;
         if ((g_presents & 15) == 1 && pf_n) {
             double n = (double)pf_n, u = 1e6;
-            LOG("[mln] perf#%u n=%u wall=%.1fms(%.2ffps) lower=%.1f dyn=%.1f[scan=%.1f q=%.1f h=%.1f,c=%.1f nt=%.0f qn=%.0f hn=%.0f] wb=%.1f lsub=%.1f | draw=%.1f preup=%.1f pair=%.1f pipe=%.1f gmem=%.1f desc=%.1f[vget=%.1f smp=%.1f alloc=%.1f upd=%.1f bind=%.1f] bindc=%.1f state=%.1f vb=%.1f ib=%.1f cmd=%.1f hd=%.1f mid=%.1f mid2=%.1f dmp=%.1f | br=%.1f[flush=%.1f tget=%.1f load=%.1f api=%.1f] end=%.1f pres=%.1f | uni=%.1f clr=%.1f bar=%.1f(%.1f,%.1f) sync=%.1f(%.1f) subf=%.1f | rp=%.1f,%.1f,%.1f,%.1f | draws=%.0f sets=%.0f sig=%.0f/%.0f alloc=%.0f upd=%.0f wr=%.0f spannew=%.0f spanhit=%.0f spanMB=%.1f\n",
+            LOG("[mln] perf#%u n=%u wall=%.1fms(%.2ffps) lower=%.1f dyn=%.1f[scan=%.1f q=%.1f h=%.1f,c=%.1f nt=%.0f qn=%.0f hn=%.0f] wb=%.1f lsub=%.1f | draw=%.1f preup=%.1f pair=%.1f pipe=%.1f gmem=%.1f desc=%.1f[vget=%.1f smp=%.1f alloc=%.1f upd=%.1f bind=%.1f] bindc=%.1f state=%.1f vb=%.1f ib=%.1f cmd=%.1f hd=%.1f mid=%.1f mid2=%.1f dmp=%.1f | br=%.1f[flush=%.1f tget=%.1f load=%.1f api=%.1f act=%.1f sv=%.1f] end=%.1f pres=%.1f | uni=%.1f clr=%.1f bar=%.1f(%.1f,%.1f) sync=%.1f(%.1f) subf=%.1f | rp=%.1f,%.1f,%.1f,%.1f | draws=%.0f sets=%.0f sig=%.0f/%.0f alloc=%.0f upd=%.0f wr=%.0f spannew=%.0f spanhit=%.0f spanMB=%.1f\n",
                 ++pf_print_n, pf_n, pf_wall_acc_ns / n / u, 1e9 / (pf_wall_acc_ns / n),
                 pf_lower_ns / n / u, pf_dyn_ns / n / u, pf_dyn_scan_ns / n / u, pf_dyn_query_ns / n / u,
                 pf_dyn_hash_ns / n / u, pf_dyn_calls / n, pf_dyn_ntex / n, pf_dyn_q / n, pf_dyn_h / n,
@@ -6229,14 +6508,17 @@ void mlnVkPresent(uint64_t guest_tex_handle) {
                 pf_vb_ns / n / u, pf_ib_ns / n / u, pf_cmd_ns / n / u,
                 pf_head_ns / n / u, pf_mid_ns / n / u, pf_mid2_ns / n / u, pf_dump_ns / n / u,
                 pf_begin_ns / n / u, pf_brflush_ns / n / u, pf_brtexget_ns / n / u, pf_brload_ns / n / u, pf_brbeginapi_ns / n / u,
+                pf_br_active_ns / n / u, pf_br_slice_ns / n / u,
                 pf_end_ns / n / u, pf_presentvulkan_ns / n / u,
-                pf_uniform_ns / n / u, pf_clear_ns / n / u, pf_barrier_ns / n / u, pf_barrier_calls / n, pf_barskip / n,
+                pf_uniform_ns / n / u, pf_clear_ns / n / u, pf_barrier_ns / n / u, pf_barrier_calls / n, pf_barskip / n + g_bar_inpass_skip / n,
                 pf_sync_ns / n / u, pf_sync_calls / n,
                 pf_submitframe_ns / n / u,
                 (double)(vk_rp_prof[0] - pf_rp_last[0]) / n / u, (double)(vk_rp_prof[1] - pf_rp_last[1]) / n / u,
                 (double)(vk_rp_prof[2] - pf_rp_last[2]) / n / u, (double)(vk_rp_prof[3] - pf_rp_last[3]) / n / u,
                 pf_draws / n, pf_descsets / n, pf_descsig_total / n, pf_descsig_dup / n, pf_descalloc / n, pf_descupd / n, pf_descwrites / n,
                 pf_spannew / n, pf_spanhit / n, pf_spanbytes / n / 1048576.0);
+            LOG("[mln] perfsk pipe=%.0f state=%.0f vb=%.0f ib=%.0f desc=%.0f bias=%.0f\n",
+                g_dsc_skips[0] / n, g_dsc_skips[1] / n, g_dsc_skips[2] / n, g_dsc_skips[3] / n, g_dsc_skips[4] / n, g_dsc_skips[5] / n);
             memcpy(pf_rp_last, vk_rp_prof, sizeof pf_rp_last);
             pf_n = 0; pf_wall_acc_ns = 0;
             pf_lower_ns = pf_dyn_ns = pf_wb_ns = pf_lowersubmit_ns = 0;
@@ -6247,7 +6529,8 @@ void mlnVkPresent(uint64_t guest_tex_handle) {
             pf_desc_resolve_ns = pf_desc_alloc_ns = pf_desc_upd_ns = pf_desc_bind_ns = 0;
             pf_begin_ns = pf_end_ns = pf_presentvulkan_ns = pf_texget_ns = pf_smp_ns = pf_span_ns = 0;
             pf_uniform_ns = pf_clear_ns = pf_barrier_ns = pf_sync_ns = pf_submitframe_ns = 0;
-            pf_brflush_ns = pf_brtexget_ns = pf_brload_ns = pf_brbeginapi_ns = 0;
+            pf_brflush_ns = pf_brtexget_ns = pf_brload_ns = pf_brbeginapi_ns = pf_br_active_ns = pf_br_slice_ns = 0;
+            memset(g_dsc_skips, 0, sizeof g_dsc_skips);
             pf_draws = pf_descsets = pf_descalloc = pf_descupd = pf_descwrites = pf_spannew = pf_spanhit = 0;
             pf_descsig_total = pf_descsig_dup = pf_sync_calls = pf_barrier_calls = pf_desc_cache_hit = 0;
             pf_barskip = 0;

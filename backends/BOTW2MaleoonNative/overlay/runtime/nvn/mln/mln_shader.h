@@ -49,6 +49,10 @@ typedef struct MlnShaderPair {
     // b74: global memory usage per stage: bit0 uses the GMap/GFast path (maxwell_gmem_map_all: translated with the
     // map-all convention like legacy's gcopy_mode), bit1 stores (STG), bit2 uses global memory at all.
     uint8_t vs_gmemf, fs_gmemf;
+    // b292: pre-merged per-set descriptor binding table (VS first, then FS; first binding wins), built once per pair.
+    uint16_t desc_off[4], desc_cnt[4], desc_n;
+    MlnShaderBind desc_b[MLN_SHADER_MAX_BINDS * 2];
+    uint8_t desc_stg[MLN_SHADER_MAX_BINDS * 2];
 } MlnShaderPair;
 
 // Look up (or translate + compile) the pair.  vs_max/fs_max: byte cap of each code block (control-block size, as the

@@ -779,6 +779,13 @@ static void create_device(void) {
     }
 #endif
     if (g_vk.custom_border) ext[n_ext++] = VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME;
+    g_vk.push_desc = has_ext(ep, ne, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
+    if (g_vk.push_desc) {
+        ext[n_ext++] = VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME;
+        LOG("[vk] push descriptor: enabled (%s)\n", VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
+    } else {
+        LOG("[vk] push descriptor: not listed\n");
+    }
     {   // Instance divisors above 1 (vk_divisor.h): KHR when listed, else EXT, with feature and reported limits.
         VkDivisorQuery dq = {.has_ext = has_ext(ep, ne, VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME),
                              .env = getenv("LARECOMP_VK_DIVISOR")};

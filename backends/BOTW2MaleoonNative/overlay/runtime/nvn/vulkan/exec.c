@@ -10486,6 +10486,20 @@ static void ds_persist_put(VkDescriptorSetLayout layout, uint64_t h1, uint64_t h
     e->h1 = h1; e->h2 = h2; e->vgen = ds_gen_vgen; e->bepoch = ds_gen_epoch; e->layout = layout; e->ds = ds;
 }
 
+// b295: public wrappers so the MLN emission layer can reuse the cross-submission descriptor cache (it hashes its
+// descriptor writes by content; with per-submission transient arenas stable frames reproduce the same spans).
+int vk_ds_persist_available(void) { return ds_persist_on(); }
+VkDescriptorSet vk_ds_persist_lookup(VkDescriptorSetLayout layout, uint64_t h1, uint64_t h2) {
+    return ds_persist_get(layout, h1, h2);
+}
+int vk_ds_persist_admit(VkDescriptorSetLayout layout, uint64_t h1, uint64_t h2) {
+    return ds_persist_admit(layout, h1, h2);
+}
+VkDescriptorSet vk_ds_persist_alloc(VkDescriptorSetLayout layout) { return ds_persist_alloc(layout); }
+void vk_ds_persist_store(VkDescriptorSetLayout layout, uint64_t h1, uint64_t h2, VkDescriptorSet ds) {
+    ds_persist_put(layout, h1, h2, ds);
+}
+
 static inline bool ds_is_img(VkDescriptorType t) {
     return t == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER || t == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
 }

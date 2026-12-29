@@ -782,6 +782,26 @@ const MlnShaderPair *mlnShaderPair(uint64_t vs_code, uint32_t vs_max, uint32_t v
                 p->vs_nbinds, p->fs_nbinds, p->vs_gmemf, p->fs_gmemf);
     }
     // (the fragment's attr_mask is not kept: only the binding reflection and the masks the pipeline needs are)
+    // b292: pre-merge VS+FS descriptor binds per set once (vk_desc_bind_inner used to rebuild/dedupe this every draw)
+    p->desc_n = 0;
+    for (uint32_t set = 0; set < 4; set++) {
+        p->desc_off[set] = p->desc_n;
+        for (int stg = 0; stg < 2; stg++) {
+            const MlnShaderBind *sb = stg ? p->fs_binds : p->vs_binds;
+            int nb = stg ? p->fs_nbinds : p->vs_nbinds;
+            for (int i = 0; i < nb && p->desc_n < MLN_SHADER_MAX_BINDS * 2; i++) {
+                if ((int)sb[i].set != (int)set) continue;
+                int dup = 0;
+                for (uint32_t j = p->desc_off[set]; j < p->desc_n; j++)
+                    if (p->desc_b[j].binding == sb[i].binding) { dup = 1; break; }
+                if (dup) continue;
+                p->desc_b[p->desc_n] = sb[i];
+                p->desc_stg[p->desc_n] = (uint8_t)stg;
+                p->desc_n++;
+            }
+        }
+        p->desc_cnt[set] = (uint16_t)(p->desc_n - p->desc_off[set]);
+    }
     p->state = (okv && okf) ? 1 : 2;
     if (p->state != 1) g_nfail++;
     g_npairs++;

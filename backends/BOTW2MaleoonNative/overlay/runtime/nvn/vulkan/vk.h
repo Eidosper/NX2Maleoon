@@ -50,6 +50,7 @@ typedef struct {
     VkSemaphore timeline;      // value = last completed submission number
     VkCommandPool pool;        // render thread only
     bool custom_border, divisor, host_import, shader_int64;
+    bool push_desc;               // VK_KHR_push_descriptor enabled (MLN graphics descriptor path, b297)
     bool sampler_anisotropy;  // device feature for OHOS "画质预览" anisotropic sampler override (textures.c)
     VkDivisorCaps divisor_caps;  // (vk_divisor.h: KHR / EXT / none, max divisor, non-zero firstInstance)
     bool lsfg_features, null_descriptors;  // (frame generation, lsfg/: what its shaders need, device.c)
@@ -123,6 +124,12 @@ bool vk_mln_present_image(VkImage img, VkImageView view, int old_layout, int src
 typedef struct { VkBuffer buf; uint64_t off; void *ptr; } VkSpan;
 VkSpan vk_transient(uint64_t size, uint64_t align);
 VkSpan vk_transient_copy(const void *data, uint64_t size, uint64_t align);
+extern uint32_t vk_view_gen;
+int vk_ds_persist_available(void);
+VkDescriptorSet vk_ds_persist_lookup(VkDescriptorSetLayout layout, uint64_t h1, uint64_t h2);
+int vk_ds_persist_admit(VkDescriptorSetLayout layout, uint64_t h1, uint64_t h2);
+VkDescriptorSet vk_ds_persist_alloc(VkDescriptorSetLayout layout);
+void vk_ds_persist_store(VkDescriptorSetLayout layout, uint64_t h1, uint64_t h2, VkDescriptorSet ds);
 VkSpan vk_readback(uint64_t size);  // host-cached GPU -> CPU staging (read right after the copy completes)
 void vk_readback_ready(uint64_t size);  // after the copy's submission is done, before the CPU reads it
 VkDescriptorSet vk_alloc_set(VkDescriptorSetLayout layout);
