@@ -3655,6 +3655,12 @@ bool vk_mln_present_image(VkImage img, VkImageView view, int old_layout, int src
     extern void vk_present_image_copy(VkCommandBuffer cb, VkImageView src);
     // b122: plain SDR copy into the window image; the HDR conversion (compose pass) is done once by vk_frame_end.
     vk_present_image_copy(cb, view);
+    // b324: MLN presents also draw the runtime UI (Show FPS overlay / in-game menu) into the window image,
+    // exactly like the legacy present path does inside vk_frame_begin .. vk_frame_end.
+    {
+        extern void menu_render(void *cmd, uint32_t target_w, uint32_t target_h);
+        menu_render((void *)cb, g_vk.sc_extent.width, g_vk.sc_extent.height);
+    }
     vk_frame_end(swcap_want() ? "@swcap" : NULL);
     // MLN presents skip vk_present_now: count the frame here so renderer_present_count() (boot status on the loading
     // overlay, framepace, input, overlay FPS) advances just like a legacy present.

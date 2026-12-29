@@ -85,8 +85,8 @@ static const char *perf_test_tag(void) {
     return tag;
 }
 
-static void place_top(ImVec2 display, ImVec2 size, float margin) {  // 横向置顶：顶部居中，不跟随拖动位置
-    ImVec2 p((display.x - size.x) * 0.5f, margin);
+static void place_top(ImVec2 display, ImVec2 size, float margin) {  // 右上角：FPS 叠加固定在右上，不跟随拖动位置
+    ImVec2 p(display.x - size.x - margin, margin);
     p.x = fminf(fmaxf(p.x, 0), fmaxf(display.x - size.x, 0));
     p.y = fminf(fmaxf(p.y, 0), fmaxf(display.y - size.y, 0));
     ImGui::SetNextWindowPos(p);
@@ -265,6 +265,35 @@ void perf_overlay_draw(ImVec2 display, float scale, bool menu_open) {
     static PlatDeviceStats ds;
     uint64_t now = SDL_GetTicksNS();
     int items = g_settings.overlay_items;
+    // b324: simple FPS-only badge (overlay = fps): just the frame rate in the top-right corner, no charts/stats.
+    if (g_settings.overlay_style == 2) {
+        static uint64_t s_next, s_t0;
+        static int s_frames;
+        static float s_fps = NAN;
+        s_frames++;
+        if (now >= s_next) {
+            if (s_t0) s_fps = (float)((double)s_frames * 1e9 / (double)(now - s_t0));
+            s_frames = 0, s_t0 = now, s_next = now + 500000000ull;
+        }
+        if (menu_open) return;
+        ImFont *f = g_overlay_font ? g_overlay_font : ImGui::GetFont();
+        float fscale = (g_settings.overlay_scale >= 40 && g_settings.overlay_scale <= 150 ? g_settings.overlay_scale : 75) / 75.0f;
+        float px = 28.0f * scale * fscale;
+        if (px < 16.0f) px = 16.0f;
+        char buf[48], num[24];
+        snprintf(buf, sizeof buf, "%s FPS", number(num, s_fps));
+        ImVec2 ts = f->CalcTextSizeA(px, FLT_MAX, 0, buf);
+        float pad = 8.0f * scale, margin = 14.0f * scale;
+        float bw = ts.x + pad * 2, bh = ts.y + pad * 2;
+        ImVec2 p(fmaxf(display.x - margin - bw, 0), margin);
+        ImDrawList *fg = ImGui::GetForegroundDrawList();
+        fg->AddRectFilled(p, ImVec2(p.x + bw, p.y + bh), IM_COL32(8, 14, 24, 150), 6.0f * scale);
+        fg->AddRect(p, ImVec2(p.x + bw, p.y + bh), IM_COL32(80, 219, 235, 150), 6.0f * scale, 0, 1.5f * scale);
+        uint32_t fc = fps_color(s_fps, 0xFF6DE6EF);
+        fg->AddText(f, px, ImVec2(p.x + pad, p.y + pad),
+                    IM_COL32((fc >> 16) & 255, (fc >> 8) & 255, fc & 255, (fc >> 24) & 255), buf);
+        return;
+    }
     // (switched off, it keeps nothing: switched on again, the frames missed meanwhile start it over)
     float low1v = items & OVERLAY_LOW1 ? low1_update(now, menu_open) : NAN;
     if (menu_open) return;

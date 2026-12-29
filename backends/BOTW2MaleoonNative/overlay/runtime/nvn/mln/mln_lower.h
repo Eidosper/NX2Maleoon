@@ -28,6 +28,7 @@ typedef struct MlnLowerTexBind {
     // b161: the bound texture object's own swizzle (from the pool slot; see MlnTexSlot.tex_swz)
     uint32_t tex_swz[4];
     uint8_t has_tex_swz;
+    uint64_t sig;  // cached structure fingerprint (see lower_bind_tex), hashed by the Vulkan plan cache
 } MlnLowerTexBind;
 
 typedef struct MlnLowerBufBind {

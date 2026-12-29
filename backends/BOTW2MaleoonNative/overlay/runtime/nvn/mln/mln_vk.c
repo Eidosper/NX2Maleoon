@@ -78,6 +78,16 @@ static uint64_t pf_dyn_scan_ns, pf_dyn_query_ns, pf_dyn_hash_ns;
 static uint64_t pf_draw_ns, pf_preup_ns, pf_pair_ns, pf_pipe_ns, pf_gmem_ns, pf_desc_ns, pf_vb_ns, pf_ib_ns, pf_cmd_ns;
 static uint64_t pf_head_ns, pf_mid_ns, pf_mid2_ns, pf_dump_ns;
 static uint64_t pf_bind_ns, pf_state_ns;
+static uint64_t pf_plan_key_ns, pf_plan_build_ns, pf_plan_data_ns, pf_plan_bindloop_ns, pf_present_total_ns, pf_plan_wait_ns;
+static uint64_t pf_desc_old_ns;
+extern int g_mln_low_prof;
+extern uint64_t g_low_walk_ns, g_low_emit_ns, g_low_pipekey_ns, g_low_pipeintern_ns;
+static uint64_t pf_gap_ns[3], pf_last_hook_end;
+static void pf_note_gap(int which) {
+    uint64_t now = pf_now();
+    if (pf_last_hook_end && now > pf_last_hook_end) pf_gap_ns[which] += now - pf_last_hook_end;
+    pf_last_hook_end = 0;
+}
 static uint64_t pf_desc_resolve_ns, pf_desc_alloc_ns, pf_desc_upd_ns, pf_desc_bind_ns;
 static uint64_t pf_begin_ns, pf_end_ns, pf_presentvulkan_ns, pf_texget_ns, pf_smp_ns, pf_span_ns;
 static uint64_t pf_uniform_ns, pf_clear_ns, pf_barrier_ns, pf_sync_ns, pf_submitframe_ns;
@@ -3795,10 +3805,51 @@ static void desc_cache_add(uint64_t h, VkDescriptorSet ds) {
     }
 }
 
+// b301: per-submission-slot persistent descriptor sets.  Two pools alternate with the pending submission sequence; a
+// stable frame produces the same list of binds, so set #i of the pool is the same draw's set next time that slot comes
+// round.  The pool is only touched when the earlier submission using it has completed (otherwise fall back to the
+// per-submission pool).  When the descriptor content hash matches, neither vkAllocateDescriptorSets nor
+// vkUpdateDescriptorSets is called; when only some spans changed, the existing set is updated (alloc still saved).
+#define MLN_DS_POOLS 4
+#define MLN_DS_POOL_MAX 4096
+#define MLN_DP_BUCKETS 512
+typedef struct { VkDescriptorSetLayout layout; uint32_t head, tail, cursor; } MlnDpBucket;
+typedef struct { VkDescriptorPool pool; VkDescriptorSet sets[MLN_DS_POOL_MAX]; uint64_t h1[MLN_DS_POOL_MAX], h2[MLN_DS_POOL_MAX];
+                 VkDescriptorSetLayout layout[MLN_DS_POOL_MAX]; uint32_t next[MLN_DS_POOL_MAX];
+                 MlnDpBucket buckets[MLN_DP_BUCKETS]; uint32_t count; uint64_t last_seq; int init; } MlnDpoolState;
+static MlnDpoolState g_dpool[MLN_DS_POOLS];
+static uint32_t g_dp_call; static uint32_t g_dp_idx, g_dp_skip, g_dp_upd, g_dp_alloc, g_dp_unavail;
+static MlnDpoolState *dpool_get(int slot, uint64_t seq) {
+    static int disabled;
+    if (disabled) return NULL;
+    static int off = -1;
+    if (off < 0) { const char *e = getenv("LARECOMP_MLN_DSPOOL"); off = e && *e && atoi(e) == 0; }
+    if (off) return NULL;
+    MlnDpoolState *p = &g_dpool[slot % MLN_DS_POOLS];
+    if (!p->init) {
+        VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 16384}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4096},
+                                        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 32768}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 2048},
+                                        {VK_DESCRIPTOR_TYPE_SAMPLER, 1024}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 8192},
+                                        {VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 2048}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2048}};
+        VkDescriptorPoolCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = MLN_DS_POOL_MAX,
+                                         .poolSizeCount = 8, .pPoolSizes = sizes};
+        VkResult dr = vkCreateDescriptorPool(g_vk.dev, &ci, NULL, &p->pool);
+        if (dr != VK_SUCCESS) { LOG("[mln] dpool create failed r=%d (seq=%llu)\n", (int)dr, (unsigned long long)seq); disabled = 1; return NULL; }
+        p->init = 1; p->count = 0; p->last_seq = 0;
+    }
+    if (p->last_seq && p->last_seq != seq && p->last_seq > vk_completed_seq()) { g_dp_unavail++; return NULL; }
+    if (p->last_seq != seq) {
+        p->last_seq = seq;
+        for (int i = 0; i < MLN_DP_BUCKETS; i++) p->buckets[i].cursor = p->buckets[i].head;
+    }
+    return p;
+}
+
 static void vk_desc_bind_inner(VkCommandBuffer cb, const MlnVkPipe *p, const MlnShaderPair *sp, const MlnLowerState *st) {
     int pfo = pf_on();
     uint32_t max_ubo = g_vk.props.limits.maxUniformBufferRange ? g_vk.props.limits.maxUniformBufferRange : 65536;
     uint32_t max_ssbo = g_vk.props.limits.maxStorageBufferRange ? g_vk.props.limits.maxStorageBufferRange : 134217728;
+    uint64_t dpseq = vk_pending_seq();
     for (int s = 0; s < 4; s++) {
         if (!p->sets[s]) continue;
         if (!sp->desc_cnt[s]) continue;
@@ -4043,6 +4094,8 @@ static void vk_desc_bind_inner(VkCommandBuffer cb, const MlnVkPipe *p, const Mln
         uint64_t dch = 0, dch2 = 0;
         desc_writes_hash2(wr, nw, p->sets[s], &dch, &dch2);
         VkDescriptorSet cds = desc_cache_find(dch);
+        uint32_t ix = g_dp_idx++;
+        int pool_skip = 0;
         if (cds) {
             ds = cds;
             g_dc_hits++;
@@ -4062,18 +4115,55 @@ static void vk_desc_bind_inner(VkCommandBuffer cb, const MlnVkPipe *p, const Mln
                 }
             }
             if (!ds) {
-                uint64_t pfa0 = pfo ? pf_now() : 0;
-                ds = vk_alloc_set(p->sets[s]);
-                if (pfo) { pf_desc_alloc_ns += pf_now() - pfa0; pf_descalloc++; pf_descsets++; }
+                MlnDpoolState *pl = dpool_get((int)g_dp_call, dpseq);
+                if (pl) {
+                    // per-layout bucket: same draw position within the same shader layout reuses the same set each
+                    // time this pool comes round, independent of how many dedupe hits other layouts had
+                    uint32_t h = (uint32_t)(((uintptr_t)p->sets[s] >> 4) * 2654435761u) & (MLN_DP_BUCKETS - 1);
+                    MlnDpBucket *bk = NULL;
+                    for (int probe = 0; probe < MLN_DP_BUCKETS; probe++, h = (h + 1) & (MLN_DP_BUCKETS - 1)) {
+                        if (!pl->buckets[h].layout || pl->buckets[h].layout == p->sets[s]) { bk = &pl->buckets[h]; break; }
+                    }
+                    uint32_t e = UINT32_MAX;
+                    if (bk) {
+                        if (!bk->layout) bk->layout = p->sets[s];
+                        if (bk->cursor != UINT32_MAX) { e = bk->cursor; bk->cursor = pl->next[e]; }
+                        else if (pl->count < MLN_DS_POOL_MAX) {
+                            VkDescriptorSetAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                                                              .descriptorPool = pl->pool, .descriptorSetCount = 1,
+                                                              .pSetLayouts = &p->sets[s]};
+                            VkDescriptorSet ns = VK_NULL_HANDLE;
+                            if (vkAllocateDescriptorSets(g_vk.dev, &ai, &ns) == VK_SUCCESS && ns) {
+                                e = pl->count++;
+                                pl->sets[e] = ns; pl->layout[e] = p->sets[s];
+                                pl->h1[e] = pl->h2[e] = 0; pl->next[e] = UINT32_MAX;
+                                if (bk->tail == UINT32_MAX) bk->head = e; else pl->next[bk->tail] = e;
+                                bk->tail = e; g_dp_alloc++;
+                            }
+                        }
+                    }
+                    if (e != UINT32_MAX && pl->sets[e]) {
+                        ds = pl->sets[e];
+                        if (pl->h1[e] == dch && pl->h2[e] == dch2) { g_dp_skip++; pool_skip = 1; }
+                        else { pl->h1[e] = dch; pl->h2[e] = dch2; g_dp_upd++; }
+                    }
+                }
+                if (!ds) {
+                    uint64_t pfa0 = pfo ? pf_now() : 0;
+                    ds = vk_alloc_set(p->sets[s]);
+                    if (pfo) { pf_desc_alloc_ns += pf_now() - pfa0; pf_descalloc++; pf_descsets++; }
+                }
             }
             if (!ds) { MISS(MS_DESC_ALLOC); continue; }
             if (!from_dp) {
-                for (int wi = 0; wi < nw; wi++) wr[wi].dstSet = ds;
-                uint64_t pfu0 = pfo ? pf_now() : 0;
-                vkUpdateDescriptorSets(g_vk.dev, nw, wr, 0, NULL);
-                if (pfo) { pf_desc_upd_ns += pf_now() - pfu0; pf_descupd++; pf_descwrites += nw; }
-                if (dp_alloc) vk_ds_persist_store(p->sets[s], dch, dch2, ds);
-                g_dc_miss++;
+                if (!pool_skip) {
+                    for (int wi = 0; wi < nw; wi++) wr[wi].dstSet = ds;
+                    uint64_t pfu0 = pfo ? pf_now() : 0;
+                    vkUpdateDescriptorSets(g_vk.dev, nw, wr, 0, NULL);
+                    if (pfo) { pf_desc_upd_ns += pf_now() - pfu0; pf_descupd++; pf_descwrites += nw; }
+                    if (dp_alloc) vk_ds_persist_store(p->sets[s], dch, dch2, ds);
+                    g_dc_miss++;
+                }
             }
             desc_cache_add(dch, ds);
         }
@@ -4091,11 +4181,770 @@ static void vk_desc_bind_inner(VkCommandBuffer cb, const MlnVkPipe *p, const Mln
         }
     }
 }
+// ================================================================ b308: draw execution-plan cache
+// The descriptor recipe of a draw (which cbuffer/texture goes into which binding, which image view and sampler it
+// resolves to) is fixed for a given (pipeline, shader pair, bound textures) structure.  The old path rebuilds and
+// reallocates it for every draw, every frame.  Here the recipe is compiled once into a plan; the plan owns stable
+// host-visible uniform/constant/storage slices and a VkDescriptorSet per in-flight frame slot, so a replay only
+// copies the changed bytes into the same slice and re-issues the bind when needed.  No vkAllocateDescriptorSets /
+// vkUpdateDescriptorSets / descriptor hashing on a hit once the stable slot has been filled.
+#define MLN_PLAN_BUCKETS 16384
+#define MLN_PLAN_MAX 8192
+#define MLN_PLAN_OCC_BUCKETS 8192
+#define MLN_PLAN_VARIANTS 3
+#define MLN_PLAN_MAX_DESC 192
+#define MLN_PLAN_CHUNK_BYTES (16u << 20)
+#define MLN_PLAN_MAX_CHUNKS 16
+#define MLN_PLAN_POOL_SETS 4096
+#define MLN_PLAN_MAX_POOLS 16
+enum {
+    PK_NONE = 0, PK_UBO_RSCALE, PK_UBO_ZERO, PK_UBO_CONST, PK_UBO_DRV, PK_UBO_SLOT,
+    PK_SSBO_ZERO, PK_SSBO_SLOT, PK_IMG
+};
+typedef struct MlnPlanDesc {
+    uint16_t rb;
+    uint16_t aux;          // semantic binding b (cbuffer/ssbo index)
+    uint8_t type;          // VkDescriptorType
+    uint8_t kind;          // PK_*
+    uint8_t stg;           // 0 vs, 1 fs
+    uint8_t _pad;
+    uint32_t off;          // offset in the plan's variant storage block
+    uint32_t cap;          // reserved bytes (also fixed range for zero/rscale/driver)
+    uint32_t zero_range;   // range when an optional slot is unbound
+    uint64_t src;          // PK_UBO_CONST: guest constant-bank address
+    VkImageView view;      // PK_IMG: resolved view
+    VkSampler sampler;     // PK_IMG: resolved sampler
+} MlnPlanDesc;
+typedef struct MlnPlanSet {
+    uint32_t off, cnt;
+    VkDescriptorSetLayout layout;
+    VkDescriptorSet ds[MLN_PLAN_VARIANTS];
+    uint8_t built[MLN_PLAN_VARIANTS];
+    uint64_t h1[MLN_PLAN_VARIANTS], h2[MLN_PLAN_VARIANTS];
+} MlnPlanSet;
+typedef struct MlnPlanVar {
+    VkBuffer buf;
+    uint64_t base;
+    uint8_t *ptr;
+    int ready;
+} MlnPlanVar;
+typedef struct MlnPlan {
+    uint64_t key, skey;
+    uint32_t occ;
+    uint32_t ndesc, bytes;
+    uint8_t has_dyn;
+    VkPipelineLayout layout;
+    VkPipeline pipe;
+    uint64_t vs_code, fs_code;
+    MlnPlanDesc *desc;
+    MlnPlanSet sets[4];
+    MlnPlanVar var[MLN_PLAN_VARIANTS];
+} MlnPlan;
+typedef struct MlnPlanOcc { uint64_t skey; uint32_t cnt; } MlnPlanOcc;
+typedef struct MlnPlanChunk { VkBuffer buf; VmaAllocation alloc; uint8_t *ptr; uint32_t size, used; } MlnPlanChunk;
+typedef struct MlnPlanPool { VkDescriptorPool pool; uint32_t allocs; } MlnPlanPool;
+static MlnPlan *g_ptab[MLN_PLAN_BUCKETS];
+static uint32_t g_plans_n, g_plan_admit_fail, g_plan_fail, g_plan_hits, g_plan_miss;
+static uint32_t g_plan_upd, g_plan_skip, g_plan_ds_alloc, g_plan_bytes, g_plan_waits, g_plan_resets, g_plan_allocfail;
+static uint64_t g_plan_copy_bytes;
+static uint32_t g_plan_bypass_push, g_plan_bypass_fb, g_plan_bypass_gmap, g_plan_bypass_gfast, g_plan_bypass_desc,
+                g_plan_bypass_occ, g_plan_bypass_build, g_plan_bypass_setup;
+static uint64_t g_plan_kind_bytes[6];
+static int g_plan_need_reset;
+static MlnPlanOcc g_pocc[MLN_PLAN_OCC_BUCKETS];
+static uint64_t g_plan_pending;
+static int g_plan_var;
+static MlnPlanChunk g_pchunks[MLN_PLAN_MAX_CHUNKS];
+static int g_plan_nchunks;
+static uint64_t g_plan_store_bytes;
+static VkDescriptorPool g_ppool[MLN_PLAN_MAX_POOLS];
+static uint32_t g_ppool_allocs[MLN_PLAN_MAX_POOLS];
+static int g_plan_npools;
+static VkBuffer g_plan_zero_buf, g_plan_rscale_buf;
+static VmaAllocation g_plan_zero_alloc, g_plan_rscale_alloc;
+static int g_plan_zero_tried, g_plan_rscale_tried;
+static MlnPlanVar g_plan_novar;
+
+static void plan_free(MlnPlan *pl);
+static uint64_t plan_mix(uint64_t h, uint64_t v) {
+    h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+    return h;
+}
+static uint32_t plan_fbits(float f) { uint32_t u; memcpy(&u, &f, sizeof u); return u; }
+static uint64_t plan_hash_sampler(uint64_t h, const MlnSampler *s) {
+    if (!s) return plan_mix(h, 0x534d504eull);
+    h = plan_mix(h, 0x534d5053ull);
+    h = plan_mix(h, ((uint64_t)s->min_filter << 32) | s->mag_filter);
+    h = plan_mix(h, ((uint64_t)s->mipmap_filter << 32) | s->reduction_filter);
+    h = plan_mix(h, ((uint64_t)s->wrap_s << 42) | ((uint64_t)s->wrap_t << 21) | s->wrap_r);
+    h = plan_mix(h, ((uint64_t)plan_fbits(s->lod_bias) << 32) | plan_fbits(s->lod_min));
+    h = plan_mix(h, ((uint64_t)plan_fbits(s->lod_max) << 32) | plan_fbits(s->max_aniso));
+    h = plan_mix(h, ((uint64_t)s->border_color[0] << 32) | s->border_color[1]);
+    h = plan_mix(h, ((uint64_t)s->border_color[2] << 32) | s->border_color[3]);
+    h = plan_mix(h, s->compare);
+    return h;
+}
+static uint32_t plan_ubo_zero_range(uint32_t sz, uint32_t max_ubo) {
+    if (sz > (64u << 10)) sz = 64u << 10;
+    if (sz > max_ubo) sz = max_ubo;
+    if (sz < 16) sz = 16;
+    return sz;
+}
+static uint64_t plan_hash_texbind(uint64_t h, const MlnLowerTexBind *tb) {
+    if (!tb) return plan_mix(h, 0x544e554cull);
+    h = plan_mix(h, tb->valid ? 0x54455831ull : 0x54455830ull);
+    h = plan_mix(h, tb->has_view);
+    h = plan_hash_sampler(h, tb->sampler);
+    if (tb->has_view) {
+        const MlnTextureView *v = &tb->view;
+        h = plan_mix(h, v->target); h = plan_mix(h, v->format); h = plan_mix(h, v->ds_mode);
+        h = plan_mix(h, (uint64_t)(uint32_t)v->layer_min); h = plan_mix(h, (uint64_t)(uint32_t)v->layer_max);
+        h = plan_mix(h, (uint64_t)(uint32_t)v->level_min); h = plan_mix(h, (uint64_t)(uint32_t)v->level_max);
+        h = plan_mix(h, v->setmask);
+        for (int k = 0; k < 4; k++) h = plan_mix(h, v->swizzle[k]);
+    }
+    h = plan_mix(h, tb->has_tex_swz);
+    if (tb->has_tex_swz) for (int k = 0; k < 4; k++) h = plan_mix(h, tb->tex_swz[k]);
+    const MlnTexture *mt = tb->texture;
+    if (tb->valid && mt) {
+        h = plan_mix(h, 0x4d544558ull);
+        h = plan_mix(h, (uintptr_t)mt);
+        h = plan_mix(h, ((uint64_t)mt->target << 32) | mt->format);
+        h = plan_mix(h, ((uint64_t)(uint32_t)mt->width << 32) | (uint32_t)mt->height);
+        h = plan_mix(h, ((uint64_t)(uint32_t)mt->layers << 32) | (uint32_t)mt->levels);
+        h = plan_mix(h, ((uint64_t)(uint32_t)mt->depth << 32) | (uint32_t)mt->samples);
+        h = plan_mix(h, mt->ds_mode); h = plan_mix(h, mt->storage_addr); h = plan_mix(h, mt->storage_size);
+        for (int k = 0; k < 4; k++) h = plan_mix(h, mt->swizzle[k]);
+    }
+    return h;
+}
+static uint64_t plan_struct_key(const MlnVkPipe *p, const MlnShaderPair *sp, const MlnLowerState *st) {
+    uint64_t h = 1469598103934665603ull;
+    #define PH(v) (h = plan_mix(h, (uint64_t)(v)))
+    PH(0x504c414e); PH(p->layout); PH(p->pipe);
+    for (int s = 0; s < 4; s++) PH(p->sets[s]);
+    PH(sp->vs_code); PH(sp->fs_code); PH(sp->flags);
+    PH(sp->vs_const_addr); PH(sp->vs_const_size); PH(sp->fs_const_addr); PH(sp->fs_const_size);
+    for (int s = 0; s < 4; s++) PH(sp->desc_cnt[s]);
+    // Only bindings the shader pair actually samples belong to the plan's structure.  Unreferenced bound texture
+    // units change all the time (the game leaves stale bindings around) and must not invalidate a plan.
+    for (int s = 0; s < 4; s++) {
+        if (!p->sets[s] || !sp->desc_cnt[s]) continue;
+        int n = sp->desc_cnt[s];
+        const MlnShaderBind *bl = &sp->desc_b[sp->desc_off[s]];
+        const uint8_t *fs = &sp->desc_stg[sp->desc_off[s]];
+        for (int i = 0; i < n; i++) {
+            uint32_t rb = bl[i].binding, b = rb & 127u;
+            VkDescriptorType ty = (VkDescriptorType)bl[i].type;
+            int stg = fs[i], slot = st_slot(stg);
+            if (ty == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER || ty == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC) {
+                if (b >= 3 && b < 3 + MLN_LOWER_UNI_SLOTS) {
+                    const MlnLowerBufBind *ub = &st->uni[slot][b - 3];
+                    PH(0x55424900u | (uint32_t)(s << 8) | (uint32_t)i);
+                    PH(ub->valid); PH(ub->size);
+                }
+                continue;
+            }
+            if (ty == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER || ty == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC) {
+                if (b < MLN_LOWER_SSBO_SLOTS) {
+                    const MlnLowerBufBind *sb2 = &st->ssbo[slot][b];
+                    PH(0x53534200u | (uint32_t)(s << 8) | (uint32_t)i);
+                    PH(sb2->valid); PH(sb2->size);
+                }
+                continue;
+            }
+            if (ty != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER && ty != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE &&
+                ty != VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER && ty != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) continue;
+            uint32_t ti = b >= 32 ? b - 32 : b;
+            const MlnShaderTexSrc *tx = (b >= 32 && ti < MLN_SHADER_MAX_TEX) ? &(stg ? sp->fs_tex : sp->vs_tex)[ti] : NULL;
+            PH(0x494d4700u | (uint32_t)(s << 8) | (uint32_t)i);
+            if (tx && tx->bindless) { PH(0x4249444cull); continue; }
+            int tslot = (tx && tx->slot != 0xffff) ? (int)tx->slot : (int)ti;
+            const MlnLowerTexBind *tb = (tslot >= 0 && tslot < MLN_LOWER_TEX_SLOTS) ? &st->tex[slot][tslot] : NULL;
+            if (tb && !tb->valid) tb = &st->tex[slot ^ 1][tslot];
+            h = plan_mix(h, tb && tb->valid ? tb->sig : 0x544e554cull);
+        }
+    }
+    #undef PH
+    return h ? h : 1;
+}
+static uint32_t plan_occ_get(uint64_t skey) {
+    uint32_t i = (uint32_t)(skey ^ (skey >> 32) ^ (skey >> 17)) & (MLN_PLAN_OCC_BUCKETS - 1);
+    for (int k = 0; k < 64; k++) {
+        MlnPlanOcc *e = &g_pocc[i];
+        if (!e->skey) { e->skey = skey ? skey : 1; e->cnt = 0; return e->cnt++; }
+        if (e->skey == (skey ? skey : 1)) return e->cnt++;
+        i = (i + 1) & (MLN_PLAN_OCC_BUCKETS - 1);
+    }
+    return UINT32_MAX;
+}
+static void plan_reset_cache(void) {
+    for (uint32_t i = 0; i < MLN_PLAN_BUCKETS; i++) {
+        if (g_ptab[i]) { plan_free(g_ptab[i]); g_ptab[i] = NULL; }
+    }
+    g_plans_n = 0; g_plan_bytes = 0;
+    for (int i = 0; i < g_plan_nchunks; i++) g_pchunks[i].used = 0;
+    for (int i = 0; i < g_plan_npools; i++) {
+        if (g_ppool[i]) vkResetDescriptorPool(g_vk.dev, g_ppool[i], 0);
+        g_ppool_allocs[i] = 0;
+    }
+    g_plan_resets++;
+}
+static void plan_frame_sync(void) {
+    uint64_t pend = vk_pending_seq();
+    if (pend == g_plan_pending) return;
+    static uint64_t waited;
+    if (g_plan_need_reset) {
+        // A fresh scene needs new plans and the table is full: let the previous submission finish, then recycle the
+        // whole plan cache (descriptor pools, storage chunks and recipes) instead of leaking sets forever.
+        uint64_t need = pend > 1 ? pend - 1 : 0;
+        if (need > waited) {
+            if (need > vk_completed_seq()) { vk_wait_seq(need); g_plan_waits++; }
+            waited = need;
+        }
+        plan_reset_cache();
+        g_plan_need_reset = 0;
+    }
+    g_plan_pending = pend;
+    g_plan_var = (int)((pend - 1) % MLN_PLAN_VARIANTS);
+    memset(g_pocc, 0, sizeof g_pocc);
+    // Rotate through plan variants across submissions; only wait if the same variant's previous submission (V
+    // submissions ago) is still in flight, so CPU recording overlaps the GPU instead of serialising with it.
+    if (pend > MLN_PLAN_VARIANTS) {
+        uint64_t need = pend - MLN_PLAN_VARIANTS;
+        if (need > waited) {
+            if (need > vk_completed_seq()) { vk_wait_seq(need); g_plan_waits++; }
+            waited = need;
+        }
+    }
+}
+static VkBuffer plan_zero_buffer(void) {
+    if (g_plan_zero_buf) return g_plan_zero_buf;
+    if (g_plan_zero_tried) return VK_NULL_HANDLE;
+    g_plan_zero_tried = 1;
+    VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 64u << 10,
+                             .usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT};
+    VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+                                  .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT};
+    VmaAllocationInfo info;
+    if (vmaCreateBuffer(g_vk.vma, &bi, &ai, &g_plan_zero_buf, &g_plan_zero_alloc, &info) != VK_SUCCESS) {
+        g_plan_zero_buf = VK_NULL_HANDLE;
+        g_plan_zero_alloc = NULL;
+        g_plan_zero_tried = 2;
+        return VK_NULL_HANDLE;
+    }
+    if (info.pMappedData) memset(info.pMappedData, 0, 64u << 10);
+    return g_plan_zero_buf;
+}
+static VkBuffer plan_rscale_buffer(void) {
+    if (g_plan_rscale_buf) return g_plan_rscale_buf;
+    if (g_plan_rscale_tried) return VK_NULL_HANDLE;
+    g_plan_rscale_tried = 1;
+    VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 66 * 16,
+                             .usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT};
+    VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+                                  .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT};
+    VmaAllocationInfo info;
+    if (vmaCreateBuffer(g_vk.vma, &bi, &ai, &g_plan_rscale_buf, &g_plan_rscale_alloc, &info) != VK_SUCCESS) {
+        g_plan_rscale_buf = VK_NULL_HANDLE;
+        g_plan_rscale_alloc = NULL;
+        g_plan_rscale_tried = 2;
+        return VK_NULL_HANDLE;
+    }
+    if (info.pMappedData) {
+        float *f = (float *)info.pMappedData;
+        memset(f, 0, 66 * 16);
+        f[0] = 1.0f; f[1] = 1.0f;
+        for (int i = 0; i < 64; i++) { f[(1 + i) * 4 + 0] = 1.0f; f[(1 + i) * 4 + 1] = 1.0f; }
+    }
+    return g_plan_rscale_buf;
+}
+static int plan_store_alloc(uint32_t bytes, MlnPlanVar *out) {
+    if (!bytes) { *out = g_plan_novar; out->ready = 1; return 1; }
+    bytes = (bytes + 255u) & ~255u;
+    int chunk = -1;
+    for (int i = 0; i < g_plan_nchunks; i++) {
+        MlnPlanChunk *c = &g_pchunks[i];
+        if (c->size - c->used >= bytes) { chunk = i; break; }
+    }
+    static int maxmb = -1;
+    if (maxmb < 0) { const char *e = getenv("LARECOMP_MLN_PLAN_MB"); maxmb = e && *e ? atoi(e) : 192; if (maxmb <= 0) maxmb = 192; }
+    if (chunk < 0) {
+        if (g_plan_nchunks >= MLN_PLAN_MAX_CHUNKS) return 0;
+        uint32_t csize = MLN_PLAN_CHUNK_BYTES;
+        if (bytes > csize) csize = (bytes + 4095u) & ~4095u;
+        if (g_plan_store_bytes + csize > (uint64_t)maxmb << 20) return 0;
+        VkBuffer buf = VK_NULL_HANDLE; VmaAllocation alloc = NULL; VmaAllocationInfo info;
+        VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = csize,
+                                 .usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT};
+        VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+                                      .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT};
+        if (vmaCreateBuffer(g_vk.vma, &bi, &ai, &buf, &alloc, &info) != VK_SUCCESS || !info.pMappedData) {
+            if (buf) vmaDestroyBuffer(g_vk.vma, buf, alloc);
+            LOG("[mln] plan: storage chunk create failed (%u MB already)\n", g_plan_bytes >> 20);
+            return 0;
+        }
+        chunk = g_plan_nchunks++;
+        g_pchunks[chunk] = (MlnPlanChunk){.buf = buf, .alloc = alloc, .ptr = info.pMappedData, .size = csize, .used = 0};
+        g_plan_store_bytes += csize;
+    }
+    MlnPlanChunk *c = &g_pchunks[chunk];
+    uint32_t off = c->used;
+    c->used += bytes;
+    *out = (MlnPlanVar){.buf = c->buf, .base = off, .ptr = c->ptr + off, .ready = 1};
+    g_plan_bytes += bytes;
+    return 1;
+}
+static VkDescriptorPool plan_new_pool(void) {
+    if (g_plan_npools >= MLN_PLAN_MAX_POOLS) return VK_NULL_HANDLE;
+    VkDescriptorPoolSize sizes[] = {
+        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 32768}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8192},
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 32768}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 4096},
+        {VK_DESCRIPTOR_TYPE_SAMPLER, 2048}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 8192},
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, 4096}, {VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 2048},
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2048}, {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 4096},
+        {VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 1024}
+    };
+    VkDescriptorPoolCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+                                     .maxSets = MLN_PLAN_POOL_SETS,
+                                     .poolSizeCount = (uint32_t)(sizeof sizes / sizeof sizes[0]), .pPoolSizes = sizes};
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    VkResult r = vkCreateDescriptorPool(g_vk.dev, &ci, NULL, &pool);
+    if (r != VK_SUCCESS) { LOG("[mln] plan: descriptor pool create failed r=%d\n", (int)r); return VK_NULL_HANDLE; }
+    int i = g_plan_npools++;
+    g_ppool[i] = pool; g_ppool_allocs[i] = 0;
+    return pool;
+}
+static VkDescriptorSet plan_alloc_set(VkDescriptorSetLayout layout) {
+    for (int attempt = 0; attempt < 2; attempt++) {
+        if (!g_plan_npools) { if (!plan_new_pool()) return VK_NULL_HANDLE; }
+        int i = g_plan_npools - 1;
+        if (g_ppool_allocs[i] >= MLN_PLAN_POOL_SETS) {
+            if (!plan_new_pool()) return VK_NULL_HANDLE;
+            i = g_plan_npools - 1;
+        }
+        VkDescriptorSetAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                                          .descriptorPool = g_ppool[i], .descriptorSetCount = 1, .pSetLayouts = &layout};
+        VkDescriptorSet ds = VK_NULL_HANDLE;
+        VkResult r = vkAllocateDescriptorSets(g_vk.dev, &ai, &ds);
+        if (r == VK_SUCCESS && ds) { g_ppool_allocs[i]++; g_plan_ds_alloc++; return ds; }
+        if (r == VK_ERROR_OUT_OF_POOL_MEMORY || r == VK_ERROR_FRAGMENTED_POOL) { g_ppool_allocs[i] = MLN_PLAN_POOL_SETS; continue; }
+        LOG("[mln] plan: descriptor set alloc failed r=%d\n", (int)r);
+        return VK_NULL_HANDLE;
+    }
+    return VK_NULL_HANDLE;
+}
+static int plan_reserve(uint32_t *cur, uint32_t bytes, uint32_t *out) {
+    if (bytes > (4u << 20) || bytes > (4u << 20) - *cur) return 0;
+    uint32_t o = (*cur + 255u) & ~255u;
+    if (o + bytes > (4u << 20)) return 0;
+    *out = o; *cur = o + bytes;
+    return 1;
+}
+static void plan_free(MlnPlan *pl) {
+    if (!pl) return;
+    free(pl->desc);
+    free(pl);
+}
+static MlnPlan *plan_build(uint64_t skey, uint32_t occ, uint64_t key, const MlnVkPipe *p, const MlnShaderPair *sp,
+                           const MlnLowerState *st) {
+    uint32_t max_ubo = g_vk.props.limits.maxUniformBufferRange ? g_vk.props.limits.maxUniformBufferRange : 65536;
+    uint32_t max_ssbo = g_vk.props.limits.maxStorageBufferRange ? g_vk.props.limits.maxStorageBufferRange : 134217728;
+    int total = 0;
+    for (int s = 0; s < 4; s++) if (p->sets[s] && sp->desc_cnt[s]) total += sp->desc_cnt[s];
+    if (total <= 0 || total > MLN_PLAN_MAX_DESC) return NULL;
+    MlnPlanDesc *desc = (MlnPlanDesc *)calloc((size_t)total, sizeof *desc);
+    MlnPlan *pl = (MlnPlan *)calloc(1, sizeof *pl);
+    if (!desc || !pl) { free(desc); free(pl); return NULL; }
+    pl->key = key; pl->skey = skey; pl->occ = occ; pl->layout = p->layout; pl->pipe = p->pipe;
+    pl->vs_code = sp->vs_code; pl->fs_code = sp->fs_code;
+    uint32_t cur = 0; int di = 0, ok = 1;
+    for (int s = 0; s < 4 && ok; s++) {
+        if (!p->sets[s] || !sp->desc_cnt[s]) continue;
+        pl->sets[s].off = (uint32_t)di;
+        pl->sets[s].layout = p->sets[s];
+        int n = sp->desc_cnt[s];
+        const MlnShaderBind *bl = &sp->desc_b[sp->desc_off[s]];
+        const uint8_t *fs = &sp->desc_stg[sp->desc_off[s]];
+        for (int i = 0; i < n && ok; i++, di++) {
+            MlnPlanDesc *d = &desc[di];
+            uint32_t rb = bl[i].binding, b = rb & 127u;
+            VkDescriptorType ty = (VkDescriptorType)bl[i].type;
+            int stg = fs[i], slot = st_slot(stg);
+            const uint32_t *cbsz = stg ? sp->fs_cbuf_size : sp->vs_cbuf_size;
+            d->rb = (uint16_t)rb; d->type = (uint8_t)ty; d->stg = (uint8_t)(stg ? 1 : 0); d->aux = (uint16_t)b;
+            if (ty == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER || ty == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC) {
+                if (b == 18) {
+                    d->kind = PK_UBO_RSCALE; d->cap = 66 * 16;
+                } else if (b == 19) {
+                    d->kind = PK_UBO_ZERO; d->cap = 32;
+                } else if (b == 23) {
+                    d->kind = PK_UBO_ZERO; d->cap = 16 + 64 * 16;
+                } else if (b == 1) {
+                    uint32_t sz = stg ? sp->fs_const_size : sp->vs_const_size;
+                    uint64_t ca = stg ? sp->fs_const_addr : sp->vs_const_addr;
+                    if (sz < cbsz[1]) sz = cbsz[1];
+                    if (!sz) sz = 16;
+                    if (ca && sz <= (1u << 20)) {
+                        if (sz > (64u << 10)) { ok = 0; break; }
+                        d->kind = PK_UBO_CONST; d->cap = sz; d->src = ca; pl->has_dyn = 1;
+                        ok = plan_reserve(&cur, sz, &d->off);
+                    } else {
+                        d->kind = PK_UBO_ZERO; d->cap = plan_ubo_zero_range(64, max_ubo);
+                    }
+                } else if (b == 0) {
+                    uint32_t sz = cbsz[0] ? cbsz[0] : 256;
+                    if (sz > 0x800) sz = 0x800;
+                    if (sz < 16) sz = 16;
+                    d->kind = PK_UBO_DRV; d->cap = sz; pl->has_dyn = 1;
+                    ok = plan_reserve(&cur, sz, &d->off);
+                } else if (b >= 3 && b < 3 + MLN_LOWER_UNI_SLOTS) {
+                    const MlnLowerBufBind *ub = &st->uni[slot][b - 3];
+                    uint32_t sz = cbsz[b] ? cbsz[b] : 256;
+                    uint32_t zr = sz;
+                    if (zr > (64u << 10)) zr = 64u << 10;
+                    if (zr > max_ubo) zr = max_ubo;
+                    if (zr < 16) zr = 16;
+                    uint32_t cap = 0;
+                    if (ub->valid && ub->addr) {
+                        cap = ub->size ? ub->size : 256;
+                        if (cap > sz) cap = sz;
+                        if (cap > max_ubo) cap = max_ubo;
+                        if (cap < 16) cap = 16;
+                    }
+                    d->kind = PK_UBO_SLOT; d->cap = cap; d->zero_range = zr;
+                    if (cap) { ok = plan_reserve(&cur, cap, &d->off); pl->has_dyn = 1; }
+                } else {
+                    uint32_t sz = (b < 18 && cbsz[b]) ? cbsz[b] : 256;
+                    d->kind = PK_UBO_ZERO; d->cap = plan_ubo_zero_range(sz, max_ubo);
+                }
+            } else if (ty == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER || ty == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC) {
+                if (b == 17 || b == 21 || b == 22 || b == 20) {
+                    uint32_t range = (b == 22) ? 4096 : (b == 20 ? (uint32_t)((MLN_GMAP_MAX + 1) * 16) : (64u << 10));
+                    if (range > (64u << 10)) ok = 0;
+                    else { d->kind = PK_SSBO_ZERO; d->cap = range; d->zero_range = range; }
+                } else if (b < MLN_LOWER_SSBO_SLOTS) {
+                    const MlnLowerBufBind *sb2 = &st->ssbo[slot][b];
+                    uint32_t cap = 0;
+                    if (sb2->valid && sb2->addr) {
+                        uint32_t range = sb2->size ? sb2->size : 256;
+                        if (range > max_ssbo) range = max_ssbo;
+                        if (range > (1u << 20)) ok = 0;
+                        else cap = range < 16 ? 16 : range;
+                    }
+                    d->kind = PK_SSBO_SLOT; d->cap = cap; d->zero_range = 64;
+                    if (ok && cap) { ok = plan_reserve(&cur, cap, &d->off); pl->has_dyn = 1; }
+                } else {
+                    d->kind = PK_SSBO_ZERO; d->cap = 64; d->zero_range = 64;
+                }
+            } else if (ty == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER || ty == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
+                       ty == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER || ty == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) {
+                uint32_t ti = b >= 32 ? b - 32 : b;
+                const MlnShaderTexSrc *tx = (b >= 32 && ti < MLN_SHADER_MAX_TEX) ? &(stg ? sp->fs_tex : sp->vs_tex)[ti] : NULL;
+                if (tx && tx->bindless) { ok = 0; break; }
+                const MlnLowerTexBind *tb = NULL;
+                int tslot = (tx && tx->slot != 0xffff) ? (int)tx->slot : (int)ti;
+                tb = (tslot >= 0 && tslot < MLN_LOWER_TEX_SLOTS) ? &st->tex[slot][tslot] : NULL;
+                if (tb && !tb->valid) tb = &st->tex[slot ^ 1][tslot];
+                MlnVkTex *vt = (tb && tb->texture) ? vk_tex_get(tb->texture) : NULL;
+                d->kind = PK_IMG;
+                if (!vt) {
+                    d->type = (uint8_t)(ty == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE
+                                                                              : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+                    d->sampler = vk_smp_for(tb ? tb->sampler : NULL);
+                    d->view = vk_dummy_view(1);
+                } else {
+                    d->sampler = (ty == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) ? VK_NULL_HANDLE : vk_smp_for(tb ? tb->sampler : NULL);
+                    if (tx && tx->type == TEXTYPE_3D && !vt->is3d) {
+                        d->view = vk_tex_arr_view(vt, tb);
+                    } else if (vt->is3d && !(tx && tx->type == TEXTYPE_3D)) {
+                        uint32_t sly = 0;
+                        if (tb->has_view && (tb->view.setmask & 2) && tb->view.layer_min >= 0) sly = (uint32_t)tb->view.layer_min;
+                        d->view = vk_tex_slice_view(vt, 0, sly, vt->fmt);
+                    } else {
+                        d->view = (tx && (tx->type == TEXTYPE_2D_ARRAY || tx->type == TEXTYPE_CUBE_ARRAY))
+                                      ? vk_tex_arr_view(vt, tb) : vk_tex_swz_view(vt, tb);
+                    }
+                }
+            } else {
+                d->kind = PK_NONE;
+            }
+        }
+        if (ok) pl->sets[s].cnt = (uint32_t)di - pl->sets[s].off;
+    }
+    if (!ok || di <= 0) { free(desc); free(pl); return NULL; }
+    pl->desc = desc; pl->ndesc = (uint32_t)di; pl->bytes = cur;
+    return pl;
+}
+static MlnPlan *plan_lookup(uint64_t key, uint64_t skey, uint32_t occ, const MlnVkPipe *p, const MlnShaderPair *sp) {
+    uint32_t i = (uint32_t)(key ^ (key >> 32) ^ (key >> 17)) & (MLN_PLAN_BUCKETS - 1);
+    for (int k = 0; k < 64; k++) {
+        MlnPlan *pl = g_ptab[i];
+        if (!pl) return NULL;
+        if (pl->key == key && pl->skey == skey && pl->occ == occ && pl->layout == p->layout && pl->pipe == p->pipe &&
+            pl->vs_code == sp->vs_code && pl->fs_code == sp->fs_code) return pl;
+        i = (i + 1) & (MLN_PLAN_BUCKETS - 1);
+    }
+    return NULL;
+}
+static int plan_insert(MlnPlan *pl) {
+    if (g_plans_n >= MLN_PLAN_MAX) { g_plan_admit_fail++; g_plan_need_reset = 1; return 0; }
+    uint32_t i = (uint32_t)(pl->key ^ (pl->key >> 32) ^ (pl->key >> 17)) & (MLN_PLAN_BUCKETS - 1);
+    for (int k = 0; k < 64; k++) {
+        if (!g_ptab[i]) {
+            g_ptab[i] = pl; g_plans_n++;
+            if (g_plans_n >= MLN_PLAN_MAX - 256) g_plan_need_reset = 1;
+            return 1;
+        }
+        i = (i + 1) & (MLN_PLAN_BUCKETS - 1);
+    }
+    g_plan_admit_fail++;
+    g_plan_need_reset = 1;
+    return 0;
+}
+static int plan_update_data(const MlnPlan *pl, const MlnShaderPair *sp, const MlnLowerState *st, uint8_t *vp) {
+    if (!pl->has_dyn) return 1;
+    if (!vp) return 0;
+    uint32_t max_ubo = g_vk.props.limits.maxUniformBufferRange ? g_vk.props.limits.maxUniformBufferRange : 65536;
+    uint32_t max_ssbo = g_vk.props.limits.maxStorageBufferRange ? g_vk.props.limits.maxStorageBufferRange : 134217728;
+    for (uint32_t i = 0; i < pl->ndesc; i++) {
+        const MlnPlanDesc *d = &pl->desc[i];
+        int slot = st_slot(d->stg);
+        const uint32_t *cbsz = d->stg ? sp->fs_cbuf_size : sp->vs_cbuf_size;
+        switch (d->kind) {
+            case PK_UBO_CONST:
+                if (!d->src) return 0;
+                g_plan_copy_bytes += d->cap; g_plan_kind_bytes[0] += d->cap;
+                memcpy(vp + d->off, (const void *)(uintptr_t)d->src, d->cap);
+                break;
+            case PK_UBO_DRV: {
+                uint32_t sz = d->cap;
+                g_plan_kind_bytes[3] += sz;
+                uint8_t *dst = vp + d->off;
+                memset(dst, 0, sz);
+                uint32_t base = 0x110 + 0x100 * (d->stg ? 4 : 0);
+                for (int q = 0; q < 16; q++) {
+                    uint32_t off = base + 16u * (uint32_t)q;
+                    if (off + 12 > sz) break;
+                    const MlnLowerBufBind *sb2 = &st->ssbo[slot][q];
+                    uint32_t *e = (uint32_t *)(dst + off);
+                    uint64_t a = sb2->valid ? sb2->addr : 0;
+                    e[0] = (uint32_t)a; e[1] = (uint32_t)(a >> 32); e[2] = sb2->valid ? sb2->size : 0;
+                }
+                break;
+            }
+            case PK_UBO_SLOT: {
+                const MlnLowerBufBind *ub = &st->uni[slot][d->aux - 3];
+                if (!ub->valid || !ub->addr) break;
+                uint32_t sz = cbsz[d->aux] ? cbsz[d->aux] : 256;
+                uint32_t range = ub->size ? ub->size : 256;
+                if (range > sz) range = sz;
+                if (range > max_ubo) range = max_ubo;
+                if (range < 16) range = 16;
+                if (range > d->cap) return 0;
+                g_plan_copy_bytes += range; g_plan_kind_bytes[2] += range;
+                memcpy(vp + d->off, (const void *)(uintptr_t)ub->addr, range);
+                break;
+            }
+            case PK_SSBO_SLOT: {
+                const MlnLowerBufBind *sb2 = &st->ssbo[slot][d->aux];
+                if (!sb2->valid || !sb2->addr) break;
+                uint32_t range = sb2->size ? sb2->size : 256;
+                if (range > max_ssbo) range = max_ssbo;
+                if (range > d->cap) return 0;
+                if (range) { g_plan_copy_bytes += range; g_plan_kind_bytes[1] += range; g_plan_kind_bytes[4]++; g_plan_kind_bytes[5] += range; memcpy(vp + d->off, (const void *)(uintptr_t)sb2->addr, range); }
+                break;
+            }
+            default: break;
+        }
+    }
+    return 1;
+}
+// Replay a cached plan.  Returns 1 when every set was handled; 0 lets the caller fall back to the old lowering path.
+static int plan_replay(VkCommandBuffer cb, MlnPlan *pl, const MlnVkPipe *p, const MlnShaderPair *sp,
+                       const MlnLowerState *st) {
+    int pfo = pf_on();
+    int v = g_plan_var;
+    if (!pl->var[v].ready) {
+        if (pl->bytes) {
+            if (!plan_store_alloc(pl->bytes, &pl->var[v])) { g_plan_allocfail++; return 0; }
+        } else {
+            pl->var[v] = g_plan_novar;
+        }
+    }
+    uint8_t *vp = pl->var[v].ptr;
+    VkBuffer vbuf = pl->var[v].buf;
+    uint64_t vbase = pl->var[v].base;
+    uint64_t pdt0 = pfo ? pf_now() : 0;
+    int data_ok = !pl->has_dyn || plan_update_data(pl, sp, st, vp);
+    if (pfo) pf_plan_data_ns += pf_now() - pdt0;
+    if (!data_ok) { g_plan_fail++; return 0; }
+    uint64_t pbl0 = pfo ? pf_now() : 0;
+    VkBuffer zb = VK_NULL_HANDLE, rb = VK_NULL_HANDLE;
+    int zb_tried = 0, rb_tried = 0;
+    for (int s = 0; s < 4; s++) {
+        MlnPlanSet *ps = &pl->sets[s];
+        if (!ps->cnt) continue;
+        if (!ps->ds[v]) {
+            VkDescriptorSet ns = plan_alloc_set(ps->layout);
+            if (!ns) { g_plan_fail++; return 0; }
+            ps->ds[v] = ns; ps->built[v] = 0; ps->h1[v] = ps->h2[v] = 0;
+        }
+        VkDescriptorSet ds = ps->ds[v];
+        if (!ps->built[v]) {
+            VkDescriptorBufferInfo binfo[MLN_SHADER_MAX_BINDS * 2];
+            VkDescriptorImageInfo iinfo[MLN_SHADER_MAX_BINDS * 2];
+            VkWriteDescriptorSet wr[MLN_SHADER_MAX_BINDS * 2];
+            int nw = 0, bad = 0;
+            for (uint32_t k = 0; k < ps->cnt && !bad; k++) {
+                MlnPlanDesc *d = &pl->desc[ps->off + k];
+                if (d->kind == PK_NONE) continue;
+                if (d->kind == PK_IMG) {
+                    iinfo[nw].sampler = d->sampler;
+                    iinfo[nw].imageView = d->view;
+                    iinfo[nw].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+                    memset(&wr[nw], 0, sizeof wr[nw]);
+                    wr[nw].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                    wr[nw].dstSet = ds; wr[nw].dstBinding = d->rb; wr[nw].descriptorCount = 1;
+                    wr[nw].descriptorType = (VkDescriptorType)d->type;
+                    wr[nw].pImageInfo = &iinfo[nw];
+                    nw++;
+                    continue;
+                }
+                VkSpan spn = {0};
+                uint32_t range = 0;
+                switch (d->kind) {
+                    case PK_UBO_RSCALE:
+                        if (!rb_tried) { rb = plan_rscale_buffer(); rb_tried = 1; }
+                        spn.buf = rb; spn.off = 0; range = d->cap;
+                        break;
+                    case PK_UBO_ZERO:
+                    case PK_SSBO_ZERO:
+                        if (!zb_tried) { zb = plan_zero_buffer(); zb_tried = 1; }
+                        spn.buf = zb; spn.off = 0; range = d->cap;
+                        break;
+                    case PK_UBO_CONST:
+                    case PK_UBO_DRV:
+                        if (!vp) { bad = 1; break; }
+                        spn.buf = vbuf; spn.off = vbase + d->off; spn.ptr = vp + d->off;
+                        range = d->cap;
+                        break;
+                    case PK_UBO_SLOT: {
+                        int slot = st_slot(d->stg);
+                        const MlnLowerBufBind *ub = &st->uni[slot][d->aux - 3];
+                        if (ub->valid && ub->addr) {
+                            if (!vp) { bad = 1; break; }
+                            spn.buf = vbuf; spn.off = vbase + d->off; spn.ptr = vp + d->off;
+                            range = d->cap;
+                        } else {
+                            if (!zb_tried) { zb = plan_zero_buffer(); zb_tried = 1; }
+                            spn.buf = zb; spn.off = 0; range = d->zero_range;
+                        }
+                        break;
+                    }
+                    case PK_SSBO_SLOT: {
+                        int slot = st_slot(d->stg);
+                        const MlnLowerBufBind *sb2 = &st->ssbo[slot][d->aux];
+                        if (sb2->valid && sb2->addr) {
+                            if (!vp) { bad = 1; break; }
+                            spn.buf = vbuf; spn.off = vbase + d->off; spn.ptr = vp + d->off;
+                            range = d->cap;
+                        } else {
+                            if (!zb_tried) { zb = plan_zero_buffer(); zb_tried = 1; }
+                            spn.buf = zb; spn.off = 0; range = d->zero_range;
+                        }
+                        break;
+                    }
+                    default: bad = 1; break;
+                }
+                if (bad) break;
+                if (!spn.buf) { bad = 1; break; }
+                desc_write_buf(&wr[nw], ds, d->rb, (VkDescriptorType)d->type, &binfo[nw], spn.buf, spn.off, range ? range : 16);
+                nw++;
+            }
+            if (bad) { g_plan_fail++; return 0; }
+            uint64_t pfu0 = pfo ? pf_now() : 0;
+            if (nw) vkUpdateDescriptorSets(g_vk.dev, nw, wr, 0, NULL);
+            if (pfo) { pf_desc_upd_ns += pf_now() - pfu0; pf_descupd++; pf_descwrites += nw; }
+            ps->built[v] = 1;
+            g_plan_upd++;
+        } else {
+            g_plan_skip++;
+        }
+        uint32_t offs[1] = {0};
+        if (g_dsc.valid && g_dsc.dslayout == p->layout && g_dsc.ds_v[s] && g_dsc.ds[s] == ds) {
+            g_dsc_skips[4]++;
+        } else {
+            uint64_t pfb0 = pfo ? pf_now() : 0;
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p->layout, (uint32_t)s, 1, &ds, 0, offs);
+            if (pfo) pf_desc_bind_ns += pf_now() - pfb0;
+        }
+        if (g_dsc.valid) {
+            if (g_dsc.dslayout != p->layout) { memset(g_dsc.ds_v, 0, sizeof g_dsc.ds_v); g_dsc.dslayout = p->layout; }
+            g_dsc.ds[s] = ds; g_dsc.ds_v[s] = 1;
+        }
+    }
+    if (pfo) pf_plan_bindloop_ns += pf_now() - pbl0;
+    return 1;
+}
+static int plan_try_bind(VkCommandBuffer cb, const MlnVkPipe *p, const MlnShaderPair *sp, const MlnLowerState *st) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("LARECOMP_MLN_PLAN"); on = !(e && *e && atoi(e) == 0); }
+    if (!on) return 0;
+    if (mln_push_on()) { g_plan_bypass_push++; return 0; }
+    if (g_fb_n) { g_plan_bypass_fb++; return 0; }
+    if (g_gmap_span.buf) { g_plan_bypass_gmap++; return 0; }
+    if (g_gfast.buf) { g_plan_bypass_gfast++; return 0; }
+    int total = 0;
+    for (int s = 0; s < 4; s++) if (p->sets[s] && sp->desc_cnt[s]) total += sp->desc_cnt[s];
+    if (!total || total > MLN_PLAN_MAX_DESC) { g_plan_bypass_desc++; return 0; }
+    int pfo = pf_on();
+    uint64_t pwt0 = pfo ? pf_now() : 0;
+    plan_frame_sync();
+    if (pfo) pf_plan_wait_ns += pf_now() - pwt0;
+    uint64_t pkt0 = pfo ? pf_now() : 0;
+    uint64_t skey = plan_struct_key(p, sp, st);
+    uint32_t occ = plan_occ_get(skey);
+    if (occ == UINT32_MAX) { g_plan_bypass_occ++; return 0; }
+    uint64_t key = plan_mix(skey, 0x9e3779b97f4a7c15ull * (occ + 1));
+    MlnPlan *pl = plan_lookup(key, skey, occ, p, sp);
+    if (pfo) pf_plan_key_ns += pf_now() - pkt0;
+    if (pl) {
+        g_plan_hits++;
+    } else {
+        g_plan_miss++;
+        static int dbg = -1; static uint64_t dbg_seq; static uint32_t dbg_n;
+        if (dbg < 0) dbg = getenv("LARECOMP_MLN_PLAN_DEBUG") != NULL;
+        if (dbg) {
+            if (dbg_seq != vk_pending_seq()) { dbg_seq = vk_pending_seq(); dbg_n = 0; }
+            if (dbg_n++ < 4)
+                LOG("[plan] miss skey=%llx occ=%u pipe=%llx lay=%llx s=%llx,%llx,%llx,%llx sp=%llx/%llx fl=%llx\n",
+                    (unsigned long long)skey, occ, (unsigned long long)(uintptr_t)p->pipe,
+                    (unsigned long long)(uintptr_t)p->layout, (unsigned long long)(uintptr_t)p->sets[0],
+                    (unsigned long long)(uintptr_t)p->sets[1], (unsigned long long)(uintptr_t)p->sets[2],
+                    (unsigned long long)(uintptr_t)p->sets[3], (unsigned long long)sp->vs_code,
+                    (unsigned long long)sp->fs_code, (unsigned long long)sp->flags);
+        }
+        uint64_t pb0 = pfo ? pf_now() : 0;
+        if (g_plans_n >= MLN_PLAN_MAX) { g_plan_admit_fail++; g_plan_need_reset = 1; g_plan_bypass_build++; return 0; }
+        pl = plan_build(skey, occ, key, p, sp, st);
+        if (!pl) { if (pfo) pf_plan_build_ns += pf_now() - pb0; g_plan_bypass_build++; return 0; }
+        if (!plan_insert(pl)) { plan_free(pl); if (pfo) pf_plan_build_ns += pf_now() - pb0; g_plan_bypass_build++; return 0; }
+        if (pfo) pf_plan_build_ns += pf_now() - pb0;
+    }
+    return plan_replay(cb, pl, p, sp, st);
+}
+
 static void vk_desc_bind(VkCommandBuffer cb, const MlnVkPipe *p, const MlnShaderPair *sp, const MlnLowerState *st) {
     int pfo = pf_on();
     uint64_t t0 = pfo ? pf_now() : 0;
+    if (plan_try_bind(cb, p, sp, st)) {
+        if (pfo) pf_desc_ns += pf_now() - t0;
+        return;
+    }
+    uint64_t old0 = pfo ? pf_now() : 0;
     vk_desc_bind_inner(cb, p, sp, st);
-    if (pfo) pf_desc_ns += pf_now() - t0;
+    if (pfo) { uint64_t d = pf_now() - old0; pf_desc_old_ns += d; pf_desc_ns += d; }
 }
 
 // shader pair lookup with a small direct cache (program pointer + flags), so the mutex in mlnShaderPair is taken only
@@ -6276,8 +7125,12 @@ static const MlnLowerHooks g_hooks = {
 // Lower a finalized MLN command buffer through the Vulkan hooks.
 uint32_t mlnVkLower(MlnCmdBuffer *cb) {
     int pfo = pf_on();
+    if (pfo) pf_note_gap(0);
+    g_mln_low_prof = pfo;
     uint64_t pfl0 = pfo ? pf_now() : 0, pft;
     g_guest_bar_pending = 0;
+    g_dp_call++;
+    g_dp_idx = 0;
     if (!g_low_init) {
         mlnLowererInit(&g_low, &g_hooks);
         g_low_init = 1;
@@ -6308,7 +7161,7 @@ uint32_t mlnVkLower(MlnCmdBuffer *cb) {
         if (fb_logs < 8) { fb_logs++; LOG("[mln] depth-feedback drop scopes=%u\n", g_low.feedback_depth_drops); }
     }
     la_submit_end();
-    if (pfo) pf_lower_ns += pf_now() - pfl0;
+    if (pfo) { pf_lower_ns += pf_now() - pfl0; pf_last_hook_end = pf_now(); }
     VDBG("lower done r=%u\n", r);
     return r;
 }
@@ -6318,6 +7171,7 @@ static uint32_t g_presents, g_presfail;  // g_frames is declared above (shared w
 void mlnVkSubmitFrame(void) {
     if (!vk_on() || !have_device()) return;
     int pfo = pf_on();
+    if (pfo) pf_note_gap(1);
     uint64_t pft = pfo ? pf_now() : 0;
     g_bar_pending = 0;
     g_guest_bar_pending = 0;
@@ -6338,7 +7192,7 @@ void mlnVkSubmitFrame(void) {
     g_frames++;
     g_fp_cur = -1;  // b271 experiment: next frame restarts the pass ordinal
     VDBG("submit_frame ok frames=%u\n", g_frames);
-    if (pfo) pf_submitframe_ns += pf_now() - pft;
+    if (pfo) { pf_submitframe_ns += pf_now() - pft; pf_last_hook_end = pf_now(); }
 }
 // b272: LARECOMP_MLN_PRESDUMP=<every N>[:<max>]: dry-frame contents of the 1600x900 scene targets at present start.
 static void presdump_at_present(void) {
@@ -6387,6 +7241,7 @@ static void presdump_at_present(void) {
 void mlnVkPresent(uint64_t guest_tex_handle) {
     if (!vk_on() || !have_device() || !guest_tex_handle) return;
     int pfo = pf_on();
+    if (pfo) pf_note_gap(2);
     uint64_t pfw0 = pfo ? pf_now() : 0;
     g_fp_cur = -1;  // b271 experiment: next frame restarts the pass ordinal
     g_bar_pending = 0;
@@ -6461,10 +7316,12 @@ void mlnVkPresent(uint64_t guest_tex_handle) {
     if ((g_presents & 15) == 1)
         LOG("[mln] passdbg skipdraws=%u attdraws=%u\n", g_pd_skipdraws, g_pd_attdraws);  // b218: skipfs/attctl fire counter
     if ((g_presents & 15) == 1)
-        LOG("[mln] rtfb calls=%llu copies=%llu hits=%llu reuse=%d passcache=%u breaks=%u dc_hits=%u dc_miss=%u dp_hits=%u dp_alloc=%u smp=%u drain_wait=%llu drain_skip=%llu\n",
+        LOG("[mln] rtfb calls=%llu copies=%llu hits=%llu reuse=%d passcache=%u breaks=%u dc_hits=%u dc_miss=%u dp_hits=%u dp_alloc=%u smp=%u drain_wait=%llu drain_skip=%llu plan{hit=%u miss=%u upd=%u skip=%u ds=%u fail=%u afail=%u admitfail=%u wait=%u bytes=%.1fMB n=%u reset=%u}\n",
             (unsigned long long)g_rtfb_calls, (unsigned long long)g_rtfb_copies, (unsigned long long)g_rtfb_hits,
             g_rtfb_reuse, g_fb_pass_n, g_rb_breaks, g_dc_hits, g_dc_miss, g_dp_hits, g_dp_allocs, g_nsmp,
-            (unsigned long long)g_drain_waits, (unsigned long long)g_drain_skips);
+            (unsigned long long)g_drain_waits, (unsigned long long)g_drain_skips,
+            g_plan_hits, g_plan_miss, g_plan_upd, g_plan_skip, g_plan_ds_alloc, g_plan_fail, g_plan_allocfail,
+            g_plan_admit_fail, g_plan_waits, (double)g_plan_bytes / (1024.0 * 1024.0), g_plans_n, g_plan_resets);
     if ((g_presents & 15) == 1) {
         extern void mlnShimFrozenStats(uint64_t *, uint64_t *, uint64_t *, uint64_t *, uint32_t *, uint32_t *);
         uint64_t fu = 0, fe = 0, fr = 0, fh = 0; uint32_t fn = 0, fc = 0;
@@ -6493,11 +7350,13 @@ void mlnVkPresent(uint64_t guest_tex_handle) {
     nvn_probe_flush("mln", g_frames);  // (LARECOMP_PROBE=1: per-16-present counter line, same tags as the NVN path)
     if (pfo) {
         static uint32_t pf_n;
+        pf_present_total_ns += pf_now() - pfw0;
+        pf_last_hook_end = pf_now();
         if (pf_wall_last_ns) { pf_wall_acc_ns += pfw0 - pf_wall_last_ns; pf_n++; }
         pf_wall_last_ns = pfw0;
         if ((g_presents & 15) == 1 && pf_n) {
             double n = (double)pf_n, u = 1e6;
-            LOG("[mln] perf#%u n=%u wall=%.1fms(%.2ffps) lower=%.1f dyn=%.1f[scan=%.1f q=%.1f h=%.1f,c=%.1f nt=%.0f qn=%.0f hn=%.0f] wb=%.1f lsub=%.1f | draw=%.1f preup=%.1f pair=%.1f pipe=%.1f gmem=%.1f desc=%.1f[vget=%.1f smp=%.1f alloc=%.1f upd=%.1f bind=%.1f] bindc=%.1f state=%.1f vb=%.1f ib=%.1f cmd=%.1f hd=%.1f mid=%.1f mid2=%.1f dmp=%.1f | br=%.1f[flush=%.1f tget=%.1f load=%.1f api=%.1f act=%.1f sv=%.1f] end=%.1f pres=%.1f | uni=%.1f clr=%.1f bar=%.1f(%.1f,%.1f) sync=%.1f(%.1f) subf=%.1f | rp=%.1f,%.1f,%.1f,%.1f | draws=%.0f sets=%.0f sig=%.0f/%.0f alloc=%.0f upd=%.0f wr=%.0f spannew=%.0f spanhit=%.0f spanMB=%.1f\n",
+            LOG("[mln] perf#%u n=%u wall=%.1fms(%.2ffps) lower=%.1f dyn=%.1f[scan=%.1f q=%.1f h=%.1f,c=%.1f nt=%.0f qn=%.0f hn=%.0f] wb=%.1f lsub=%.1f | draw=%.1f preup=%.1f pair=%.1f pipe=%.1f gmem=%.1f desc=%.1f[vget=%.1f smp=%.1f alloc=%.1f upd=%.1f bind=%.1f] bindc=%.1f state=%.1f vb=%.1f ib=%.1f cmd=%.1f hd=%.1f mid=%.1f mid2=%.1f dmp=%.1f | br=%.1f[flush=%.1f tget=%.1f load=%.1f api=%.1f act=%.1f sv=%.1f] end=%.1f pres=%.1f | uni=%.1f clr=%.1f bar=%.1f(%.1f,%.1f) sync=%.1f(%.1f) subf=%.1f | rp=%.1f,%.1f,%.1f,%.1f | draws=%.0f sets=%.0f sig=%.0f/%.0f alloc=%.0f upd=%.0f wr=%.0f spannew=%.0f spanhit=%.0f spanMB=%.1f poolskip=%.0f poolupd=%.0f poolalloc=%.0f poolunav=%.0f\n",
                 ++pf_print_n, pf_n, pf_wall_acc_ns / n / u, 1e9 / (pf_wall_acc_ns / n),
                 pf_lower_ns / n / u, pf_dyn_ns / n / u, pf_dyn_scan_ns / n / u, pf_dyn_query_ns / n / u,
                 pf_dyn_hash_ns / n / u, pf_dyn_calls / n, pf_dyn_ntex / n, pf_dyn_q / n, pf_dyn_h / n,
@@ -6516,10 +7375,35 @@ void mlnVkPresent(uint64_t guest_tex_handle) {
                 (double)(vk_rp_prof[0] - pf_rp_last[0]) / n / u, (double)(vk_rp_prof[1] - pf_rp_last[1]) / n / u,
                 (double)(vk_rp_prof[2] - pf_rp_last[2]) / n / u, (double)(vk_rp_prof[3] - pf_rp_last[3]) / n / u,
                 pf_draws / n, pf_descsets / n, pf_descsig_total / n, pf_descsig_dup / n, pf_descalloc / n, pf_descupd / n, pf_descwrites / n,
-                pf_spannew / n, pf_spanhit / n, pf_spanbytes / n / 1048576.0);
+                pf_spannew / n, pf_spanhit / n, pf_spanbytes / n / 1048576.0,
+                (double)g_dp_skip / n, (double)g_dp_upd / n, (double)g_dp_alloc / n, (double)g_dp_unavail / n);
             LOG("[mln] perfsk pipe=%.0f state=%.0f vb=%.0f ib=%.0f desc=%.0f bias=%.0f\n",
                 g_dsc_skips[0] / n, g_dsc_skips[1] / n, g_dsc_skips[2] / n, g_dsc_skips[3] / n, g_dsc_skips[4] / n, g_dsc_skips[5] / n);
+            LOG("[mln] perf2 plan{key=%.1f build=%.1f data=%.1f bindloop=%.1f wait=%.1f} olddesc=%.1f presT=%.1f gap=%.1f\n",
+                pf_plan_key_ns / n / u, pf_plan_build_ns / n / u, pf_plan_data_ns / n / u, pf_plan_bindloop_ns / n / u,
+                pf_plan_wait_ns / n / u, pf_desc_old_ns / n / u, pf_present_total_ns / n / u, (pf_wall_acc_ns - pf_present_total_ns) / n / u);
+            LOG("[mln] perf3 low{walk=%.1f emit=%.1f pkey=%.1f pintern=%.1f applyrest=%.1f emitrest=%.1f}\n",
+                g_low_walk_ns / n / u, g_low_emit_ns / n / u, g_low_pipekey_ns / n / u, g_low_pipeintern_ns / n / u,
+                (g_low_walk_ns > g_low_emit_ns ? (g_low_walk_ns - g_low_emit_ns) : 0) / n / u,
+                (g_low_emit_ns > pf_draw_ns ? (g_low_emit_ns - pf_draw_ns) : 0) / n / u);
+            LOG("[mln] perf4 gaps low=%.1f submit=%.1f present=%.1f plan dataMB=%.2f bypass{push=%.0f fb=%.0f gmap=%.0f gfast=%.0f desc=%.0f occ=%.0f build=%.0f}\n",
+                pf_gap_ns[0] / n / u, pf_gap_ns[1] / n / u, pf_gap_ns[2] / n / u,
+                (double)g_plan_copy_bytes / n / 1048576.0,
+                (double)g_plan_bypass_push / n, (double)g_plan_bypass_fb / n, (double)g_plan_bypass_gmap / n,
+                (double)g_plan_bypass_gfast / n, (double)g_plan_bypass_desc / n, (double)g_plan_bypass_occ / n,
+                (double)g_plan_bypass_build / n);
+            g_plan_copy_bytes = 0;
+            g_plan_bypass_push = g_plan_bypass_fb = g_plan_bypass_gmap = g_plan_bypass_gfast = 0;
+            g_plan_bypass_desc = g_plan_bypass_occ = g_plan_bypass_build = 0;
+            LOG("[mln] perf5 kindMB const=%.2f uboslot=%.2f ssbo=%.2f drv=%.2f nssbo=%.0f avgSSBO=%.0f\n",
+                (double)g_plan_kind_bytes[0] / n / 1048576.0, (double)g_plan_kind_bytes[1] / n / 1048576.0,
+                (double)g_plan_kind_bytes[5] / n / 1048576.0, (double)g_plan_kind_bytes[3] / n / 1048576.0,
+                (double)g_plan_kind_bytes[4] / n, (double)g_plan_kind_bytes[5] / (g_plan_kind_bytes[4] ? g_plan_kind_bytes[4] : 1));
+            for (int z = 0; z < 6; z++) g_plan_kind_bytes[z] = 0;
             memcpy(pf_rp_last, vk_rp_prof, sizeof pf_rp_last);
+            pf_plan_key_ns = pf_plan_build_ns = pf_plan_data_ns = pf_plan_bindloop_ns = pf_present_total_ns = pf_plan_wait_ns = 0;
+            pf_desc_old_ns = 0; g_low_walk_ns = g_low_emit_ns = g_low_pipekey_ns = g_low_pipeintern_ns = 0;
+            pf_gap_ns[0] = pf_gap_ns[1] = pf_gap_ns[2] = 0; pf_last_hook_end = 0;
             pf_n = 0; pf_wall_acc_ns = 0;
             pf_lower_ns = pf_dyn_ns = pf_wb_ns = pf_lowersubmit_ns = 0;
             pf_dyn_scan_ns = pf_dyn_query_ns = pf_dyn_hash_ns = 0;
@@ -6534,6 +7418,7 @@ void mlnVkPresent(uint64_t guest_tex_handle) {
             pf_draws = pf_descsets = pf_descalloc = pf_descupd = pf_descwrites = pf_spannew = pf_spanhit = 0;
             pf_descsig_total = pf_descsig_dup = pf_sync_calls = pf_barrier_calls = pf_desc_cache_hit = 0;
             pf_barskip = 0;
+            g_dp_skip = g_dp_upd = g_dp_alloc = g_dp_unavail = 0;
             pf_dyn_ntex = pf_dyn_q = pf_dyn_h = pf_dyn_calls = 0;
             pf_spanbytes = 0;
         }

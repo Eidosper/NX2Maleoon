@@ -5,6 +5,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+
+int g_mln_low_prof;
+uint64_t g_low_walk_ns, g_low_emit_ns, g_low_pipekey_ns, g_low_pipeintern_ns;
+static inline uint64_t low_now(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
 
 // ---------------------------------------------------------------- helpers
 
@@ -38,6 +47,54 @@ static uint32_t stage_slot(uint32_t s) { return s & (MLN_LOWER_STAGES - 1); }
 // looked up at execute time from st.tpool / st.spool).  Resolving at record time in the shim used the shim's own
 // per-command-buffer m->tpool, which is NULL for the command buffers BotW records without SetTexturePool (the real
 // state is the queue's, i.e. legacy's global st, which persists the last SetTexturePool of any command buffer).
+static uint64_t mln_bind_mix(uint64_t h, uint64_t v) {
+    h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+    return h;
+}
+static uint32_t mln_bind_fbits(float f) { uint32_t u; memcpy(&u, &f, sizeof u); return u; }
+static uint64_t mln_bind_hash_sampler(uint64_t h, const MlnSampler *s) {
+    if (!s) return mln_bind_mix(h, 0x534d504eull);
+    h = mln_bind_mix(h, 0x534d5053ull);
+    h = mln_bind_mix(h, ((uint64_t)s->min_filter << 32) | s->mag_filter);
+    h = mln_bind_mix(h, ((uint64_t)s->mipmap_filter << 32) | s->reduction_filter);
+    h = mln_bind_mix(h, ((uint64_t)s->wrap_s << 42) | ((uint64_t)s->wrap_t << 21) | s->wrap_r);
+    h = mln_bind_mix(h, ((uint64_t)mln_bind_fbits(s->lod_bias) << 32) | mln_bind_fbits(s->lod_min));
+    h = mln_bind_mix(h, ((uint64_t)mln_bind_fbits(s->lod_max) << 32) | mln_bind_fbits(s->max_aniso));
+    h = mln_bind_mix(h, ((uint64_t)s->border_color[0] << 32) | s->border_color[1]);
+    h = mln_bind_mix(h, ((uint64_t)s->border_color[2] << 32) | s->border_color[3]);
+    h = mln_bind_mix(h, s->compare);
+    return h;
+}
+// Precompute the binding fingerprint once per bind; plan_struct_key() in mln_vk.c then only mixes this one word
+// per referenced image slot instead of re-hashing the sampler/view/texture fields for every draw.
+static uint64_t lower_texbind_sig(const MlnLowerTexBind *tb) {
+    uint64_t h = 1469598103934665603ull;
+    h = mln_bind_mix(h, tb->valid ? 0x54455831ull : 0x54455830ull);
+    h = mln_bind_mix(h, tb->has_view);
+    h = mln_bind_hash_sampler(h, tb->sampler);
+    if (tb->has_view) {
+        const MlnTextureView *v = &tb->view;
+        h = mln_bind_mix(h, v->target); h = mln_bind_mix(h, v->format); h = mln_bind_mix(h, v->ds_mode);
+        h = mln_bind_mix(h, (uint64_t)(uint32_t)v->layer_min); h = mln_bind_mix(h, (uint64_t)(uint32_t)v->layer_max);
+        h = mln_bind_mix(h, (uint64_t)(uint32_t)v->level_min); h = mln_bind_mix(h, (uint64_t)(uint32_t)v->level_max);
+        h = mln_bind_mix(h, v->setmask);
+        for (int k = 0; k < 4; k++) h = mln_bind_mix(h, v->swizzle[k]);
+    }
+    h = mln_bind_mix(h, tb->has_tex_swz);
+    if (tb->has_tex_swz) for (int k = 0; k < 4; k++) h = mln_bind_mix(h, tb->tex_swz[k]);
+    const MlnTexture *mt = tb->texture;
+    if (tb->valid && mt) {
+        h = mln_bind_mix(h, 0x4d544558ull);
+        h = mln_bind_mix(h, (uintptr_t)mt);
+        h = mln_bind_mix(h, ((uint64_t)mt->target << 32) | mt->format);
+        h = mln_bind_mix(h, ((uint64_t)(uint32_t)mt->width << 32) | (uint32_t)mt->height);
+        h = mln_bind_mix(h, ((uint64_t)(uint32_t)mt->layers << 32) | (uint32_t)mt->levels);
+        h = mln_bind_mix(h, ((uint64_t)(uint32_t)mt->depth << 32) | mt->samples);
+        h = mln_bind_mix(h, mt->ds_mode); h = mln_bind_mix(h, mt->storage_addr); h = mln_bind_mix(h, mt->storage_size);
+        for (int k = 0; k < 4; k++) h = mln_bind_mix(h, mt->swizzle[k]);
+    }
+    return h ? h : 1;
+}
 static void lower_bind_tex(MlnLowerer *L, uint32_t stage, uint32_t slot, uint64_t handle) {
     MlnLowerState *st = &L->st;
     uint32_t s = stage_slot(stage), sl = slot;
@@ -58,6 +115,7 @@ static void lower_bind_tex(MlnLowerer *L, uint32_t stage, uint32_t slot, uint64_
     if (sp && sp->smp && tsc < sp->count) b->sampler = &sp->smp[tsc];
     b->handle = (uint32_t)handle;
     b->valid = 1;
+    b->sig = lower_texbind_sig(b);
     L->stats.texbinds++;
 }
 
@@ -129,7 +187,17 @@ static int pipe_key_equal(const MlnPipeKey *a, const MlnPipeKey *b) {
 }
 
 static uint32_t pipe_intern(MlnLowerer *L, MlnPipeKey *k) {
-    k->hash = fnv(1469598103934665603ull, k, offsetof(MlnPipeKey, hash));
+    // Word-at-a-time hash over the key (the byte-wise FNV here cost ~1.6us per draw on the device).
+    const uint8_t *kb = (const uint8_t *)k;
+    size_t kn = offsetof(MlnPipeKey, hash), ki = 0;
+    uint64_t kh = 0x9e3779b97f4a7c15ull ^ (uint64_t)kn;
+    for (; ki + 8 <= kn; ki += 8) {
+        uint64_t v; memcpy(&v, kb + ki, 8);
+        kh ^= v; kh *= 0xbf58476d1ce4e5b9ull; kh ^= kh >> 29;
+    }
+    if (ki < kn) { uint64_t t = 0; memcpy(&t, kb + ki, kn - ki); kh ^= t * 0x94d049bb133111ebull; }
+    kh ^= kh >> 32; kh *= 0xd6e8feb86659fd93ull; kh ^= kh >> 32;
+    k->hash = kh ? kh : 1;
     if (L->ht && L->ht_cap) {
         uint32_t mask = L->ht_cap - 1;
         uint32_t i = (uint32_t)k->hash & mask;
@@ -325,6 +393,7 @@ static void walk(MlnLowerer *L, const MlnCmdBuffer *cb) {
 }
 
 static void emit_draw(MlnLowerer *L, const MlnOp *op) {
+    uint64_t et0 = g_mln_low_prof ? low_now() : 0;
     const MlnLowerState *st = &L->st;
     if (!L->rt_valid) { L->stats.unsupported++; return; }
     // b246: keep the open scope's effective attachment set in sync with this draw's depth usage (see open_scope_ex).
@@ -359,13 +428,17 @@ static void emit_draw(MlnLowerer *L, const MlnOp *op) {
         L->stats.draws++;
         L->stats.indexed_draws++;
     }
+    uint64_t etk = g_mln_low_prof ? low_now() : 0;
     build_pipe_key(L, &k, d.mode);
+    if (g_mln_low_prof) { uint64_t n = low_now(); g_low_pipekey_ns += n - etk; etk = n; }
     uint32_t id = pipe_intern(L, &k);
+    if (g_mln_low_prof) { uint64_t n = low_now(); g_low_pipeintern_ns += n - etk; etk = n; }
     d.pipe_id = id;
     d.pipe_hash = k.hash;
     d.key = (id != 0xffffffffu) ? &L->pipes[id] : NULL;
     d.rt_index = L->scope_id;
     if (L->hooks.draw) L->hooks.draw(L->hooks.user, &d, st);
+    if (g_mln_low_prof) g_low_emit_ns += low_now() - et0;
 }
 
 static void apply_op(MlnLowerer *L, const MlnCmdBuffer *cb, const MlnOp *op) {
@@ -573,7 +646,9 @@ uint32_t mlnLowerSubmit(MlnLowerer *L, MlnCmdBuffer *cb) {
     if (!L || !cb) return 0;
     uint32_t before = L->stats.draws;
     L->feedback_depth_drops = 0;  // b246 diagnostic: count feedback-loop scopes dropped by THIS submission
+    uint64_t wt0 = g_mln_low_prof ? low_now() : 0;
     walk(L, cb);
+    if (g_mln_low_prof) g_low_walk_ns += low_now() - wt0;
     close_scope(L);  // the submit ends any open render scope
     return L->stats.draws - before;
 }
