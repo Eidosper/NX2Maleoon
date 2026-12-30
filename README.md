@@ -51,6 +51,29 @@
 
 至于以后要不要直接用厂商原生 `Mln` API（原生直写），本鱼也做过对照研究：**NVN API 和 Mln API 领域概念中高相似，但接口形状、命令录制和绑定模型差得远，必须有一层完整桥接，不是逐函数替换**；详见 [NVN 与马良 API 相似度研究](doc/NVN与马良API相似度研究-20261230.md)。
 
+2026-12-30 又在真机上做了直调探针和微基准：**不能直接把 NVN 命令流接到 Mln，但直调路径的绑定/OG 更新成本明显低于当前 Vulkan lowering，下一步按“一个前端 + Vulkan/Maleoon 双 lowering”继续验证**（详见下面「原生马良（Mln）API 直写探针」）。另外从 b453 起，性能面板会在分辨率前标注当前 lowering/后端：`NVN` / `Vulkan` / `Mln`。
+
+## 原生马良（Mln）API 直写探针（2026-12-30）
+
+在真机应用进程内直接 `dlopen("/system/lib64/libmaleoon.so")` 做了一轮探针（b448–b452，均通过 `LARECOMP_MLN_DIRECT_PROBE` opt-in，默认 Vulkan 路径不变）：
+
+- **可直调**：`MlnCreateDevice`、`MlnGetGpuProperties` 成功（driverVersion `0x4fbccf1f`）；27 个关键符号中 25 个可用，graphics/compute OG、DataGraph、SchedulingGraph、BindingLayout/BindingSet/UpdateBindingSets、Program/ProgramInterface、Buffer/Image/RenderTarget、Timeline 全部存在；系统库还导出了 `MlnCreateDisplaySurface`、`MlnCreateSwapchain`、`MlnAcquireNextImage`、`MlnQueuePresentSwapchain`；只有 `MlnGetNativeBufferProperties`、`MlnGetMemoryNativeBuffer` 为空（外部内存零拷贝暂时不可用）。
+- **CPU 微基准**：
+
+| 操作 | 实测耗时 | 折算 |
+|---|---:|---:|
+| `MlnUpdateBindingSets` × 4000 | 0.516 ms | 129 ns/次 |
+| 创建/销毁计算 OG × 1000 | 1.850 ms | 1.85 µs/OG |
+| 创建图形 program（缓存后） | 0.909 ms | 首次 18.5 ms |
+| 创建含 1 条 draw 的图形 OG | 0.069 ms | 69 µs |
+| 创建含 3860 条 draw 的图形 OG | 11.690 ms | 3.03 µs/cmd |
+| 更新 3860 条 draw 的 OG modifier | 0.130 ms | 33.7 ns/cmd |
+| `MlnUpdateBindingSets` × 3860 | 0.480 ms | 124 ns/次 |
+
+- **结论**：不能把 NVN 命令流直接对接 Mln（Mln 没有 command buffer，仍需图编译和绑定管理）；但直调路径的每帧绑定/命令更新成本约 **0.61 ms/3860 draw**，明显低于当前 Vulkan lowering 的 plan data 6.0 ms + desc 查表/绑定约 3.5 ms。关键约束是 **3860 条 draw 的图形 OG 创建要 11.7 ms，必须跨帧烘焙/缓存，不能每帧重建**；剩余大头是 UBO/VB/IB 数据搬运，以及尚未验证的 GPU 提交合同（计算探针在 queue0 读回未执行、timeline 等待超时）和直调 WSI/HDR。
+- **路线调整**：按“一个 MLN 前端 + Vulkan/Maleoon 双 lowering”推进，Vulkan 保留为参考、回退和调试基线；P1 改为先做 Mln 离屏 RT 的 **image→buffer readback/dump**（合成场景验证指令和同步），游戏内动态画面不跨运行做逐像素对比，后续用“同帧重放”再和 Vulkan 对齐。
+- 直调相关实验代码目前在 `overlay/runtime/nvn/mln/mln_direct_*probe.cpp`，仅 `LARECOMP_MLN_DIRECT_PROBE` 开启时运行。
+
 ## 自己的东西是哪些
 
 - **MLN 图形层**（`backends/BOTW2MaleoonNative/overlay/runtime/nvn/mln/`）：本肥鱼这边新写的——196 个 `nvn*` 符号的垫片、typed op 的预编码命令缓冲、lowering、到 Vulkan 的发射层、shader 缓存、纹理/管线/描述符缓存……全都是新的，不是给 NVN 换个名字。同一份 HAP 里用环境变量 `LARECOMP_BACKEND=nvn|mln` 切后端，方便 A/B。
@@ -80,6 +103,8 @@
 | 已知画面问题 | 此前已知问题均已修复（到 b355）；**但验证点位、场景有限，多为离线验证**，暂未发现其他已知画面问题不代表所有场景都绝对没问题 |
 | 并发稳定性（b441/b442 已修） | b371 解锁 lowering 后曾出现标题竖纹、加载/游戏内闪烁和绿色竖墙，根因是 lowering 读取的共享 UBO/纹理池/program 等被其他线程并发改写；b441/b442 用 `g_lower_mu` 细粒度互斥 + 冻结列表 pinned 驱逐保护修复，用户确认正常；b428–b433 的 fast-reuse/UBOFIX/SPANPC 等实验已回退，高风险开关默认关闭 |
 | 调试工具链 | Graphics Profiler 抓帧对比已接入并作为首选排障手段（[调试指南](doc/调试指南.md)：先抓帧 → 再 passdbg 热停绘 → 最后日志/探针） |
+| 原生马良（Mln）直调探针 | 已做真机 opt-in 探针和微基准（b448–b452）：直调可用、绑定/OG 更新成本低，但无 command buffer，3860 draw 的图形 OG 创建 11.7ms 必须跨帧缓存；默认仍走 Vulkan，下一步按 Vulkan/Maleoon 双 lowering 做离屏 readback 验证 |
+| 性能面板 | b453 起在分辨率前标注当前 lowering/后端：`NVN` / `Vulkan` / `Mln` |
 | 极简移动端前端 + HQF 增量迭代 | 已完成基础闭环（壳 + CLI + HQF 增量推送） |
 | PC 端命令行（`nx2m`） | 已可用（run / input / status / shot / log / stop / saves 存档点位） |
 
@@ -115,7 +140,7 @@
 ## 接下来的重点
 
 - **冲 45 fps（头号任务）**：30fps 门槛已经过了，但 b442 完整干净采样回落到 1080p 29.58 fps（720p 29.89 / 1440p 29.53），离 45fps（22.2ms 帧预算）还差一截。先查清并发修复后的约 2.4 fps 回落能否压回，再按 [MLN 45 FPS 优化方案](doc/性能优化-45fps方案-20261230.md) 和 [CPU 执行路径多线程优化方案](doc/CPU执行路径多线程优化方案-20261229.md) 推进：CPU 侧继续压 lowering/descriptor（plan 数据、bind loop、draw 录制），并走冻结命令/plan 序列缓存（二级 CB 或 Vulkan 命令复用，只刷新变化的 UBO/VB）；GPU 侧按逐 pass timestamp 结果削减小 pass、pass 边界和主场景开销；最后处理 30fps pacing 上限解锁验证。
-- **原生马良（Mln）API 直写评估**：已完成 NVN API 与厂商 Mln API 的相似度研究（[NVN 与马良 API 相似度研究](doc/NVN与马良API相似度研究-20261230.md)）：领域概念中高相似，但接口形状、命令录制和绑定模型差异大，必须有一层完整桥接，不能逐函数替换；原生 Mln 直写仍按“双 lowering 三门槛”作为未来候选，主线继续走当前 MLN→Vulkan 执行器。
+- **原生马良（Mln）API 直写（双 lowering 探针阶段）**：已完成 NVN API 与厂商 Mln API 的相似度研究（[NVN 与马良 API 相似度研究](doc/NVN与马良API相似度研究-20261230.md)）和真机直调/微基准探针（见上面「原生马良（Mln）API 直写探针」）：直调可用，3860 draw 的 OG modifier 更新 0.13 ms、binding update 0.48 ms；但图形 OG 创建 11.7 ms 必须缓存，且没有 command buffer，仍需完整桥接。下一步做 Mln 离屏 readback/dump（合成场景 + 游戏内帧 dump，不做动态跨运行逐像素对比）和同帧重放对比，验证通过后再抽 `mln_vk.c` / `mln_maleoon.c` 双 lowering 接口；主线仍保持 MLN→Vulkan 的 45 fps 优化。
 - **扩大验证覆盖**：现在验证点位和场景有限，多为离线验证；后续要把更多存档点位、场景和长流程在真机上跑一遍，重点盯 MLN 与 NVN 的回归对照，补齐边角场景。
 - **黑盒复刻 NVN**：没有官方文档，游戏很多决策依赖 NVN 调用副作用，漏一个就整层不画，只能靠日志计数与 dump 逐条对齐；离线 shader 一致性工具已经把能覆盖的 shader 验了一遍，后面继续补缺口。
 - **单设备 + 真机成本**：只有一台 MateBook Pro S，一轮全存档四角度对照 ≥1 小时，实验要打包、优先判别力最高的。
