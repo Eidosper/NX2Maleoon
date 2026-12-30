@@ -32,6 +32,7 @@
   - **进游戏后的 3D 场景**：主体地形、角色、光照和绝大部分图层已经和 NVN 对齐；水体波光（b297）、苔蔓/崖壁（b289/b290）和横纹/撕裂 0057（b355）都已修复；
   - **但它还是 Preview**：验证点位和场景有限，多为离线验证；帧率最新 b442 完整干净实测 **29.58 fps（1080p；720p 29.89 / 1440p 29.53）**，仍高于同机早期 NVN 基准约 27.9 fps，但离 45 fps 还有距离；不保证全流程、所有存档和边角场景都没问题。**能玩 ≠ 已经打磨到成品**，本肥鱼照实写。
 - **前端和工具链**：移动端极简壳、`nx2m` 命令行（切后端、注入输入、查状态、抓图、拉日志、存档点位）、HQF 增量推送都已经能用。
+- **另一条实验线——原生 Mln 直通**：不是默认路径；截至 b513 已从 API 探针做到**真实游戏资源的离屏影子渲染**，b508 起读档界面完整影子合成（模糊底图 + 5 槽列表 + 缩略图/文字/logo），b509–b513 正在试常驻影子帧与批处理；WSI/HDR 上屏、整帧 gameplay 和真实性能还没收口（详见下面「原生马良（Mln）API 直通进展」）。
 
 想自己试 MLN 后端的话，构建方式见下面的[开发向的说明](#开发向的说明)；目前还没有一键安装包，主要是本地构建和真机迭代。
 
@@ -51,14 +52,15 @@
 
 至于以后要不要直接用厂商原生 `Mln` API（原生直写），本鱼也做过对照研究：**NVN API 和 Mln API 领域概念中高相似，但接口形状、命令录制和绑定模型差得远，必须有一层完整桥接，不是逐函数替换**；详见 [NVN 与马良 API 相似度研究](doc/NVN与马良API相似度研究-20261230.md)。
 
-2026-12-30 又在真机上做了直调探针和微基准：**不能直接把 NVN 命令流接到 Mln，但直调路径的绑定/OG 更新成本明显低于当前 Vulkan lowering，下一步按“一个前端 + Vulkan/Maleoon 双 lowering”继续验证**（详见下面「原生马良（Mln）API 直写探针」）。另外从 b453 起，性能面板会在分辨率前标注当前 lowering/后端：`NVN` / `Vulkan` / `Mln`。
+2026-12-30 到 12-31 这条线已经从探针推进到**真实游戏资源的离屏影子渲染**：底座、真实 shader、真实纹理上传和读档界面完整影子合成都已验证，b509–b513 正在试常驻影子帧与批处理（详见下面「原生马良（Mln）API 直通进展」）。目标仍是“一个 MLN 前端 + Vulkan/Maleoon 双 lowering”，默认 Vulkan 路径不变；另外从 b453 起，性能面板会在分辨率前标注当前 lowering/后端：`NVN` / `Vulkan` / `Mln`。
 
-## 原生马良（Mln）API 直写探针（2026-12-30）
+## 原生马良（Mln）API 直通进展（2026-12-30 ~ 12-31，b513）
 
-在真机应用进程内直接 `dlopen("/system/lib64/libmaleoon.so")` 做了一轮探针（b448–b452，均通过 `LARECOMP_MLN_DIRECT_PROBE` opt-in，默认 Vulkan 路径不变）：
+这条线目前是 **opt-in 实验路径**，默认 Vulkan 后端和正常游玩不受影响；尚未接 WSI/HDR present 替换默认呈现。
 
-- **可直调**：`MlnCreateDevice`、`MlnGetGpuProperties` 成功（driverVersion `0x4fbccf1f`）；27 个关键符号中 25 个可用，graphics/compute OG、DataGraph、SchedulingGraph、BindingLayout/BindingSet/UpdateBindingSets、Program/ProgramInterface、Buffer/Image/RenderTarget、Timeline 全部存在；系统库还导出了 `MlnCreateDisplaySurface`、`MlnCreateSwapchain`、`MlnAcquireNextImage`、`MlnQueuePresentSwapchain`；只有 `MlnGetNativeBufferProperties`、`MlnGetMemoryNativeBuffer` 为空（外部内存零拷贝暂时不可用）。
-- **CPU 微基准**：
+### 已验证的里程碑
+
+- **API 探针与微基准（b448–b452）**：在真机应用进程内直接 `dlopen("/system/lib64/libmaleoon.so")` 成功（driverVersion `0x4fbccf1f`）；27 个关键符号中 25 个可用——`MlnCreateDevice`、graphics/compute OG、DataGraph、SchedulingGraph、BindingLayout/BindingSet/UpdateBindingSets、Program/ProgramInterface、Buffer/Image/RenderTarget、Timeline 全部存在；系统库还导出了 `MlnCreateDisplaySurface`、`MlnCreateSwapchain`、`MlnAcquireNextImage`、`MlnQueuePresentSwapchain`；只有 `MlnGetNativeBufferProperties`、`MlnGetMemoryNativeBuffer` 为空（外部内存零拷贝暂时不可用）。
 
 | 操作 | 实测耗时 | 折算 |
 |---|---:|---:|
@@ -70,9 +72,20 @@
 | 更新 3860 条 draw 的 OG modifier | 0.130 ms | 33.7 ns/cmd |
 | `MlnUpdateBindingSets` × 3860 | 0.480 ms | 124 ns/次 |
 
-- **结论**：不能把 NVN 命令流直接对接 Mln（Mln 没有 command buffer，仍需图编译和绑定管理）；但直调路径的每帧绑定/命令更新成本约 **0.61 ms/3860 draw**，明显低于当前 Vulkan lowering 的 plan data 6.0 ms + desc 查表/绑定约 3.5 ms。关键约束是 **3860 条 draw 的图形 OG 创建要 11.7 ms，必须跨帧烘焙/缓存，不能每帧重建**；剩余大头是 UBO/VB/IB 数据搬运，以及尚未验证的 GPU 提交合同（计算探针在 queue0 读回未执行、timeline 等待超时）和直调 WSI/HDR。
-- **路线调整**：按“一个 MLN 前端 + Vulkan/Maleoon 双 lowering”推进，Vulkan 保留为参考、回退和调试基线；P1 改为先做 Mln 离屏 RT 的 **image→buffer readback/dump**（合成场景验证指令和同步），游戏内动态画面不跨运行做逐像素对比，后续用“同帧重放”再和 Vulkan 对齐。
-- 直调相关实验代码目前在 `overlay/runtime/nvn/mln/mln_direct_*probe.cpp`，仅 `LARECOMP_MLN_DIRECT_PROBE` 开启时运行。
+  直调路径每帧绑定/命令更新约 **0.61 ms/3860 draw**，明显低于当前 Vulkan lowering 的 plan data 6.0 ms + desc 查表/绑定约 3.5 ms；但 3860 条 draw 的图形 OG 创建要 **11.7 ms**，必须跨帧烘焙/缓存，不能每帧重建。
+
+- **P1 离屏读回与帧 dump（b454–b456）**：64×64 RGBA8 离屏 RT 上提交 1 个 draw 的 graphics OG，再用 barrier OG（COLOR_ATTACHMENT→TRANSFER_SRC）+ transfer OG（copy image→buffer）提交并 `QueueWaitIdle`；中心像素 `(60,65,130,255)`、角落清屏色 `(26,51,76,255)`，16384 字节中 16332 非零（hash `d4e714cb`），确认能画进 RT 并读回。b456 接入 PNG 帧 dump（`LARECOMP_MLN_FRAMEDUMP=<every N>[:<max>]` 或触发文件 `android/framedump_req`），已实测 1920×1080 标题画面完整 dump（3.7 MB PNG，`f5923_1920x1080.png`）。
+- **直通底座 + 真实 shader（b469–b477）**：新增 `mln_maleoon.cpp/.h` 作为与 Vulkan emitter 并列的第二 lowering 后端，设备/队列/显存/绑定/Program/RenderTarget/Graphics OG→DataGraph→SchedulingGraph/上传读回全部跑通；64×64 离屏自检 PASS；**24/24 对真实游戏 shader pair 通过直调 `MlnCreateGraphicsProgram` 校验**（踩到 `programInterface` 必须挂 `bindingLayouts`，否则驱动内 SIGSEGV）。
+- **真实纹理 + 读档 UI 影子渲染（b478–b491）**：影子渲染器在下沉（lowering）后旁路复制一份走原生 Mln，离屏单帧重放并读回 RT。真实纹理上传已支持 Tegra block-linear 解 swizzle、BC1/BC3/BC4/BC5 解码、component swizzle、sampler 映射，以及 CPU 写入的线性字体 atlas 动态刷新（b491 修掉把字体 atlas 误按 block-linear 解 swizzle 导致的乱码）；b491 读档界面实际执行 **241 draw / 65 scope（sub=64）/ 24 shader program / 25 次纹理上传**，`prog_fail`/`tex_skip`/`miss_tex` 全 0，标题、5 槽日期地点、缩略图、选中框、自动保存、取消文字均出现在影子合成中。
+- **读档界面完整影子合成（b497–b508）**：定位并修掉背景被抹黑的两个根因：① 桥接 hooks 缺 `update_uniform`，blur draw 读到的 64KB driver-const 永远是最后一次写，UV 越界 clamp 到 `(1,1)`（b497 修复）；② 影子只在触发帧 active，转场帧产生的跨帧常驻 RT 没被渲染，之后被当全零 guest 纹理上传，全屏抹黑（b504 定位到 draw#96）；b508 新增 `LARECOMP_MLN_DIRECT_ADAPTIVE=1`，遇到从未见过的新 RT 身份自动唤醒影子渲染并保留 8 帧。b508 读档界面合成完整（模糊底图 + “读取哪个数据？” + 5 槽日期地点/缩略图/高亮/自动保存 + 取消 + 右侧 logo），RT0 `nonblack≈808 万`（另一次 run 794 万）、`alpha_nz=1,952,960/2,073,600`。
+- **常驻影子帧与批处理（b509–b513，进行中）**：从单次抓帧推进到 `LARECOMP_MLN_DIRECT_ALWAYS=1` 常驻影子模式：每帧 pass 合成一个 SchedulingGraph 提交、RT 缓存、barrier OG 缓存、帧级临时 buffer arena、动态字体 atlas 页写跟踪刷新；b513 常驻运行 2290 帧无 `sub_fail`/`bind_err`，读档界面影子捕获完整出图。影子侧每帧成本约 `draw 4.37ms + bind 1.89ms + 其余 2.41ms + submit 8.88ms`（其中 wait 6.64ms），这是 Vulkan 正常渲染旁路的开销，不代表最终直通帧率。
+
+### 当前边界
+
+- 默认仍是 Vulkan；**WSI/HDR present 未接**，还没有直接用 Mln 上屏。
+- **整帧 gameplay 影子捕获仍未验证**：b478 时代 3683 draw / 532 纹理曾触发 DEVICE_LOST / 驱动 SIGSEGV，需要常驻烘焙/批处理和格式补齐后再复测；3D 纹理、多 mip/layer 目前只传 level0/layer0，`fmt 0x2A/0x3F/0x4B/0x97` 等仍缺支持。
+- 读档界面**背景源图**暂时不同：shadow 是模糊 key art（含标题菜单残影），NVN 参考是模糊的实机画面；合成层已对齐，底图来源还要处理。
+- 性能：直调微基准好看，但 b513 的常驻影子是旁路开销，**真正替换 Vulkan 并接 present 后的 CPU/GPU 成本与帧率还没测**；下一步继续收口批处理/缓存，再接 WSI/HDR 与 gameplay 验证。
 
 ## 自己的东西是哪些
 
@@ -87,7 +100,7 @@
 - **SavageWindRecomp**（MIT）：上游里引用了不少它的修补思路（帧节奏、Maxwell 翻译细节、描述符缓存、BC4 上传、半分辨率 pass 等），overlay 里继续保留。
 - 还有 SDL3 的鸿蒙移植、shaderc、volk 这类第三方；完整的名单和出处见 [参考项目](doc/参考项目.md)。
 
-## 进度总览（2026-12-30）
+## 进度总览（2026-12-31 更新）
 
 ### 画面与功能
 
@@ -103,7 +116,7 @@
 | 已知画面问题 | 此前已知问题均已修复（到 b355）；**但验证点位、场景有限，多为离线验证**，暂未发现其他已知画面问题不代表所有场景都绝对没问题 |
 | 并发稳定性（b441/b442 已修） | b371 解锁 lowering 后曾出现标题竖纹、加载/游戏内闪烁和绿色竖墙，根因是 lowering 读取的共享 UBO/纹理池/program 等被其他线程并发改写；b441/b442 用 `g_lower_mu` 细粒度互斥 + 冻结列表 pinned 驱逐保护修复，用户确认正常；b428–b433 的 fast-reuse/UBOFIX/SPANPC 等实验已回退，高风险开关默认关闭 |
 | 调试工具链 | Graphics Profiler 抓帧对比已接入并作为首选排障手段（[调试指南](doc/调试指南.md)：先抓帧 → 再 passdbg 热停绘 → 最后日志/探针） |
-| 原生马良（Mln）直调探针 | 已做真机 opt-in 探针和微基准（b448–b452）：直调可用、绑定/OG 更新成本低，但无 command buffer，3860 draw 的图形 OG 创建 11.7ms 必须跨帧缓存；默认仍走 Vulkan，下一步按 Vulkan/Maleoon 双 lowering 做离屏 readback 验证 |
+| 原生马良（Mln）直通（实验路径） | 已打通设备/绑定/Program/OG 提交 + 24/24 真实 shader 校验 + 真实纹理（deswizzle/BC 解码/swizzle/sampler/动态 atlas）；b497–b508 修掉 `update_uniform` 缺钩子与跨帧 RT 缺失两个背景抹黑根因后，读档界面完整影子合成（RT0 `nonblack≈808 万`）；b509–b513 常驻影子模式跑 2290 帧无失败，影子侧每帧约 draw 4.37ms + bind 1.89ms + submit 8.88ms；默认仍走 Vulkan，WSI/HDR、gameplay 整帧与真实性能未收口 |
 | 性能面板 | b453 起在分辨率前标注当前 lowering/后端：`NVN` / `Vulkan` / `Mln` |
 | 极简移动端前端 + HQF 增量迭代 | 已完成基础闭环（壳 + CLI + HQF 增量推送） |
 | PC 端命令行（`nx2m`） | 已可用（run / input / status / shot / log / stop / saves 存档点位） |
@@ -139,8 +152,8 @@
 
 ## 接下来的重点
 
-- **冲 45 fps（头号任务）**：30fps 门槛已经过了，但 b442 完整干净采样回落到 1080p 29.58 fps（720p 29.89 / 1440p 29.53），离 45fps（22.2ms 帧预算）还差一截。先查清并发修复后的约 2.4 fps 回落能否压回，再按 [MLN 45 FPS 优化方案](doc/性能优化-45fps方案-20261230.md) 和 [CPU 执行路径多线程优化方案](doc/CPU执行路径多线程优化方案-20261229.md) 推进：CPU 侧继续压 lowering/descriptor（plan 数据、bind loop、draw 录制），并走冻结命令/plan 序列缓存（二级 CB 或 Vulkan 命令复用，只刷新变化的 UBO/VB）；GPU 侧按逐 pass timestamp 结果削减小 pass、pass 边界和主场景开销；最后处理 30fps pacing 上限解锁验证。
-- **原生马良（Mln）API 直写（双 lowering 探针阶段）**：已完成 NVN API 与厂商 Mln API 的相似度研究（[NVN 与马良 API 相似度研究](doc/NVN与马良API相似度研究-20261230.md)）和真机直调/微基准探针（见上面「原生马良（Mln）API 直写探针」）：直调可用，3860 draw 的 OG modifier 更新 0.13 ms、binding update 0.48 ms；但图形 OG 创建 11.7 ms 必须缓存，且没有 command buffer，仍需完整桥接。下一步做 Mln 离屏 readback/dump（合成场景 + 游戏内帧 dump，不做动态跨运行逐像素对比）和同帧重放对比，验证通过后再抽 `mln_vk.c` / `mln_maleoon.c` 双 lowering 接口；主线仍保持 MLN→Vulkan 的 45 fps 优化。
+- **冲 45 fps（头号任务，主攻转向原生 Mln 直通）**：30fps 门槛已经过了，但 b442 完整干净采样为 1080p 29.58 fps（720p 29.89 / 1440p 29.53），离 45fps（22.2ms 帧预算）还差一截。b443–b464 实测 Vulkan lowering 微优化已经见底：lower 21–23ms + driver submit/present 约 6–8ms + other 2–4ms，UBO 内容复用、VB/IB span 缓存、memfd 映射等都没有净收益，靠小修小补到不了 22.2ms。因此 b465 起正式把主攻转向“一个 MLN 前端 + Vulkan/Maleoon 双 lowering”的原生 Mln 直通；Vulkan 路径保留为参考、回退和调试基线。
+- **原生 Mln 直通（双 lowering 影子渲染阶段）**：已完成相似度研究、真机探针/微基准、24/24 真实 shader 校验、真实纹理上传，以及 b508 读档界面完整影子合成；b509–b513 正在验证常驻影子帧、单 SchedulingGraph 批处理、RT/barrier 缓存和动态 atlas 页写跟踪。下一步先把 gameplay 整帧影子跑稳（解决格式/3D/mip/layer 缺口和历史 DEVICE_LOST 风险）并处理背景源图差异，再接 WSI/HDR present 和真实性能验收。
 - **扩大验证覆盖**：现在验证点位和场景有限，多为离线验证；后续要把更多存档点位、场景和长流程在真机上跑一遍，重点盯 MLN 与 NVN 的回归对照，补齐边角场景。
 - **黑盒复刻 NVN**：没有官方文档，游戏很多决策依赖 NVN 调用副作用，漏一个就整层不画，只能靠日志计数与 dump 逐条对齐；离线 shader 一致性工具已经把能覆盖的 shader 验了一遍，后面继续补缺口。
 - **单设备 + 真机成本**：只有一台 MateBook Pro S，一轮全存档四角度对照 ≥1 小时，实验要打包、优先判别力最高的。
