@@ -48,6 +48,7 @@ typedef struct MlnLowerVb {
 // Vulkan hook maps it).  Valid only inside the draw hook.
 typedef struct MlnLowerState {
     MlnProgram *program;
+    uint64_t bind_gen;  // b367: bumped by every uniform/storage/texture bind (plan struct-key memo key)
     MlnLowerTexBind tex[MLN_LOWER_STAGES][MLN_LOWER_TEX_SLOTS];
     MlnLowerBufBind uni[MLN_LOWER_STAGES][MLN_LOWER_UNI_SLOTS];
     MlnLowerBufBind ssbo[MLN_LOWER_STAGES][MLN_LOWER_SSBO_SLOTS];
@@ -90,6 +91,8 @@ typedef struct MlnPipeKey {
     int32_t attrib_offset[MLN_MAX_VERTEX_ATTRIBS];
     uint32_t stream_stride[MLN_MAX_VERTEX_STREAMS];
     uint32_t stream_divisor[MLN_MAX_VERTEX_STREAMS];
+    uint32_t stream_used_mask;
+    uint32_t stream_maxoff[MLN_MAX_VERTEX_STREAMS];
     uint64_t hash;
 } MlnPipeKey;
 

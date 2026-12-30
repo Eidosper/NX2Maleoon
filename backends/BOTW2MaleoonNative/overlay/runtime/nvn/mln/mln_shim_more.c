@@ -15,6 +15,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+extern void mlnShimCmdLock(void), mlnShimCmdUnlock(void);
+extern void mlnLowerLock(void), mlnLowerUnlock(void);
+
 #define SH_A(i) (c->x[(i)])
 #define SH_AP(i) ((void *)(uintptr_t)c->x[(i)])
 #define SH_RET(v) (c->x[0] = (uint64_t)(v))
@@ -297,6 +300,8 @@ MSHIM(nvnTextureWriteTexels) {
     MlnTexture *t = tex_of(SH_A(0));
     const int32_t *r = (const int32_t *)SH_AP(2);
     if (!t || !r || !t->storage_addr) return;
+    mlnLowerLock();  // b441: guest texture storage is read by an in-flight lowering (b371 unlocked lower)
+    mlnShimCmdLock();
     {   static int nlog;
         if (mln_texlog() && nlog++ < 300)
             LOG("[mln] WriteTexels #%d tex=%p id=%u fmt=0x%x %dx%d lv=%d flags=0x%x region=%d,%d,%d %dx%dx%d data=%p storage=%#llx\n",
@@ -311,6 +316,8 @@ MSHIM(nvnTextureWriteTexels) {
     } else {
         LOG("[mln] partial WriteTexels not implemented\n");
     }
+    mlnShimCmdUnlock();
+    mlnLowerUnlock();
 }
 
 MSHIM(nvnTextureCompare) {
@@ -376,9 +383,11 @@ MSHIM(nvnTexturePoolInitialize) {
 }
 
 MSHIM(nvnTexturePoolRegisterTexture) {
+    mlnLowerLock();  // b441: pool entries are read by an in-flight lowering (unlocked from b371)
+    mlnShimCmdLock();
     MlnDescPool *p = (MlnDescPool *)SH_HOSTP(SH_A(0));
     uint32_t id = (uint32_t)SH_A(1);
-    if (!p || !p->tex || id >= p->count) return;
+    if (!p || !p->tex || id >= p->count) { mlnShimCmdUnlock(); mlnLowerUnlock(); return; }
     MlnTexSlot *s = &p->tex[id];
     uint64_t tg = SH_A(2);
     s->texture = tex_of(tg);
@@ -399,6 +408,8 @@ MSHIM(nvnTexturePoolRegisterTexture) {
     } else {
         s->has_view = 0;
     }
+    mlnShimCmdUnlock();
+    mlnLowerUnlock();
 }
 
 // ================================================================ samplers (16)
@@ -497,12 +508,16 @@ MSHIM(nvnSamplerPoolInitialize) {
 }
 
 MSHIM(nvnSamplerPoolRegisterSampler) {
+    mlnLowerLock();
+    mlnShimCmdLock();
     MlnDescPool *p = (MlnDescPool *)SH_HOSTP(SH_A(0));
     uint32_t id = (uint32_t)SH_A(1);
-    if (!p || !p->smp || id >= p->count) return;
+    if (!p || !p->smp || id >= p->count) { mlnShimCmdUnlock(); mlnLowerUnlock(); return; }
     MlnSampler *src = (MlnSampler *)SH_HOSTP(SH_A(2));
     if (src) p->smp[id] = *src;
     else memset(&p->smp[id], 0, sizeof(MlnSampler));
+    mlnShimCmdUnlock();
+    mlnLowerUnlock();
 }
 
 // ================================================================ programs (4)
@@ -586,6 +601,7 @@ MSHIM(nvnProgramInitialize) {
 }
 MSHIM(nvnProgramFinalize) {
     uint64_t g = SH_A(0);
+    mlnLowerLock();  // b441: free() must not race an in-flight lowering walking op->bind_program pointers
     void *pv = SH_HOSTP(g);
     g_fin_calls++;
     for (int k = 0; k < 8 && pv; k++)  // b193: was a wkprog program freed?
@@ -596,6 +612,7 @@ MSHIM(nvnProgramFinalize) {
             }
     free(pv);
     SH_HOSTP(g) = NULL;
+    mlnLowerUnlock();
 }
 MSHIM(nvnProgramSetShaders) { prog_set_shaders(c, 16); }
 MSHIM(nvnProgramSetShadersExt) { prog_set_shaders(c, 24); }
@@ -867,8 +884,20 @@ static MlnCmdBuffer *frozen_add(MlnCmdBuffer *cb) {
     if (!holder) return NULL;
     uint32_t i;
     if (g_frozen_used < MLN_FROZEN_N) i = g_frozen_used++;
-    else {  // full: evict the least-recently-resolved list
-        i = g_frozen_head;
+    else {  // full: evict the least-recently-resolved list that is not pinned for an in-flight lowering
+        // b436: b371 lowers with g_cmd_mu released and pins resolved frozen lists via mlnCmdBufferRetain (root->refs++).
+        // Evicting a pinned slot removes it from g_frozen_ht, so mlnShimCmdRegistered() in mlnVkLower returns false and
+        // the command buffer gets skipped mid-submit (dropped layers / split screen).  Walk the LRU for an unpinned one.
+        i = 0xFFFF;
+        for (uint32_t s = g_frozen_head; s != 0xFFFF; s = g_frozen_next[s]) {
+            MlnCmdBuffer *lst = g_frozen_list[s];
+            if (!lst || lst->refs <= 1) { i = (uint32_t)s; break; }
+        }
+        if (i == 0xFFFF) {
+            static uint32_t once;
+            if (once++ < 8) LOG("[mln] cbmap all %u frozen slots pinned, not adding\n", MLN_FROZEN_N);
+            return NULL;
+        }
         uint64_t age = (uint64_t)g_frozen_adds;  // (approximate; only for the recent-evict log)
         if (mln_cmdlog() || g_frozen_evict < 8 || (g_frozen_evict & 1023) == 1023)
             LOG("[mln] cbmap evict slot=%u unresolved=%llu%s\n", i,
@@ -1377,7 +1406,11 @@ MSHIM(nvnCommandBufferResetCounter) {
 MSHIM(nvnCommandBufferUpdateUniformBuffer) {
     MshCmd *m = sh_cmd(SH_A(0));
     if (!m) return;
+    mlnLowerLock();  // b441: memcpy below mutates guest UBO bytes an in-flight lowering may be snapshotting
+    mlnShimCmdLock();
     mlnCmdUpdateUniform(m->cb, SH_A(1) + SH_A(3), SH_AP(5), (uint32_t)SH_A(4));
+    mlnShimCmdUnlock();
+    mlnLowerUnlock();
 }
 MSHIM(nvnCommandBufferBarrier) {
     MshCmd *m = sh_cmd(SH_A(0));

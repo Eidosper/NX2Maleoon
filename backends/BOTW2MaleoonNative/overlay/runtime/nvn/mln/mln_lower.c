@@ -8,6 +8,7 @@
 #include <time.h>
 
 int g_mln_low_prof;
+uint32_t g_low_op_hist[MLN_OP_COUNT];
 uint64_t g_low_walk_ns, g_low_emit_ns, g_low_pipekey_ns, g_low_pipeintern_ns;
 static inline uint64_t low_now(void) {
     struct timespec ts;
@@ -102,6 +103,8 @@ static void lower_bind_tex(MlnLowerer *L, uint32_t stage, uint32_t slot, uint64_
     uint32_t tic = (uint32_t)(handle & 0xFFFFFu), tsc = (uint32_t)((handle >> 20) & 0xFFFu);
     MlnDescPool *tp = (MlnDescPool *)st->tpool, *sp = (MlnDescPool *)st->spool;
     MlnLowerTexBind *b = &st->tex[s][sl];
+    uint32_t old_sig = b->valid ? b->sig : 0;
+    int was_valid = b->valid;
     memset(b, 0, sizeof *b);
     if (tp && tp->tex && tic < tp->count) {
         MlnTexSlot *e = &tp->tex[tic];
@@ -116,6 +119,8 @@ static void lower_bind_tex(MlnLowerer *L, uint32_t stage, uint32_t slot, uint64_
     b->handle = (uint32_t)handle;
     b->valid = 1;
     b->sig = lower_texbind_sig(b);
+    // b369: narrow plan-structure generation: only a valid/sig change alters plan_struct_key for textures.
+    if (!was_valid || old_sig != b->sig) st->bind_gen++;
     st->tex_valid_mask[s] |= 1u << sl;
     L->stats.texbinds++;
 }
@@ -382,6 +387,20 @@ static void build_pipe_key(MlnLowerer *L, MlnPipeKey *k, uint32_t mode) {
         k->stream_stride[i] = L->streams[i].stride;
         k->stream_divisor[i] = L->streams[i].divisor;
     }
+    // b360: precompute which streams the attributes actually read and the highest attribute byte end per stream,
+    // so the Vulkan draw path does not rescan all attributes for every stream of every draw.
+    uint32_t used = 0;
+    for (uint32_t i = 0; i < ac; i++) {
+        uint32_t s = k->attrib_stream[i];
+        if (s >= MLN_MAX_VERTEX_STREAMS) continue;
+        used |= 1u << s;
+        int64_t ao = (int64_t)k->attrib_offset[i];
+        if (ao > 0) {
+            uint64_t e = (uint64_t)ao + 16;
+            if (e > k->stream_maxoff[s]) k->stream_maxoff[s] = (uint32_t)e;
+        }
+    }
+    k->stream_used_mask = used;
 }
 
 // ---------------------------------------------------------------- op walk
@@ -444,11 +463,14 @@ static void emit_draw(MlnLowerer *L, const MlnOp *op) {
 
 static void apply_op(MlnLowerer *L, const MlnCmdBuffer *cb, const MlnOp *op) {
     MlnLowerState *st = &L->st;
+    if (g_mln_low_prof && op->hdr.code < MLN_OP_COUNT) g_low_op_hist[op->hdr.code]++;
     switch (op->hdr.code) {
         case MLN_OP_BIND_PROGRAM: st->program = op->bind_program.program; break;
         case MLN_OP_BIND_UNIFORM: {
             uint32_t s = stage_slot(op->bind_uniform.stage), sl = op->bind_uniform.slot;
             if (sl < MLN_LOWER_UNI_SLOTS) {
+                // b369: plan_struct_key only sees valid+size, not addr; bump the generation on those changes only.
+                if (!st->uni[s][sl].valid || st->uni[s][sl].size != op->bind_uniform.size) st->bind_gen++;
                 st->uni[s][sl].addr = op->bind_uniform.addr;
                 st->uni[s][sl].size = op->bind_uniform.size;
                 st->uni[s][sl].valid = 1;
@@ -458,6 +480,7 @@ static void apply_op(MlnLowerer *L, const MlnCmdBuffer *cb, const MlnOp *op) {
         case MLN_OP_BIND_STORAGE: {
             uint32_t s = stage_slot(op->bind_storage.stage), sl = op->bind_storage.slot;
             if (sl < MLN_LOWER_SSBO_SLOTS) {
+                if (!st->ssbo[s][sl].valid || st->ssbo[s][sl].size != op->bind_storage.size) st->bind_gen++;
                 st->ssbo[s][sl].addr = op->bind_storage.addr;
                 st->ssbo[s][sl].size = op->bind_storage.size;
                 st->ssbo[s][sl].valid = 1;

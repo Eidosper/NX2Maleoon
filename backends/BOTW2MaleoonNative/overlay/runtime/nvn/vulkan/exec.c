@@ -1165,6 +1165,7 @@ void vk_full_barrier(VkCommandBuffer cb) {
     VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
     vk_barrier_timed(cb, &di);
 }
+void vk_pass_barrier_export(VkCommandBuffer cb);
 
 // LARECOMP_VK_BARRIER=scoped: same "all prior writes visible to all following work" semantics at a pass boundary,
 // without ALL_COMMANDS/MEMORY_WRITE/READ: explicit shader/attachment/transfer stages and accesses.  A/B-only for
@@ -1196,6 +1197,7 @@ static void vk_pass_barrier(VkCommandBuffer cb) {
     VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
     vk_barrier_timed(cb, &di);
 }
+void vk_pass_barrier_export(VkCommandBuffer cb) { vk_pass_barrier(cb); }
 
 static void ring_retire(void);
 void vc_flush(void);
@@ -9826,6 +9828,46 @@ int vk_pages_changed(uint64_t addr, uint64_t size, uint32_t since, uint32_t *now
         if (vc_page_gen[p] > since) changed = 1;
     }
     return changed;
+}
+
+// Batched page-generation scan for persistent span cache (mln_vk.c PSC): collect the OS write bits once for a range
+// and stamp written pages with one new generation; callers remember *now and later compare with check_gen without
+// re-querying the OS. Shares vc_page_gen/vc_page_gpu with vk_pages_changed.
+int vk_pages_scan_range(uint64_t addr, uint64_t size, uint32_t *now) {
+    if (!size || addr < HEAP_BASE || addr - HEAP_BASE + size > HEAP_MAX || !pt_init()) return -1;
+    uint64_t lo = (addr - HEAP_BASE) & ~(VC_PAGE - 1), hi = (addr - HEAP_BASE + size + VC_PAGE - 1) & ~(VC_PAGE - 1);
+    static uint64_t pages[4096];
+    uint32_t g = ++vc_gen;
+    for (uint64_t c = lo; c < hi; c += 4096ull * VC_PAGE) {
+        uint64_t ce = c + 4096ull * VC_PAGE < hi ? c + 4096ull * VC_PAGE : hi;
+        uint64_t pg = VC_PAGE;
+        int n = plat_written_pages(HEAP_BASE + c, ce - c, pages, 4096, &pg);
+        if (n < 0) return -1;
+        if (n >= 4096) for (uint64_t p = c / VC_PAGE; p < ce / VC_PAGE; p++) vc_page_gen[p] = g;
+        else for (int k = 0; k < n; k++) vc_page_gen[(pages[k] - HEAP_BASE) / VC_PAGE] = g;
+    }
+    *now = g;
+    return 0;
+}
+// 0: no tracked write since `since`, 1: written, -1: unknown/GPU-written.
+int vk_pages_check_gen(uint64_t addr, uint64_t size, uint32_t since) {
+    if (!size || addr < HEAP_BASE || addr - HEAP_BASE + size > HEAP_MAX || !pt_init()) return -1;
+    uint64_t lo = (addr - HEAP_BASE) & ~(VC_PAGE - 1), hi = (addr - HEAP_BASE + size + VC_PAGE - 1) & ~(VC_PAGE - 1);
+    for (uint64_t p = lo / VC_PAGE; p < hi / VC_PAGE; p++) {
+        if (vc_page_gpu[p]) return -1;
+        if (vc_page_gen[p] > since) return 1;
+    }
+    return 0;
+}
+
+// Internal (non-guest-CPU) writes into the heap: compute/gmem write-backs and guest snapshots copy directly into
+// guest memory, bypassing the mprotect-based page write tracker.  Stamp their pages so persistent caches (PSC spans,
+// plan tail tokens) observe the change on the next validation.
+void vk_pages_mark_write(uint64_t addr, uint64_t size) {
+    if (!size || addr < HEAP_BASE || addr - HEAP_BASE + size > HEAP_MAX || !pt_init()) return;
+    uint64_t lo = (addr - HEAP_BASE) & ~(VC_PAGE - 1), hi = (addr - HEAP_BASE + size + VC_PAGE - 1) & ~(VC_PAGE - 1);
+    uint32_t g = ++vc_gen;
+    for (uint64_t p = lo / VC_PAGE; p < hi / VC_PAGE; p++) vc_page_gen[p] = g;
 }
 
 // Heap pages [lo, hi) (offsets) written by the GPU: never cached from now on.

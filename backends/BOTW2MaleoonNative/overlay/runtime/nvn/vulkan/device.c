@@ -2356,6 +2356,13 @@ void vk_frame_end(const char *shot_path) {
     // with a pending wait left (inconsistent on slower/high-load frames).  Waiting the present submission's seq before
     // reusing the slot guarantees the acquire wait has been consumed on the GPU.
     slot_seq[slot] = seq;
+    {
+        // Diagnostic: wait until the GPU has finished the present submission (incl. writeback to the swapchain image)
+        // before handing the image to the compositor. Tests whether the display reads a frame that is still being written.
+        static int pwait_gpu = -1;
+        if (pwait_gpu < 0) { const char *e = getenv("LARECOMP_PRESENT_WAIT_GPU"); pwait_gpu = e && *e && atoi(e) != 0; }
+        if (pwait_gpu) vk_wait_seq(seq);
+    }
 #if defined(__ANDROID__) || defined(__OHOS__)
     if (s) s->submitted = plat_now_ns();
 #endif

@@ -621,8 +621,23 @@ static char *glsl_dbg_patch(const char *src, int stage, uint64_t code) {
     return cur;
 }
 
-static MlnShaderPair *g_pairs;
+// b360: pairs are individually allocated (pointer table grows by realloc): callers cache MlnShaderPair* across draws,
+// so growing one contiguous realloc'ed array dangled every cached pointer (crash during save load when >256 pairs
+// got compiled).  Individual objects never move.
+static MlnShaderPair **g_pairs;
 static uint32_t g_npairs, g_cpairs, g_nfail;
+// b361: O(1) pair lookup (the old linear scan under g_lock made cache misses ~5.6 us each).
+#define SHADER_PAIR_HT 8192
+static uint32_t *g_pair_ht;
+static inline uint32_t shader_pair_hash(uint64_t vs_code, uint64_t fs_code, uint64_t flags, uint32_t vs_csize,
+                                        uint32_t fs_csize) {
+    uint64_t h = vs_code * 0x9e3779b97f4a7c15ull;
+    h ^= fs_code + 0x517cc1b727220a95ull + (h << 6) + (h >> 2);
+    h ^= flags * 0x100000001b3ull;
+    h ^= ((uint64_t)vs_csize << 32) | fs_csize;
+    h ^= h >> 33; h *= 0xff51afd7ed558ccdull; h ^= h >> 33;
+    return (uint32_t)h;
+}
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static int compile_stage(uint64_t code, uint32_t max_size, uint32_t csize, int stage, uint32_t vs_out_mask,
@@ -750,20 +765,39 @@ const MlnShaderPair *mlnShaderPair(uint64_t vs_code, uint32_t vs_max, uint32_t v
     // Only the conventions this target uses are part of the key; the code block addresses + cbuf sizes identify a
     // program pair.  (vs_max is a fixed window; kept out of the key like before.)
     pthread_mutex_lock(&g_lock);
-    for (uint32_t i = 0; i < g_npairs; i++) {
-        if (g_pairs[i].vs_code == vs_code && g_pairs[i].fs_code == fs_code && g_pairs[i].flags == flags &&
-            g_pairs[i].vs_csize == vs_csize && g_pairs[i].fs_csize == fs_csize) {
-            pthread_mutex_unlock(&g_lock);
-            return &g_pairs[i];
+    if (!g_pair_ht) g_pair_ht = (uint32_t *)calloc(SHADER_PAIR_HT, sizeof *g_pair_ht);
+    if (g_pair_ht) {
+        uint32_t slot = shader_pair_hash(vs_code, fs_code, flags, vs_csize, fs_csize) & (SHADER_PAIR_HT - 1);
+        for (uint32_t n = 0; n < SHADER_PAIR_HT; n++) {
+            uint32_t e = g_pair_ht[slot];
+            if (!e) break;
+            uint32_t i = e - 1;
+            if (g_pairs[i]->vs_code == vs_code && g_pairs[i]->fs_code == fs_code &&
+                g_pairs[i]->flags == flags && g_pairs[i]->vs_csize == vs_csize &&
+                g_pairs[i]->fs_csize == fs_csize) {
+                pthread_mutex_unlock(&g_lock);
+                return g_pairs[i];
+            }
+            slot = (slot + 1) & (SHADER_PAIR_HT - 1);
+        }
+    } else {
+        for (uint32_t i = 0; i < g_npairs; i++) {
+            if (g_pairs[i]->vs_code == vs_code && g_pairs[i]->fs_code == fs_code && g_pairs[i]->flags == flags &&
+                g_pairs[i]->vs_csize == vs_csize && g_pairs[i]->fs_csize == fs_csize) {
+                pthread_mutex_unlock(&g_lock);
+                return g_pairs[i];
+            }
         }
     }
     if (g_npairs == g_cpairs) {
         uint32_t cap = g_cpairs ? g_cpairs * 2 : 256;
-        MlnShaderPair *n = (MlnShaderPair *)realloc(g_pairs, (size_t)cap * sizeof(MlnShaderPair));
+        MlnShaderPair **n = (MlnShaderPair **)realloc(g_pairs, (size_t)cap * sizeof *n);
         if (!n) { g_nfail++; pthread_mutex_unlock(&g_lock); return NULL; }
         g_pairs = n; g_cpairs = cap;
     }
-    MlnShaderPair *p = &g_pairs[g_npairs];
+    MlnShaderPair *p = (MlnShaderPair *)calloc(1, sizeof *p);
+    if (!p) { g_nfail++; pthread_mutex_unlock(&g_lock); return NULL; }
+    g_pairs[g_npairs] = p;
     memset(p, 0, sizeof *p);
     p->vs_code = vs_code; p->fs_code = fs_code; p->flags = flags; p->vs_csize = vs_csize; p->fs_csize = fs_csize;
     p->vs_const_addr = vs_const_addr; p->vs_const_size = vs_const_size;
@@ -802,8 +836,43 @@ const MlnShaderPair *mlnShaderPair(uint64_t vs_code, uint32_t vs_max, uint32_t v
         }
         p->desc_cnt[set] = (uint16_t)(p->desc_n - p->desc_off[set]);
     }
+    // b381: turn the game UBO slots (3..17) into VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC up to the device's
+    // maxDescriptorSetUniformBuffersDynamic limit (same cap legacy exec.c applies).  b377 converted every slot in both
+    // stages unconditionally (up to 30 dynamic bindings per set), exceeding the limit -> corrupted UBO reads.
+    {
+        uint32_t lim = g_vk.props.limits.maxDescriptorSetUniformBuffersDynamic;
+        if (lim > 64) lim = 64;
+        if (getenv("LARECOMP_NO_DYN_UBO")) lim = 0;
+        // b389: opt-in until the shared-pool path has content-safe snapshots (address-only dedupe is unsafe: UBO
+        // bytes at one address are rewritten in place during a submission).
+        { const char *ue = getenv("LARECOMP_MLN_UBOPOOL"); if (!ue || !*ue || atoi(ue) == 0) lim = 0; }
+        uint32_t used = 0, minb = 3;
+        { const char *mb = getenv("LARECOMP_MLN_DYN_MINB"); if (mb && *mb) { int v = atoi(mb); if (v >= 3 && v < 18) minb = (uint32_t)v; } }
+        for (uint32_t b = minb; b < 18 && used < lim; b++) {
+            for (uint32_t j = 0; j < p->desc_n && used < lim; j++) {
+                if (p->desc_b[j].type != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) continue;
+                if ((p->desc_b[j].binding & 127u) != b) continue;
+                p->desc_b[j].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+                for (uint32_t k = 0; k < p->vs_nbinds; k++)
+                    if (p->vs_binds[k].set == p->desc_b[j].set && p->vs_binds[k].binding == p->desc_b[j].binding)
+                        p->vs_binds[k].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+                for (uint32_t k = 0; k < p->fs_nbinds; k++)
+                    if (p->fs_binds[k].set == p->desc_b[j].set && p->fs_binds[k].binding == p->desc_b[j].binding)
+                        p->fs_binds[k].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+                used++;
+            }
+        }
+        static uint32_t dlog;
+        if (dlog++ < 8)
+            LOG("[mln] dynubo limit=%u used=%u desc=%u (vs=%u fs=%u)\n", lim, used, p->desc_n, p->vs_nbinds, p->fs_nbinds);
+    }
     p->state = (okv && okf) ? 1 : 2;
     if (p->state != 1) g_nfail++;
+    if (g_pair_ht && g_npairs < SHADER_PAIR_HT * 3 / 4) {
+        uint32_t slot = shader_pair_hash(vs_code, fs_code, flags, vs_csize, fs_csize) & (SHADER_PAIR_HT - 1);
+        while (g_pair_ht[slot]) slot = (slot + 1) & (SHADER_PAIR_HT - 1);
+        g_pair_ht[slot] = g_npairs + 1;
+    }
     g_npairs++;
     pthread_mutex_unlock(&g_lock);
     return p;

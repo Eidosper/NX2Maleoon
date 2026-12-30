@@ -255,7 +255,22 @@ typedef struct MlnPassNode {
     uint32_t flags;
 } MlnPassNode;
 
+typedef struct MlnCmdShadowTex {
+    const void *texture;
+    const void *sampler;
+    uint32_t handle;
+    uint8_t has_view, valid;
+    MlnTextureView view;
+} MlnCmdShadowTex;
+typedef struct MlnCmdShadow {
+    const void *program;
+    uint8_t program_v;
+    struct { uint64_t addr; uint32_t size; uint8_t v; } uni[2][32], ssbo[2][32];
+    struct { uint64_t addr; uint32_t size, stride; uint8_t v; } vb[16];
+    MlnCmdShadowTex tex[2][32];
+} MlnCmdShadow;
 typedef struct MlnCmdBuffer {
+    MlnCmdShadow sh;  // b357: recording-time shadow state for skipping redundant binds
     MlnOp *ops;
     uint32_t op_count, op_cap;
     MlnDrawItem *draws;

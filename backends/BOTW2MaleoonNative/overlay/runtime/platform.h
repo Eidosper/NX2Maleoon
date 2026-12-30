@@ -27,6 +27,10 @@ bool plat_reset_guest(uint64_t lo, uint64_t hi);
 // MEM_WRITE_WATCH), their addresses into pages[] (at most max), and the tracking reset for the range. Returns the
 // count (max: maybe more), or -1 where there is no tracking (macOS, Linux). Page size: *page.
 int plat_written_pages(uint64_t addr, uint64_t size, uint64_t *pages, int max, uint64_t *page);
+// b395: cheap per-page write generation token for plan UBO caching (protected pages only; 0 = unavailable) and
+// bulk re-arm of previously recorded source pages back to read-only protection.
+int plat_pages_token(uint64_t addr, uint64_t size, uint64_t *out);
+void plat_pages_rearm(uint64_t addr, uint64_t size);
 // Android: write tracking made by protecting pages (none until enabled, for the guest range [lo, hi)), and the pages
 // of [addr, addr+size) made writable before the OS itself writes there (a read into guest memory can't fault: EFAULT).
 // No-ops elsewhere (Windows tracks writes itself).

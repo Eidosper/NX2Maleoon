@@ -115,6 +115,7 @@ static void side_reset(MlnCmdBuffer *cb) {
     release_call_ops(cb);
     free_owned_ops(cb);
     free_clones(cb);
+    memset(&cb->sh, 0, sizeof cb->sh);
     cb->op_count = 0;
     cb->draw_count = 0;
     cb->pass_count = 0;
@@ -457,26 +458,52 @@ void mlnCmdBarrier(MlnCmdBuffer *cb, uint32_t src_stage, uint32_t dst_stage, uin
 void mlnCmdCall(MlnCmdBuffer *cb, MlnCmdBuffer *sub) {
     MlnOp *op = push_op(cb, MLN_OP_CALL, sizeof(MlnOpCallS));
     if (op) op->call.sub = sub;
+    // called buffer can change arbitrary state; force following binds to be recorded
+    if (cb) memset(&cb->sh, 0, sizeof cb->sh);
 }
 
 void mlnCmdBindProgram(MlnCmdBuffer *cb, MlnProgram *program) {
+    if (cb && cb->recording && cb->sh.program_v && cb->sh.program == (const void *)program) return;
     MlnOp *op = push_op(cb, MLN_OP_BIND_PROGRAM, sizeof(MlnOpBindProgram));
-    if (op) op->bind_program.program = program;
+    if (op) {
+        op->bind_program.program = program;
+        cb->sh.program = (const void *)program; cb->sh.program_v = 1;
+    }
 }
 
 void mlnCmdBindUniform(MlnCmdBuffer *cb, uint32_t stage, uint32_t slot, uint64_t addr, uint32_t size) {
+    if (cb && cb->recording && slot < 32) {
+        uint32_t s = stage & 1;
+        if (cb->sh.uni[s][slot].v && cb->sh.uni[s][slot].addr == addr && cb->sh.uni[s][slot].size == size) return;
+        cb->sh.uni[s][slot].addr = addr; cb->sh.uni[s][slot].size = size; cb->sh.uni[s][slot].v = 1;
+    }
     MlnOp *op = push_op(cb, MLN_OP_BIND_UNIFORM, sizeof(MlnOpBindUniform));
     if (!op) return;
     op->bind_uniform.stage = stage; op->bind_uniform.slot = slot; op->bind_uniform.addr = addr; op->bind_uniform.size = size;
 }
 
 void mlnCmdBindStorage(MlnCmdBuffer *cb, uint32_t stage, uint32_t slot, uint64_t addr, uint32_t size) {
+    if (cb && cb->recording && slot < 32) {
+        uint32_t s = stage & 1;
+        if (cb->sh.ssbo[s][slot].v && cb->sh.ssbo[s][slot].addr == addr && cb->sh.ssbo[s][slot].size == size) return;
+        cb->sh.ssbo[s][slot].addr = addr; cb->sh.ssbo[s][slot].size = size; cb->sh.ssbo[s][slot].v = 1;
+    }
     MlnOp *op = push_op(cb, MLN_OP_BIND_STORAGE, sizeof(MlnOpBindStorageS));
     if (!op) return;
     op->bind_storage.stage = stage; op->bind_storage.slot = slot; op->bind_storage.addr = addr; op->bind_storage.size = size;
 }
 
 void mlnCmdBindTexture(MlnCmdBuffer *cb, uint32_t stage, uint32_t slot, MlnTexture *texture, const MlnTextureView *view, bool has_view, uint32_t handle, const MlnSampler *sampler) {
+    if (cb && cb->recording && slot < 32) {
+        uint32_t s = stage & 1;
+        MlnCmdShadowTex *sh = &cb->sh.tex[s][slot];
+        if (sh->valid && sh->texture == (const void *)texture && sh->sampler == (const void *)sampler &&
+            sh->handle == handle && sh->has_view == (has_view ? 1 : 0) &&
+            (!has_view || (view && memcmp(&sh->view, view, sizeof *view) == 0))) return;
+        sh->texture = (const void *)texture; sh->sampler = (const void *)sampler; sh->handle = handle;
+        sh->has_view = has_view ? 1 : 0; sh->valid = 1;
+        if (view && has_view) sh->view = *view;
+    }
     MlnOp *op = push_op(cb, MLN_OP_BIND_TEXTURE, sizeof(MlnOpBindTexture));
     if (!op) return;
     op->bind_texture.stage = stage;
@@ -489,6 +516,7 @@ void mlnCmdBindTexture(MlnCmdBuffer *cb, uint32_t stage, uint32_t slot, MlnTextu
 }
 
 void mlnCmdBindTexturesDeferred(MlnCmdBuffer *cb, uint32_t stage, uint32_t first, uint32_t count, uint64_t guest_handle_array) {
+    if (cb) for (uint32_t s = 0; s < 2; s++) for (uint32_t q = 0; q < 32; q++) cb->sh.tex[s][q].valid = 0;
     MlnOp *op = push_op(cb, MLN_OP_BIND_TEXTURES_DEFERRED, sizeof(MlnOpBindTexDeferred));
     if (!op) return;
     op->bind_tex_deferred.stage = stage; op->bind_tex_deferred.first = first;
@@ -496,6 +524,11 @@ void mlnCmdBindTexturesDeferred(MlnCmdBuffer *cb, uint32_t stage, uint32_t first
 }
 
 void mlnCmdBindVertexBuffer(MlnCmdBuffer *cb, uint32_t stream, uint64_t addr, uint32_t size, uint32_t stride) {
+    if (cb && cb->recording && stream < 16) {
+        if (cb->sh.vb[stream].v && cb->sh.vb[stream].addr == addr && cb->sh.vb[stream].size == size &&
+            cb->sh.vb[stream].stride == stride) return;
+        cb->sh.vb[stream].addr = addr; cb->sh.vb[stream].size = size; cb->sh.vb[stream].stride = stride; cb->sh.vb[stream].v = 1;
+    }
     MlnOp *op = push_op(cb, MLN_OP_BIND_VERTEX_BUFFER, sizeof(MlnOpBindVertexBuffer));
     if (!op) return;
     op->bind_vertex_buffer.stream = stream;
@@ -813,6 +846,11 @@ MlnCmdBuffer *mlnCmdBufferFreeze(MlnCmdBuffer *src) {
     }
     return holder;
 }
+
+// b371: expose immutable-snapshot retain/release so QueueSubmit can drop the shim lock while lowering
+// (recording threads then overlap with lowering; caller must hold the shim cmd lock for both calls).
+void mlnCmdBufferRetain(MlnCmdBuffer *cb) { if (cb) cb->refs++; }
+void mlnCmdBufferRelease(MlnCmdBuffer *cb) { if (cb) cmd_release(cb); }
 
 // Recording -> Finalize bake check without a GPU (LARECOMP_MLN_SELFTEST=1 at startup).
 int mlnCmdSelftest(void) {

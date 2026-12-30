@@ -183,6 +183,8 @@ bool plat_reserve_guest(uint64_t lo, uint64_t hi) {
 
 static uint64_t wt_lo, wt_hi;  // (page write tracking, below)
 static uint8_t *wt_state;
+static uint32_t *wt_wgen;        // per-page monotonic write-fault generation (b395: cheap token for plan UBO cache)
+static uint32_t wt_all_epoch;    // bumped whenever tracking loses per-page protection globally
 static void wt_lock(void);
 static void wt_unlock(void);
 
@@ -191,6 +193,7 @@ bool plat_reset_guest(uint64_t lo, uint64_t hi) {
         uint64_t a = lo < wt_lo ? wt_lo : lo, e = hi > wt_hi ? wt_hi : hi;
         wt_lock();
         memset(wt_state + ((a - wt_lo) >> 12), 0, (size_t)((e - a) >> 12));
+        wt_all_epoch++;
         wt_unlock();
     }
     return mmap((void *)(uintptr_t)lo, hi - lo, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED,
@@ -212,9 +215,11 @@ void plat_write_tracking_enable(uint64_t lo, uint64_t hi) {
     lo &= ~0xFFFull;
     hi = (hi + 0xFFF) & ~0xFFFull;
     uint8_t *s = calloc((size_t)((hi - lo) >> 12), 1);
-    if (!s) return;
+    uint32_t *g = calloc((size_t)((hi - lo) >> 12), sizeof(uint32_t));
+    if (!s || !g) { free(s); free(g); return; }
     wt_lo = lo; wt_hi = hi;
     wt_state = s;
+    wt_wgen = g;
     {
         const char *e = getenv("LARECOMP_WT_FAULT_RUN_KB");
         long kb = e ? atol(e) : 1024;
@@ -231,6 +236,7 @@ static volatile int wt_reopened;
 static bool wt_reopen_all(void) {
     if (mprotect((void *)(uintptr_t)wt_lo, wt_hi - wt_lo, PROT_READ | PROT_WRITE)) return false;
     memset(wt_state, 0, (size_t)((wt_hi - wt_lo) >> 12));
+    wt_all_epoch++;
     wt_reopened++;
     return true;
 }
@@ -248,7 +254,7 @@ static bool wt_fault(uint64_t a) {
         uint64_t s = p, e = p + 1;
         while (s > 0 && p - s < wt_frun && wt_state[s - 1] == 1) s--;
         while (e < np && e - p <= wt_frun && wt_state[e] == 1) e++;
-        for (uint64_t k = s; k < e; k++) wt_state[k] = 2;
+        for (uint64_t k = s; k < e; k++) { wt_state[k] = 2; wt_wgen[k]++; }
         wt_n_runs++, wt_n_run_pages += e - s;
         if (mprotect((void *)(uintptr_t)(wt_lo + (s << 12)), (size_t)(e - s) << 12, PROT_READ | PROT_WRITE))
             ours = wt_reopen_all();
@@ -263,10 +269,12 @@ static bool wt_fault(uint64_t a) {
                 if (errno == ENOMEM && wt_reopen_all()) ours = true;
                 break;
             }
+            wt_wgen[k]++;
             ours = true;
             continue;
         }
         wt_state[k] = 2;
+        wt_wgen[k]++;
         if (mprotect((void *)(uintptr_t)(wt_lo + (k << 12)), 4096, PROT_READ | PROT_WRITE)) {
             ours = wt_reopen_all();
             break;
@@ -291,7 +299,7 @@ void plat_write_prepare(uint64_t addr, uint64_t size) {
     for (uint64_t p = p0; p < p1;) {
         if (wt_state[p] != 1) { p++; continue; }
         uint64_t q = p;
-        while (q < p1 && wt_state[q] == 1) wt_state[q++] = 2;
+        while (q < p1 && wt_state[q] == 1) { wt_state[q] = 2; wt_wgen[q]++; q++; }
         mprotect((void *)(uintptr_t)(wt_lo + (p << 12)), (q - p) << 12, PROT_READ | PROT_WRITE);
         p = q;
     }
@@ -332,6 +340,36 @@ int plat_written_pages(uint64_t addr, uint64_t size, uint64_t *pages, int max, u
     }
     wt_unlock();
     return n > max ? max : n;
+}
+
+int plat_pages_token(uint64_t addr, uint64_t size, uint64_t *out) {
+    if (!wt_state || !size || addr < wt_lo || addr >= wt_hi || addr + size > wt_hi) return 0;
+    uint64_t p0 = (addr - wt_lo) >> 12, p1 = (addr + size - wt_lo + 0xFFF) >> 12;
+    uint64_t h = 1469598103934665603ull ^ ((uint64_t)wt_all_epoch * 0x9e3779b97f4a7c15ull);
+    wt_lock();
+    for (uint64_t p = p0; p < p1; p++) {
+        if (wt_state[p] != 1) { wt_unlock(); return 0; }
+        h = (h ^ (uint64_t)wt_wgen[p]) * 1099511628211ull;
+    }
+    wt_unlock();
+    *out = h | 1;
+    return 1;
+}
+
+void plat_pages_rearm(uint64_t addr, uint64_t size) {
+    if (!wt_state || !size || addr < wt_lo || addr >= wt_hi || addr + size > wt_hi) return;
+    uint64_t p0 = (addr - wt_lo) >> 12, p1 = (addr + size - wt_lo + 0xFFF) >> 12;
+    wt_lock();
+    for (uint64_t p = p0; p < p1;) {
+        if (wt_state[p] == 1) { p++; continue; }
+        uint64_t q = p;
+        while (q < p1 && wt_state[q] != 1) q++;
+        if (!mprotect((void *)(uintptr_t)(wt_lo + (p << 12)), (size_t)(q - p) << 12, PROT_READ)) {
+            for (uint64_t k = p; k < q; k++) wt_state[k] = 1;
+        }
+        p = q;
+    }
+    wt_unlock();
 }
 
 int plat_protect(uint64_t addr, uint64_t size, int prot) {

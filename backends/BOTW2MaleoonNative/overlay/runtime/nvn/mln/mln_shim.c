@@ -218,6 +218,9 @@ MSHIM(nvnQueueInitialize) {
     if (SH_A(0)) SH_HOST(SH_A(0)) = q;
     SH_RET(1);
 }
+static pthread_mutex_t g_lower_mu = PTHREAD_MUTEX_INITIALIZER;
+void mlnLowerLock(void) { pthread_mutex_lock(&g_lower_mu); }
+void mlnLowerUnlock(void) { pthread_mutex_unlock(&g_lower_mu); }
 static int mln_nolower(void) {  // b47/b48 experiment flags: split Vulkan lowering (submit) from present on the crash A path
     static int v = -1;
     if (v < 0) { const char *e = getenv("LARECOMP_MLN_NOLOWER"); v = e && *e && strcmp(e, "0") != 0; }
@@ -249,13 +252,50 @@ MSHIM(nvnQueueSubmitCommands) {
                     (unsigned long long)h[i], (void *)cb, cb ? (unsigned)cb->op_count : 0u, cb ? (unsigned)cb->draw_count : 0u);
             }
         }
+    } 
+    // b371: pin the resolved frozen lists, drop the recording lock while lowering so other guest threads can keep
+    // recording (they used to block in EndRecording/CallCommands for the whole 30ms lower), and serialize only the
+    // Vulkan lowering/submit itself.
+    static int unlock_lower = -1;
+    if (unlock_lower < 0) {
+        const char *e = getenv("LARECOMP_MLN_UNLOCKLOWER");
+        unlock_lower = (!e || !*e) ? 1 : atoi(e) != 0;
     }
-    for (uint32_t i = 0; i < n; i++) {
-        MlnCmdBuffer *cb = mlnShimResolveCmd(h[i]);
-        if (cb) mlnVkLower(cb);
+    if (!unlock_lower || n > 256) {
+        for (uint32_t i = 0; i < n; i++) {
+            MlnCmdBuffer *cb = mlnShimResolveCmd(h[i]);
+            if (cb) mlnVkLower(cb);
+        }
+        mlnVkSubmitFrame();
+        mlnShimCmdUnlock();
+        return;
     }
-    mlnVkSubmitFrame();
-    mlnShimCmdUnlock();
+    {
+        MlnCmdBuffer *cbs[256];
+        uint8_t pinned[256];
+        uint32_t nc = 0;
+        extern void mlnCmdBufferRetain(MlnCmdBuffer *);
+        extern void mlnCmdBufferRelease(MlnCmdBuffer *);
+        for (uint32_t i = 0; i < n; i++) {
+            MlnCmdBuffer *cb = mlnShimResolveCmd(h[i]);
+            if (!cb || cb->op_count == 0) continue;
+            pinned[nc] = 0;
+            if (cb->refs > 0) { mlnCmdBufferRetain(cb); pinned[nc] = 1; }
+            cbs[nc++] = cb;
+        }
+        mlnShimCmdUnlock();
+        {
+            mlnLowerLock();
+            for (uint32_t i = 0; i < nc; i++) mlnVkLower(cbs[i]);
+            mlnVkSubmitFrame();
+            mlnLowerUnlock();
+        }
+        if (nc) {
+            mlnShimCmdLock();
+            for (uint32_t i = 0; i < nc; i++) if (pinned[i]) mlnCmdBufferRelease(cbs[i]);
+            mlnShimCmdUnlock();
+        }
+    }
 }
 MSHIM(nvnQueueFlush) { (void)c; nvn_probe_cnt("flush"); }
 static uint64_t g_mln_sync_seq;
@@ -447,7 +487,9 @@ MSHIM(nvnMemoryPoolInitialize) {
     SH_RET(1);
 }
 MSHIM(nvnMemoryPoolFinalize) {
+    mlnLowerLock();
     if (SH_A(0)) { free(SH_HOST(SH_A(0))); SH_HOST(SH_A(0)) = NULL; }
+    mlnLowerUnlock();
 }
 MSHIM(nvnMemoryPoolSetDebugLabel) { (void)c; }
 MSHIM(nvnMemoryPoolMap) { nvn_probe_cnt("poolmap"); MlnMemoryPool *p = (MlnMemoryPool *)SH_HOST(SH_A(0)); SH_RET(p ? (uint64_t)(uintptr_t)p->storage : 0); }

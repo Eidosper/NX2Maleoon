@@ -68,11 +68,27 @@ static inline int pf_on(void) {
     if (g_pf_on < 0) { const char *e = getenv("LARECOMP_MLN_PERF"); g_pf_on = (e && *e && strcmp(e, "0") != 0) ? 1 : 0; }
     return g_pf_on;
 }
+// b415: minimal-overhead per-frame CPU accounting (LARECOMP_MLN_CPUTIME=1): a handful of clock_gettime calls per
+// frame instead of PERF's per-draw/per-slot timers.  Tells whether a frame interval is CPU-busy or GPU/present-wait.
+static int g_ct_on = -1;
+static inline int ct_on(void) {
+    if (g_ct_on < 0) { const char *e = getenv("LARECOMP_MLN_CPUTIME"); g_ct_on = (e && *e && strcmp(e, "0") != 0) ? 1 : 0; }
+    return g_ct_on;
+}
+static uint64_t ct_lower_ns, ct_sub_ns, ct_pres_ns, ct_frame_last, ct_frame_acc_ns;
+static uint32_t ct_n;
+static inline uint64_t pf_now(void);
 static inline uint64_t pf_now(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
+// b370: shim-wall accounting (PERF only): total wall time spent inside NVN shim entry points (all threads,
+// nested calls counted once per thread).  wall - shim = guest recompiled code + non-NVN HLE time.
+uint64_t g_shim_ns, g_shim_calls;
+__thread int g_shim_td;
+int mlnPerfOn(void) { return pf_on(); }
+uint64_t mlnPerfNow(void) { return pf_now(); }
 static uint64_t pf_lower_ns, pf_dyn_ns, pf_wb_ns, pf_lowersubmit_ns;
 static uint64_t pf_dyn_scan_ns, pf_dyn_query_ns, pf_dyn_hash_ns;
 static uint64_t pf_draw_ns, pf_preup_ns, pf_pair_ns, pf_pipe_ns, pf_gmem_ns, pf_desc_ns, pf_vb_ns, pf_ib_ns, pf_cmd_ns;
@@ -82,6 +98,7 @@ static uint64_t pf_plan_key_ns, pf_plan_build_ns, pf_plan_data_ns, pf_plan_bindl
 static uint64_t pf_desc_old_ns;
 extern int g_mln_low_prof;
 extern uint64_t g_low_walk_ns, g_low_emit_ns, g_low_pipekey_ns, g_low_pipeintern_ns;
+extern uint32_t g_low_op_hist[];
 static uint64_t pf_gap_ns[3], pf_last_hook_end;
 static void pf_note_gap(int which) {
     uint64_t now = pf_now();
@@ -92,6 +109,8 @@ static uint64_t pf_desc_resolve_ns, pf_desc_alloc_ns, pf_desc_upd_ns, pf_desc_bi
 static uint64_t pf_begin_ns, pf_end_ns, pf_presentvulkan_ns, pf_texget_ns, pf_smp_ns, pf_span_ns;
 static uint64_t pf_uniform_ns, pf_clear_ns, pf_barrier_ns, pf_sync_ns, pf_submitframe_ns;
 static uint64_t pf_brflush_ns, pf_brtexget_ns, pf_brload_ns, pf_brbeginapi_ns, pf_br_active_ns, pf_br_slice_ns;
+static uint32_t g_pk_hits, g_pk_misses, g_pk_bad;
+static uint64_t g_head_skip_bytes, g_head_copy_bytes;
 static uint32_t pf_draws, pf_descsets, pf_descalloc, pf_descupd, pf_descwrites, pf_spannew, pf_spanhit;
 static uint32_t pf_descsig_total, pf_descsig_dup, pf_sync_calls, pf_barrier_calls, pf_desc_cache_hit;
 static uint32_t pf_dyn_ntex, pf_dyn_q, pf_dyn_h, pf_dyn_calls;
@@ -620,16 +639,23 @@ static int span_bloom_maybe(uint64_t lo, uint64_t hi) {
     return 0;
 }
 
+static void psc_validate_all(void);  // b364: page-write-tracking validation of persistent spans at submission start
 static void span_sync_seq(void) {
     uint64_t s = vk_pending_seq();
     if (s != g_span_seq) {
         g_span_seq = s; g_span_epoch++; g_span_nact = 0;
         memset(g_span_bloom, 0, sizeof g_span_bloom);
+        psc_validate_all();
     }
 }
 
+extern void vk_pages_mark_write(uint64_t addr, uint64_t size);  // internal heap write-backs: stamp pages for PSC
+static void psc_invalidate_range(uint64_t lo, uint32_t size);
 static void span_invalidate(uint64_t dst, uint32_t size) {
-    if (!dst || !size || !g_span_nact) return;
+    if (!dst || !size) return;
+    vk_pages_mark_write(dst, size);
+    psc_invalidate_range(dst, size);  // b417: same-submission writes must drop persistent PSC entries now
+    if (!g_span_nact) return;
     uint64_t lo = dst, hi = dst + size;
     if (!span_bloom_maybe(lo, hi)) return;
     if (g_span_nact >= SPAN_SLOTS) {
@@ -655,6 +681,218 @@ static void span_invalidate(uint64_t dst, uint32_t size) {
 static struct { uint64_t epoch; uint64_t addr; uint32_t idx; } g_span_fc[SPAN_FC_N];
 static inline uint32_t span_fc_idx(uint64_t addr) { return (uint32_t)(((addr >> 6) * 2654435761u) ^ (addr >> 20)) & (SPAN_FC_N - 1); }
 static int g_span_nocache = -1;  // b131: LARECOMP_MLN_NOSPAN=1 -> never reuse a snapshot (fresh copy every call)
+
+// b364: persistent span cache for vertex/index ranges whose bytes do not change between frames.
+// The per-submission transient cache still serves repeat binds within a frame.  New ranges in a submission copy into
+// an immutable persistent slice once; the copy is later validated by the OS page write-tracking table (batched once
+// per submission), NOT by re-hashing the bytes.  A range whose pages were written (or GPU-written / untrackable) is
+// blacklisted and goes through the transient ring afterwards.  Slices live in 16 MB mapped chunks and are never
+// overwritten, so frames in flight can keep reading old copies; allocation is capped at 128 MB.
+#define PSC_TAB 32768
+#define PSC_CHUNK (16u << 20)
+#define PSC_MAX_CHUNKS 8
+#define PSC_DYN_TAB 8192
+typedef struct PscEnt {
+    uint64_t addr;
+    uint32_t size, chunk, off, seen;
+    uint8_t used, dyn, listed;
+    VkSpan sp;
+} PscEnt;
+typedef struct PscChunk {
+    VkBuffer buf; VmaAllocation mem; uint8_t *ptr; uint32_t used;
+} PscChunk;
+static PscEnt *g_psc;
+static PscChunk g_psc_chunks[PSC_MAX_CHUNKS];
+static int g_psc_nchunks;
+static VkDevice g_psc_dev;
+static uint64_t *g_psc_dyn;
+static uint32_t *g_psc_act, *g_psc_sort;
+static uint32_t g_psc_nact, g_psc_cact;
+static int g_psc_on = -1;
+static uint32_t g_psc_hits, g_psc_new, g_psc_dyn_hits, g_psc_fallback;
+extern int vk_pages_scan_range(uint64_t addr, uint64_t size, uint32_t *now);
+extern int vk_pages_check_gen(uint64_t addr, uint64_t size, uint32_t since);
+static inline uint32_t psc_slot(uint64_t addr, uint32_t size) {
+    uint64_t x = addr ^ ((uint64_t)size * 0x9e3779b97f4a7c15ull);
+    x ^= x >> 33; x *= 0xff51afd7ed558ccdull; x ^= x >> 33;
+    return (uint32_t)x & (PSC_TAB - 1);
+}
+static int span_pc_init(void) {
+    const char *e = getenv("LARECOMP_MLN_SPANPC");
+    // b420: default off again.  b414/b417/b418/b419 fixed same-submission invalidation, active-list explosion and
+    // missing non-coherent flush for persistent spans, but clean A/B still shows no gain (31.15 vs 30.75fps, or worse)
+    // and intermittent corrupted vertices remain suspect until validated with =1.  Opt in via =1.
+    g_psc_on = (e && *e == '1' && !e[1]) && g_span_nocache <= 0;
+    if (g_psc_on) {
+        if (!g_psc) g_psc = (PscEnt *)calloc(PSC_TAB, sizeof *g_psc);
+        if (!g_psc_dyn) g_psc_dyn = (uint64_t *)calloc(PSC_DYN_TAB, sizeof *g_psc_dyn);
+        if (!g_psc_act) g_psc_act = (uint32_t *)calloc(PSC_TAB, sizeof *g_psc_act);
+        if (!g_psc_sort) g_psc_sort = (uint32_t *)calloc(PSC_TAB, sizeof *g_psc_sort);
+        if (!g_psc || !g_psc_dyn || !g_psc_act || !g_psc_sort) g_psc_on = 0;
+    }
+    if (g_psc_on && g_psc_dev && g_psc_dev != g_vk.dev) {
+        memset(g_psc, 0, (size_t)PSC_TAB * sizeof *g_psc);
+        memset(g_psc_chunks, 0, sizeof g_psc_chunks);
+        memset(g_psc_dyn, 0, (size_t)PSC_DYN_TAB * sizeof *g_psc_dyn);
+        g_psc_nchunks = 0; g_psc_nact = 0; g_psc_cact = 0;
+    }
+    if (g_psc_on) g_psc_dev = g_vk.dev;
+    return 0;
+}
+static int psc_is_dyn(uint64_t addr) {
+    if (!g_psc_dyn) return 0;
+    uint32_t s = (uint32_t)((addr >> 8) * 2654435761u) & (PSC_DYN_TAB - 1);
+    for (int i = 0; i < 16; i++, s = (s + 1) & (PSC_DYN_TAB - 1)) {
+        uint64_t v = g_psc_dyn[s];
+        if (!v) return 0;
+        if (v == addr) return 1;
+    }
+    return 0;
+}
+static void psc_mark_dyn(uint64_t addr) {
+    if (!g_psc_dyn) return;
+    uint32_t s = (uint32_t)((addr >> 8) * 2654435761u) & (PSC_DYN_TAB - 1);
+    for (int i = 0; i < 16; i++, s = (s + 1) & (PSC_DYN_TAB - 1)) {
+        if (!g_psc_dyn[s] || g_psc_dyn[s] == addr) { g_psc_dyn[s] = addr ? addr : 1; return; }
+    }
+}
+static void psc_invalidate_range(uint64_t lo, uint32_t size) {
+    if (!g_psc || g_psc_on <= 0) return;
+    uint64_t hi = lo + size;
+    for (uint32_t i = 0; i < g_psc_nact; i++) {
+        PscEnt *e = &g_psc[g_psc_act[i]];
+        if (!e->used) continue;
+        uint64_t elo = e->addr, ehi = elo + e->size;
+        if (elo < hi && lo < ehi) { psc_mark_dyn(elo); e->used = 0; e->listed = 0; }
+    }
+}
+static int psc_alloc_slice(uint32_t size, uint32_t align, VkSpan *out) {
+    if (align < 256) align = 256;
+    for (int c = 0; c < g_psc_nchunks; c++) {
+        PscChunk *C = &g_psc_chunks[c];
+        uint32_t off = (C->used + align - 1) & ~(align - 1);
+        if (off + size <= PSC_CHUNK) {
+            C->used = off + size;
+            *out = (VkSpan){C->buf, off, C->ptr + off};
+            return 1;
+        }
+    }
+    if (g_psc_nchunks >= PSC_MAX_CHUNKS) return 0;
+    PscChunk *C = &g_psc_chunks[g_psc_nchunks];
+    VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size > PSC_CHUNK ? size : PSC_CHUNK,
+        .usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+                 VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+    VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO,
+        .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT};
+    VmaAllocationInfo info;
+    if (vmaCreateBuffer(g_vk.vma, &bi, &ai, &C->buf, &C->mem, &info) != VK_SUCCESS) return 0;
+    C->ptr = info.pMappedData;
+    if (!C->ptr) { vmaDestroyBuffer(g_vk.vma, C->buf, C->mem); memset(C, 0, sizeof *C); return 0; }
+    C->used = 0;
+    g_psc_nchunks++;
+    uint32_t off = 0;
+    uint32_t used = (off + size + align - 1) & ~(align - 1);
+    C->used = used < size ? size : used;
+    *out = (VkSpan){C->buf, off, C->ptr};
+    return 1;
+}
+static int psc_cmp_addr(const void *a, const void *b) {
+    uint64_t x = g_psc[*(const uint32_t *)a].addr, y = g_psc[*(const uint32_t *)b].addr;
+    return x < y ? -1 : x > y ? 1 : 0;
+}
+static void psc_validate_all(void) {
+    if (g_psc_on < 0) span_pc_init();
+    if (!g_psc_on || !g_psc || !g_psc_nact) return;
+    // Compact the active index first: invalidated/blacklisted entries used to stay forever, so nact grew to PSC_TAB
+    // and every span_invalidate range scan walked tens of thousands of dead slots.
+    uint32_t na = 0;
+    for (uint32_t i = 0; i < g_psc_nact; i++) {
+        uint32_t idx = g_psc_act[i];
+        PscEnt *e = &g_psc[idx];
+        if (!e->used || e->dyn) { e->listed = 0; continue; }
+        g_psc_act[na++] = idx;
+    }
+    g_psc_nact = na;
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < g_psc_nact; i++) {
+        uint32_t idx = g_psc_act[i];
+        PscEnt *e = &g_psc[idx];
+        if (e->used && !e->dyn) g_psc_sort[n++] = idx;
+    }
+    if (!n) return;
+    if (n > 1) qsort(g_psc_sort, n, sizeof g_psc_sort[0], psc_cmp_addr);
+    for (uint32_t i = 0; i < n;) {
+        uint64_t lo = g_psc[g_psc_sort[i]].addr;
+        uint64_t hi = lo + g_psc[g_psc_sort[i]].size;
+        uint32_t j = i + 1;
+        while (j < n) {
+            PscEnt *e = &g_psc[g_psc_sort[j]];
+            if (e->addr > ((hi + 16 * 4096 + 4095) & ~4095ull)) break;
+            uint64_t eh = e->addr + e->size;
+            if (eh > hi) hi = eh;
+            j++;
+        }
+        uint32_t now = 0;
+        int rc = vk_pages_scan_range(lo, hi - lo, &now);
+        for (uint32_t k = i; k < j; k++) {
+            PscEnt *e = &g_psc[g_psc_sort[k]];
+            if (!e->used) continue;
+            int ch = rc < 0 ? -1 : vk_pages_check_gen(e->addr, e->size, e->seen);
+            if (ch != 0) {
+                psc_mark_dyn(e->addr);
+                e->used = 0; e->dyn = 0; e->listed = 0;
+                g_psc_dyn_hits++;
+            } else {
+                e->seen = now;
+            }
+        }
+        i = j;
+    }
+}
+static void psc_flush_slice(VkSpan sp, uint32_t size) {
+    for (int c = 0; c < g_psc_nchunks; c++) {
+        PscChunk *C = &g_psc_chunks[c];
+        if (C->buf == sp.buf) { vmaFlushAllocation(g_vk.vma, C->mem, sp.off, size); return; }
+    }
+}
+static int span_pc_get(uint64_t addr, uint32_t size, uint32_t align, VkSpan *out) {
+    if (g_psc_on < 0) span_pc_init();
+    if (!g_psc_on || !g_psc || size > (8u << 20)) return 0;
+    if (psc_is_dyn(addr)) { g_psc_dyn_hits++; return 0; }
+    uint32_t s = psc_slot(addr, size);
+    PscEnt *e = NULL;
+    for (int i = 0; i < 64; i++, s = (s + 1) & (PSC_TAB - 1)) {
+        PscEnt *c = &g_psc[s];
+        if (!c->used) { e = c; break; }
+        if (c->addr == addr && c->size == size) { e = c; break; }
+    }
+    if (!e) { g_psc_fallback++; return 0; }
+    if (e->used) {
+        if (e->dyn) { g_psc_dyn_hits++; return 0; }
+        g_psc_hits++;
+        *out = e->sp;
+        return 1;
+    }
+    uint32_t now = 0;
+    if (vk_pages_scan_range(addr, size, &now) < 0) { psc_mark_dyn(addr); g_psc_fallback++; return 0; }
+    VkSpan sp;
+    if (!psc_alloc_slice(size, align, &sp)) { g_psc_fallback++; return 0; }
+    memcpy(sp.ptr, (const void *)(uintptr_t)addr, size);
+    psc_flush_slice(sp, size);  // b419: mapped memory may be non-coherent; make the fill visible before GPU reads it
+    e->addr = addr; e->size = size; e->seen = now; e->sp = sp; e->used = 1; e->dyn = 0;
+    if (!e->listed && g_psc_nact < PSC_TAB) {
+        e->listed = 1;
+        g_psc_act[g_psc_nact++] = (uint32_t)(e - g_psc);
+    }
+    g_psc_new++;
+    *out = sp;
+    return 1;
+}
+static VkSpan span_new_copy(uint64_t addr, uint32_t size, uint32_t align) {
+    VkSpan sp;
+    if (!g_span_nocache && span_pc_get(addr, size, align, &sp)) return sp;
+    return vk_transient_copy((const void *)(uintptr_t)addr, size, align);
+}
 static VkSpan span_copy(uint64_t addr, uint32_t size, uint32_t align) {
     if (!addr) return (VkSpan){0};
     if (!size) size = 16;
@@ -675,7 +913,7 @@ static VkSpan span_copy(uint64_t addr, uint32_t size, uint32_t align) {
     for (uint32_t i = 0; i < 24; i++) {
         MlnSpanEnt *e = &g_span[(h + i) & (SPAN_SLOTS - 1)];
         if (!e->used || e->epoch != g_span_epoch) {
-            VkSpan sp = vk_transient_copy((const void *)(uintptr_t)addr, size, align);
+            VkSpan sp = span_new_copy(addr, size, align);
             if (!sp.buf) return sp;
             e->used = 1; e->addr = addr; e->size = size; e->epoch = g_span_epoch; e->sp = sp;
             if (g_span_nact < SPAN_SLOTS) g_span_act[g_span_nact++] = (h + i) & (SPAN_SLOTS - 1);
@@ -693,7 +931,7 @@ static VkSpan span_copy(uint64_t addr, uint32_t size, uint32_t align) {
             }
             // b344: same source grown to a larger range: copy it and replace the entry (the larger span serves
             // every later smaller request; earlier draws keep the old VkSpan values they were given)
-            VkSpan sp = vk_transient_copy((const void *)(uintptr_t)addr, size, align);
+            VkSpan sp = span_new_copy(addr, size, align);
             if (!sp.buf) return sp;
             e->size = size; e->sp = sp;
             span_bloom_add(addr, size);
@@ -703,9 +941,8 @@ static VkSpan span_copy(uint64_t addr, uint32_t size, uint32_t align) {
         }
     }
     g_span_new++; pf_spannew++; pf_spanbytes += size;
-    return vk_transient_copy((const void *)(uintptr_t)addr, size, align);
+    return span_new_copy(addr, size, align);
 }
-
 // static zero / identity uniform blocks, cached per epoch
 static VkSpan g_zero_span[2];  // [0]: 1 KB zeros for rscale-like scratch, [1]: 64 KB zeros (gmem stand-ins)
 static uint32_t g_zero_epoch[2];
@@ -1857,6 +2094,10 @@ static void vk_tex_flush_pending(void) {
     }
     VDBG("tex_flush ok\n");
 }
+static int vk_tex_any_pending(void) {
+    for (uint32_t i = 0; i < g_ntex; i++) if (g_tex[i].upload_pending) return 1;
+    return 0;
+}
 
 // b215: a texture first bound (sampled) inside a render pass was only uploaded after the pass ended: vk_tex_get defers
 // the copy while rendering (upload_pending) and vk_tex_flush_pending only runs outside passes -> the draws that first
@@ -1870,6 +2111,35 @@ static uint32_t g_rb_nc;
 static int g_rb_has_d, g_rb_has_s, g_rb_valid, g_rb_breaks;
 static void mln_wb_queue_scope(VkCommandBuffer cb);  // b222 (review2-2 #1): used on a failed pass-break re-begin
 static void mln_wb_scope_reset(void);
+// b416: defer closing a render pass across an adjacent END_PASS -> BEGIN_PASS pair that targets the identical
+// attachments.  The old path ended the dynamic render pass, issued an ALL_COMMANDS memory barrier and re-began with
+// LOAD for every NVN scope (~155/frame): on Maleoon that flushes/loads every attachment tile at every scope boundary.
+static int g_scope_close_pending;
+static MlnRenderTargets g_open_rt;
+static int g_scope_merge_on = -1;
+static uint32_t g_frame_scopes, g_prev_frame_scopes;
+static uint32_t g_scope_merges, g_scope_merge_tries, g_scope_merge_flushes;
+static inline int scope_merge_enabled(void) {
+    if (g_scope_merge_on < 0) {
+        const char *e = getenv("LARECOMP_MLN_MERGE");
+        g_scope_merge_on = (e && *e == '1' && !e[1]) ? 1 : 0;
+    }
+    return g_scope_merge_on;
+}
+static int rt_same_open(const MlnRenderTargets *a, const MlnRenderTargets *b) {
+    if (!a || !b || a->color_count != b->color_count || a->depth != b->depth ||
+        a->depth_has_view != b->depth_has_view) return 0;
+    if (a->depth_has_view && memcmp(&a->depth_view, &b->depth_view, sizeof a->depth_view) != 0) return 0;
+    for (uint32_t i = 0; i < a->color_count && i < MLN_MAX_COLOR_ATTACH; i++) {
+        if (a->color[i] != b->color[i] || a->color_has_view[i] != b->color_has_view[i]) return 0;
+        if (a->color_has_view[i] && memcmp(&a->color_view[i], &b->color_view[i], sizeof a->color_view[i]) != 0) return 0;
+    }
+    return 1;
+}
+static void vk_scope_close_flush(void);
+static int vk_tex_any_pending(void);
+extern bool g_gpuprof_frame;  // LARECOMP_GPUPROF_AT=<frame>: timestamp every MLN pass begin/close for the report
+extern void vk_gp_note(VkCommandBuffer cb, const char *what);
 // b289: active color attachment images of the open pass + per-draw copies for color-feedback sampling.
 static VkImage g_rb_aimg[MLN_MAX_COLOR_ATTACH];
 static const MlnTexture *g_rb_asrc[MLN_MAX_COLOR_ATTACH];  // b350: source texture of each active color attachment
@@ -2414,6 +2684,7 @@ static void mln_wb_scope_add_idx(uint32_t idx) {  // (indices: g_tex may realloc
 }
 static void mln_wb_scope_reset(void) { g_wb_nscope = 0; }
 
+extern uint64_t g_phc_epoch;
 static void mln_wb_drain_locked(uint64_t done) {
     if (!g_wb_ptr) return;
     int ready[MLN_WB_SLOTS], nready = 0;
@@ -2555,6 +2826,7 @@ static void mln_wb_drain_locked(uint64_t done) {
         g_wb_applied++;
         e->busy = 0;
     }
+    if (nready) g_phc_epoch++;
 }
 static void mln_wb_drain(uint64_t done) {
     pthread_mutex_lock(&g_wb_lock);
@@ -2692,11 +2964,34 @@ static void mln_wb_queue_scope(VkCommandBuffer cb) {
     }
     g_wb_nscope = 0;
 }
+static int wb_scope_has_eligible(void) {
+    for (uint32_t i = 0; i < g_wb_nscope; i++) {
+        uint32_t idx = g_wb_scope_idx[i];
+        if (idx < g_ntex && g_tex[idx].wb_kind && g_tex[idx].wb_wb && g_tex[idx].wb_hb) return 1;
+    }
+    return 0;
+}
 
 // ================================================================ render scopes (GENERAL layout everywhere)
 static void vk_begin_render_inner(void *u, const MlnRenderTargets *rt, uint32_t scope_id) {
     (void)u; (void)scope_id;
     int pfo = pf_on();
+    g_frame_scopes++;
+    if (g_scope_close_pending) {
+        if (vk_rendering_active() && rt && scope_merge_enabled() && rt_same_open(&g_open_rt, rt)) {
+            // b416: adjacent scope with the same attachment set - keep the dynamic render pass open.
+            g_scope_close_pending = 0;
+            g_hook_begin++;
+            g_scope_merges++;
+            draw_state_reset();
+            g_fb_pass_n = 0; g_fb_n = 0; mln_wb_scope_reset();
+            pdfsel_init(); g_curpass_pdfsel_hit = 0; g_ffs_hit = 0;
+            g_wb_scope_c0 = g_hook_clear; g_wb_scope_d0 = g_hook_draw; g_wb_scope_vs = 0; g_wb_scope_fs = 0;
+            memset(g_wb_scope_vp, 0, sizeof g_wb_scope_vp); memset(g_wb_scope_sc, 0, sizeof g_wb_scope_sc);
+            return;
+        }
+        vk_scope_close_flush();
+    }
     g_fb_pass_n = 0;  // b291: new render scope, snapshot cache starts empty
     g_hook_begin++;
     if (!vk_on() || !have_device() || !rt) { MISS(MS_BR_CTX); return; }
@@ -3013,6 +3308,13 @@ static void vk_begin_render_inner(void *u, const MlnRenderTargets *rt, uint32_t 
             dt->layout_ok = 1;
         }
     }
+    if (g_gpuprof_frame) {
+        char lb[96];
+        snprintf(lb, sizeof lb, "mln pass #%u c%u %ux%u d%u", (unsigned)g_hook_begin, (unsigned)rt->color_count,
+                 rt->color[0] ? (unsigned)rt->color[0]->width : 0u, rt->color[0] ? (unsigned)rt->color[0]->height : 0u,
+                 rt->depth ? 1u : 0u);
+        vk_gp_note(vk_cmd(), lb);
+    }
     {
         int _brok = 0;
         if (pfo) { uint64_t _t = pf_now(); _brok = vk_begin_rendering(vk_cmd(), &ri, fmts, dsf != VK_FORMAT_UNDEFINED ? dsf : ssf, VK_SAMPLE_COUNT_1_BIT); pf_brbeginapi_ns += pf_now() - _t; }
@@ -3023,6 +3325,7 @@ static void vk_begin_render_inner(void *u, const MlnRenderTargets *rt, uint32_t 
         }
     }
     g_rb_valid = 1;
+    g_open_rt = *rt;  // b416: identity for merging the next adjacent scope into this pass
     // b289: remember the open pass' color attachment images for color-feedback detection (vk_feedback_prepare)
     g_rb_acnt = nc <= MLN_MAX_COLOR_ATTACH ? nc : MLN_MAX_COLOR_ATTACH;
     for (uint32_t i = 0; i < g_rb_acnt; i++) {
@@ -3088,6 +3391,7 @@ static void vk_clear_color(void *u, uint32_t index, const float color[4], uint32
     (void)u;
     g_hook_clear++;
     if (!vk_on() || !have_device()) return;
+    if (g_scope_close_pending) vk_scope_close_flush();
     if (!vk_rendering_active() || index >= g_ra_ncolor) { MISS(MS_CLR_NOREND); return; }
     // b67: a slot without a view is VK_ATTACHMENT_UNUSED in this pass; legacy clears only targets that exist (its
     // st.rt.color[index] check).  Issuing a clear for the unused reference is ignored by spec but the slot is not a
@@ -3123,6 +3427,7 @@ static void vk_clear_depth_stencil(void *u, uint32_t depth_enable, float depth, 
     (void)u;
     g_hook_clear++;
     if (!vk_on() || !have_device()) return;
+    if (g_scope_close_pending) vk_scope_close_flush();
     if (!vk_rendering_active()) { MISS(MS_CLR_DS); return; }
     VkImageAspectFlags asp = 0;
     if (depth_enable && (g_ra_depth_asp & VK_IMAGE_ASPECT_DEPTH_BIT)) asp |= VK_IMAGE_ASPECT_DEPTH_BIT;
@@ -3244,6 +3549,7 @@ static uint32_t g_coptex_done, g_coptex_log;
 static void vk_copy_buffer_to_texture(void *u, uint64_t src, MlnTexture *t, const MlnTextureView *v, bool has_view,
                                       const int32_t region[6], uint64_t row_stride, uint64_t image_stride) {
     (void)u;
+    if (g_scope_close_pending) vk_scope_close_flush();
     if (!vk_on() || !have_device() || !t || !src) { MISS(MS_CPYTEX); return; }
     const FormatInfo *fi = nvn_format_info(t->format);
     MlnVkTex *vt = vk_tex_get(t);
@@ -3459,6 +3765,12 @@ static VkDescriptorSetLayout mln_set_layout_push(const VkBindingInfo *b, int n, 
             VkShaderStageFlags sf = b[i].type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT ? VK_SHADER_STAGE_FRAGMENT_BIT : stages;
             lb[k++] = (VkDescriptorSetLayoutBinding){b[i].binding, b[i].type, 1, sf, NULL};
         }
+    for (uint32_t i = 1; i < k; i++) {
+        VkDescriptorSetLayoutBinding t = lb[i];
+        uint32_t j = i;
+        while (j > 0 && lb[j - 1].binding > t.binding) { lb[j] = lb[j - 1]; j--; }
+        lb[j] = t;
+    }
     VkDescriptorSetLayoutCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
                                           .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR,
                                           .bindingCount = k, .pBindings = lb};
@@ -3570,7 +3882,15 @@ static MlnVkPipe *vk_pipe_get_inner(const MlnPipeKey *k, const MlnShaderPair *pr
     VkVertexInputBindingDescription vbd[MLN_MAX_VERTEX_STREAMS];
     VkVertexInputAttributeDescription vad[MLN_MAX_VERTEX_ATTRIBS];
     uint32_t nvb = 0, nva = 0;
+    // b358: only declare bindings for streams actually referenced by an attribute (matches vb_span_for skipping)
+    uint32_t stream_used = 0;
+    for (uint32_t i = 0; i < k->attrib_count && i < MLN_MAX_VERTEX_ATTRIBS; i++) {
+        uint32_t s = k->attrib_stream[i];
+        if (s < MLN_MAX_VERTEX_STREAMS && k->attrib_format[i] && vk_mln_vertex_format(k->attrib_format[i]) != VK_FORMAT_UNDEFINED)
+            stream_used |= 1u << s;
+    }
     for (uint32_t s = 0; s < k->stream_count && s < MLN_MAX_VERTEX_STREAMS; s++) {
+        if (!(stream_used & (1u << s))) continue;
         vbd[nvb].binding = s; vbd[nvb].stride = k->stream_stride[s];
         vbd[nvb].inputRate = k->stream_divisor[s] ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX;
         nvb++;
@@ -3917,7 +4237,7 @@ static MlnDpoolState *dpool_get(int slot, uint64_t seq) {
     if (!p->init) {
         VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 16384}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4096},
                                         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 32768}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 2048},
-                                        {VK_DESCRIPTOR_TYPE_SAMPLER, 1024}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 8192},
+                                        {VK_DESCRIPTOR_TYPE_SAMPLER, 1024}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 32768},
                                         {VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 2048}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2048}};
         VkDescriptorPoolCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = MLN_DS_POOL_MAX,
                                          .poolSizeCount = 8, .pPoolSizes = sizes};
@@ -3950,6 +4270,11 @@ static void vk_desc_bind_inner(VkCommandBuffer cb, const MlnVkPipe *p, const Mln
         VkDescriptorImageInfo iinfo[MLN_SHADER_MAX_BINDS * 2];
         VkWriteDescriptorSet wr[MLN_SHADER_MAX_BINDS * 2];
         int nw = 0;
+        // b383: Maleoon's driver only honours the effective offset of a DYNAMIC uniform buffer when bufferInfo.offset
+        // is 0 (legacy exec.c does the same: val.b.offset -> dynamic offset, descriptor offset = 0).  b377 wrote the
+        // span offset into bufferInfo.offset and passed 0 as the dynamic offset, so every UBO read from offset 0.
+        struct { uint32_t bind, off; } dyns[MLN_SHADER_MAX_BINDS];
+        int ndyns = 0;
         for (int i = 0; i < n; i++) {
             uint32_t rb = bl[i].binding;  // b286: actual binding (FS translated bindings are +128; see translate.c)
             uint32_t b = rb & 127u;       // semantic NVN binding (cbuf index / texture 32+i)
@@ -4024,6 +4349,10 @@ static void vk_desc_bind_inner(VkCommandBuffer cb, const MlnVkPipe *p, const Mln
                 if (!spn.buf) { spn = zero_span(1); range = range ? range : 64; if (range < 16) range = 16; }
                 if (range > max_ubo) range = max_ubo;
                 desc_write_buf(&wr[nw], ds, rb, ty, &binfo[nw], spn.buf, spn.off, range ? range : 16);
+                if (ty == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC && ndyns < MLN_SHADER_MAX_BINDS) {
+                    dyns[ndyns].bind = rb; dyns[ndyns].off = (uint32_t)binfo[nw].offset; ndyns++;
+                    binfo[nw].offset = 0;
+                }
                 nw++;
             } else if (ty == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER || ty == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC) {
                 VkSpan spn = {0};
@@ -4051,6 +4380,10 @@ static void vk_desc_bind_inner(VkCommandBuffer cb, const MlnVkPipe *p, const Mln
                     if (g_desc_fix <= 6) LOG("[mln] desc: dummy SSBO set=%d binding=%u stage=%d\n", s, b, stg);
                 }
                 desc_write_buf(&wr[nw], ds, rb, ty, &binfo[nw], spn.buf, spn.off, range ? range : 16);
+                if (ty == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC && ndyns < MLN_SHADER_MAX_BINDS) {
+                    dyns[ndyns].bind = rb; dyns[ndyns].off = (uint32_t)binfo[nw].offset; ndyns++;
+                    binfo[nw].offset = 0;
+                }
                 nw++;
             } else if (ty == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER || ty == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
                        ty == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER || ty == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) {
@@ -4256,11 +4589,20 @@ static void vk_desc_bind_inner(VkCommandBuffer cb, const MlnVkPipe *p, const Mln
             desc_cache_add(dch, ds);
         }
         uint32_t offs[1] = {0};
-        if (g_dsc.valid && g_dsc.dslayout == p->layout && g_dsc.ds_v[s] && g_dsc.ds[s] == ds) {
+        if (!ndyns && g_dsc.valid && g_dsc.dslayout == p->layout && g_dsc.ds_v[s] && g_dsc.ds[s] == ds) {
             g_dsc_skips[4]++;
         } else {
             uint64_t pfb0 = pfo ? pf_now() : 0;
-            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p->layout, (uint32_t)s, 1, &ds, 0, offs);
+            // dynamic offsets are ordered by binding number (Vulkan spec); insertion-sort the collected entries.
+            uint32_t dynb[MLN_SHADER_MAX_BINDS], zoffs[MLN_SHADER_MAX_BINDS];
+            uint32_t dyncnt = 0;
+            for (int di = 0; di < ndyns; di++) {
+                uint32_t bb = dyns[di].bind, oo = dyns[di].off, q = dyncnt++;
+                while (q > 0 && dynb[q - 1] > bb) { dynb[q] = dynb[q - 1]; zoffs[q] = zoffs[q - 1]; q--; }
+                dynb[q] = bb; zoffs[q] = oo;
+            }
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p->layout, (uint32_t)s, 1, &ds, dyncnt,
+                                    dyncnt ? zoffs : offs);
             if (pfo) pf_desc_bind_ns += pf_now() - pfb0;
         }
         if (g_dsc.valid) {
@@ -4284,7 +4626,7 @@ static void vk_desc_bind_inner(VkCommandBuffer cb, const MlnVkPipe *p, const Mln
 #define MLN_PLAN_CHUNK_BYTES (16u << 20)
 #define MLN_PLAN_MAX_CHUNKS 16
 #define MLN_PLAN_POOL_SETS 4096
-#define MLN_PLAN_MAX_POOLS 16
+#define MLN_PLAN_MAX_POOLS 32
 enum {
     PK_NONE = 0, PK_UBO_RSCALE, PK_UBO_ZERO, PK_UBO_CONST, PK_UBO_DRV, PK_UBO_SLOT,
     PK_SSBO_ZERO, PK_SSBO_SLOT, PK_IMG
@@ -4302,6 +4644,15 @@ typedef struct MlnPlanDesc {
     uint64_t src;          // PK_UBO_CONST: guest constant-bank address
     uint64_t tail_addr[MLN_PLAN_VARIANTS];
     uint32_t tail_epoch[MLN_PLAN_VARIANTS];  // b342: source change epoch (shared page-tracking query per unique tail)
+    uint64_t head_chk[MLN_PLAN_VARIANTS];    // b367: content hash of the big-UBO 8KB head last copied into this variant
+    uint64_t sm_addr[MLN_PLAN_VARIANTS];     // b372: small-UBO source address last copied into this variant
+    uint64_t sm_hash[MLN_PLAN_VARIANTS];     // b372: content hash (skip the slow WC memcpy when unchanged)
+    uint32_t sm_range[MLN_PLAN_VARIANTS];
+    uint64_t sm_epoch[MLN_PLAN_VARIANTS];    // b395: page write-token of small source
+    uint64_t sm_pend[MLN_PLAN_VARIANTS];
+    uint64_t head_epoch[MLN_PLAN_VARIANTS];
+    uint64_t head_pend[MLN_PLAN_VARIANTS];
+    uint64_t head_addr[MLN_PLAN_VARIANTS];
     VkImageView view;      // PK_IMG: resolved view
     VkSampler sampler;     // PK_IMG: resolved sampler
 } MlnPlanDesc;
@@ -4311,6 +4662,8 @@ typedef struct MlnPlanSet {
     VkDescriptorSet ds[MLN_PLAN_VARIANTS];
     uint8_t built[MLN_PLAN_VARIANTS];
     uint64_t h1[MLN_PLAN_VARIANTS], h2[MLN_PLAN_VARIANTS];
+    uint16_t dyn_n;        // b377: dynamic descriptors in this set, ascending binding order
+    uint16_t *dyn_idx;     // indexes into pl->desc
 } MlnPlanSet;
 typedef struct MlnPlanVar {
     VkBuffer buf;
@@ -4331,6 +4684,7 @@ typedef struct MlnPlan {
     MlnPlanDesc *desc;
     MlnPlanSet sets[4];
     MlnPlanVar var[MLN_PLAN_VARIANTS];
+    uint64_t upd_seq[MLN_PLAN_VARIANTS]; // b374: submission seq whose snapshot was last copied into this variant
 } MlnPlan;
 typedef struct MlnPlanOcc { uint64_t skey; uint32_t cnt; } MlnPlanOcc;
 typedef struct MlnPlanChunk { VkBuffer buf; VmaAllocation alloc; uint8_t *ptr; uint32_t size, used; } MlnPlanChunk;
@@ -4345,6 +4699,8 @@ static uint64_t g_plan_kind_bytes[6];
 static uint64_t g_ub_hist_b[5], g_ub_hist_n[5];
 static uint64_t g_ub_big_last, g_ub_big_same;
 static uint64_t g_big_grp_b[2][64];
+static uint64_t g_ub_bind_b[2][64], g_ub_bind_c[2][64];
+static uint32_t g_ub_bind_n[2][64];
 static uint32_t g_big_grp_n[2][64], g_big_max;
 static uint64_t g_tail_skip_bytes, g_tail_copy_bytes;
 extern uint64_t g_freeze_ops, g_freeze_bytes, g_freeze_calls, g_frozen_adds, g_frozen_resolves;
@@ -4357,12 +4713,220 @@ static int g_plan_nchunks;
 static uint64_t g_plan_store_bytes;
 static VkDescriptorPool g_ppool[MLN_PLAN_MAX_POOLS];
 static uint32_t g_ppool_allocs[MLN_PLAN_MAX_POOLS];
+static int g_ppool_cur;
 static int g_plan_npools;
 static VkBuffer g_plan_zero_buf, g_plan_rscale_buf;
 static VmaAllocation g_plan_zero_alloc, g_plan_rscale_alloc;
 static int g_plan_zero_tried, g_plan_rscale_tried;
 static MlnPlanVar g_plan_novar;
+static int g_plan_rand_mem = -1;
 
+// b377: shared per-submission UBO snapshot pool (one host-visible buffer per plan variant).  Plan descriptors for
+// NVN UBO slots 3..18 are VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC: the cached descriptor set points at pool base
+// 0 with the plan's fixed range, and each replay passes the dynamic offset of the source's slot (deduped by
+// (addr,cap) within the submission) so one copy serves every plan/draw that binds the same guest UBO.
+#define MLN_UPOOL_SLOTS 65536
+typedef struct { uint64_t addr; uint64_t pend; uint32_t cap, off; } UBusySlot;
+static VkBuffer g_upool_buf[MLN_PLAN_VARIANTS];
+static VmaAllocation g_upool_alloc[MLN_PLAN_VARIANTS];
+static uint8_t *g_upool_ptr[MLN_PLAN_VARIANTS];
+static uint8_t *g_upool_shadow;
+static uint32_t g_upool_cap, g_upool_used, g_upool_align;
+static int g_upool_state;   // 0 untried, 1 ok, -1 failed
+static UBusySlot g_uslot[MLN_UPOOL_SLOTS];
+static uint32_t g_upool_overflow, g_upool_slots, g_upool_copies, g_upool_bytes;
+static uint64_t g_upool_req, g_upool_hits;
+static uint32_t g_pf_data, g_pf_alloc, g_pf_bad, g_pf_pool, g_pf_doff;
+
+static int plan_upool_ensure(void) {
+    if (g_upool_state) return g_upool_state > 0;
+    { const char *ue = getenv("LARECOMP_MLN_UBOPOOL"); if (!ue || !*ue || atoi(ue) == 0) { g_upool_state = 2; return 1; } }
+    uint32_t dlim = g_vk.props.limits.maxDescriptorSetUniformBuffersDynamic;
+    if (!dlim) { g_upool_state = 2; LOG("[mln] UBO pool skipped: maxDescriptorSetUniformBuffersDynamic=0\n"); return 1; }
+    g_upool_state = -1;
+    uint32_t al = g_vk.props.limits.minUniformBufferOffsetAlignment;
+    if (al < 256) al = 256;
+    if ((al & (al - 1)) != 0) al = 256;
+    g_upool_align = al;
+    uint32_t mb = 16;
+    const char *e = getenv("LARECOMP_MLN_UBOPOOL_MB");
+    if (e && *e) { int v = atoi(e); if (v >= 1 && v <= 64) mb = (uint32_t)v; }
+    g_upool_cap = mb << 20;
+    for (int v = 0; v < MLN_PLAN_VARIANTS; v++) {
+        VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = g_upool_cap,
+                                 .usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT};
+        VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+                                      .requiredFlags = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                                      .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT |
+                                               VMA_ALLOCATION_CREATE_MAPPED_BIT};
+        VmaAllocationInfo info;
+        if (vmaCreateBuffer(g_vk.vma, &bi, &ai, &g_upool_buf[v], &g_upool_alloc[v], &info) != VK_SUCCESS ||
+            !info.pMappedData) {
+            LOG("[mln] UBO pool coherent create failed, retry default (variant %d)\n", v);
+            VmaAllocationCreateInfo ai2 = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+                                           .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT |
+                                                    VMA_ALLOCATION_CREATE_MAPPED_BIT};
+            if (vmaCreateBuffer(g_vk.vma, &bi, &ai2, &g_upool_buf[v], &g_upool_alloc[v], &info) != VK_SUCCESS ||
+                !info.pMappedData) {
+                LOG("[mln] UBO pool create failed (variant %d, %u MB)\n", v, mb);
+                return 0;
+            }
+            LOG("[mln] UBO pool variant %d non-coherent fallback\n", v);
+        }
+        g_upool_ptr[v] = (uint8_t *)info.pMappedData;
+    }
+    if (!g_upool_shadow) {
+        g_upool_shadow = (uint8_t *)malloc(g_upool_cap);
+        if (!g_upool_shadow) LOG("[mln] UBO pool shadow alloc failed; dedupe disabled\n");
+    }
+    g_upool_state = 1;
+    LOG("[mln] UBO pool ready: %u MB x %d variants, align %u\n", mb, MLN_PLAN_VARIANTS, g_upool_align);
+    return 1;
+}
+static uint64_t plan_fast_hash64(const void *p, uint32_t n);
+static uint32_t plan_tail_src_epoch(uint64_t addr, uint64_t size);
+// Address-keyed slots with exact content verification.  The slot's data is mirrored in a normal cached host buffer
+// (`shadow`); a caller can reuse a slot only when memcmp(shadow, src) == 0, so in-place rewriting of the guest UBO
+// between draws allocates a fresh slot and never serves stale bytes.  memcmp (NEON) is much cheaper than hashing
+// every binding's bytes, and repeated bindings of an unchanged UBO are a single cached compare.
+static int plan_upool_get(int var, uint64_t addr, uint32_t cap, uint32_t range, uint32_t *out_off) {
+    static int nodedup = -1;
+    if (nodedup < 0) { const char *e = getenv("LARECOMP_MLN_UPOOL_NODEDUP"); nodedup = e && *e && atoi(e) != 0; }
+    g_upool_req++;
+    if (nodedup || !g_upool_shadow) addr = 0;
+    uint32_t h = (uint32_t)((addr >> 4) * 2654435761u ^ (cap * 2246822519u)) & (MLN_UPOOL_SLOTS - 1);
+    UBusySlot *e = NULL;
+    if (addr) {
+        for (int k = 0; k < 64; k++) {
+            UBusySlot *c = &g_uslot[h];
+            if (c->pend != g_plan_pending) { e = c; break; }
+            if (c->addr == addr && c->cap == cap) {
+                if (!range || memcmp(g_upool_shadow + c->off, (const void *)(uintptr_t)addr, range) == 0) {
+                    g_upool_hits++; *out_off = c->off; return 1;
+                }
+                e = c; break;  // content changed in place: new snapshot, old slot stays for earlier draws
+            }
+            h = (h + 1) & (MLN_UPOOL_SLOTS - 1);
+        }
+        if (!e) { g_upool_overflow++; return 0; }
+    }
+    uint32_t al = g_upool_align;
+    uint32_t off = (g_upool_used + al - 1) & ~(al - 1);
+    if (off + cap > g_upool_cap) { g_upool_overflow++; return 0; }
+    if (addr && range) {
+        memcpy(g_upool_ptr[var] + off, (const void *)(uintptr_t)addr, range);
+        memcpy(g_upool_shadow + off, (const void *)(uintptr_t)addr, range);
+        vmaFlushAllocation(g_vk.vma, g_upool_alloc[var], off, range);
+    }
+    if (e) { e->addr = addr; e->pend = g_plan_pending; e->cap = cap; e->off = off; }
+    g_upool_used = off + cap;
+    g_upool_slots++; g_upool_copies++; g_upool_bytes += range;
+    *out_off = off;
+    return 1;
+}
+
+// b406: fixed-offset shared UBO snapshot pool.  Small UBO slots (cap <= 2 KB) get one persistent slot per
+// (variant, guest addr, cap): every plan binding that source points its ordinary UNIFORM_BUFFER descriptor at the
+// same pool block, and the block is re-copied only when its per-submission content hash changes.  Unlike the
+// dynamic-descriptor pool (b377), this keeps regular descriptors (no dynamic-offset driver slow path) while removing
+// duplicate per-plan copies of the same small UBO (unique data is ~0.65 MB/frame vs several MB duplicated).
+typedef struct UfSlot { uint64_t addr, hash, last_pend; uint32_t cap, range, off; uint8_t used; } UfSlot;
+#define UF_TAB 65536
+#define UF_MAX_CAP 2048u
+static int g_uf_on = -1, g_uf_state;
+static VkBuffer g_uf_buf[MLN_PLAN_VARIANTS];
+static VmaAllocation g_uf_alloc[MLN_PLAN_VARIANTS];
+static uint8_t *g_uf_ptr[MLN_PLAN_VARIANTS];
+static uint32_t g_uf_bytes, g_uf_used[MLN_PLAN_VARIANTS], g_uf_align;
+static UfSlot *g_uf_tab[MLN_PLAN_VARIANTS];
+static uint32_t g_uf_copies, g_uf_hits, g_uf_fail;
+static uint64_t plan_cached_hash(const void *p, uint32_t n);
+static int upool_fix_want(void) {
+    if (g_uf_on < 0) {
+        const char *e = getenv("LARECOMP_MLN_UBOFIX");
+        g_uf_on = (e && *e && atoi(e) != 0) ? 1 : 0;  // opt-in experiment only (b406-b410 corrupted rendering)
+    }
+    return g_uf_on;
+}
+static int upool_fix_ensure(void) {
+    if (!upool_fix_want()) return 0;
+    if (g_uf_state) return g_uf_state > 0;
+    g_uf_state = -1;
+    uint32_t mb = 32;
+    const char *e = getenv("LARECOMP_MLN_UBOFIX_MB");
+    if (e && *e) { int v = atoi(e); if (v >= 2 && v <= 128) mb = (uint32_t)v; }
+    g_uf_bytes = mb << 20;
+    for (int v = 0; v < MLN_PLAN_VARIANTS; v++) {
+        VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = g_uf_bytes,
+                                 .usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT};
+        VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+                                      .requiredFlags = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                                      .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT |
+                                               VMA_ALLOCATION_CREATE_MAPPED_BIT};
+        VmaAllocationInfo info;
+        VkResult vr = vmaCreateBuffer(g_vk.vma, &bi, &ai, &g_uf_buf[v], &g_uf_alloc[v], &info);
+        if (vr != VK_SUCCESS || !info.pMappedData) {
+            VkBuffer b2 = VK_NULL_HANDLE; VmaAllocation a2 = NULL; VmaAllocationInfo i2;
+            if (b2) {}
+            if (vr == VK_SUCCESS) { vmaDestroyBuffer(g_vk.vma, g_uf_buf[v], g_uf_alloc[v]); g_uf_buf[v] = VK_NULL_HANDLE; }
+            VmaAllocationCreateInfo ai2 = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+                                           .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT |
+                                                    VMA_ALLOCATION_CREATE_MAPPED_BIT};
+            vr = vmaCreateBuffer(g_vk.vma, &bi, &ai2, &b2, &a2, &i2);
+            if (vr != VK_SUCCESS || !i2.pMappedData) {
+                if (vr == VK_SUCCESS) vmaDestroyBuffer(g_vk.vma, b2, a2);
+                LOG("[mln] ufix: pool create failed (variant %d)\n", v);
+                return 0;
+            }
+            g_uf_buf[v] = b2; g_uf_alloc[v] = a2; info = i2;
+        }
+        g_uf_ptr[v] = (uint8_t *)info.pMappedData;
+        if (!g_uf_tab[v]) g_uf_tab[v] = (UfSlot *)calloc(UF_TAB, sizeof(UfSlot));
+        if (!g_uf_tab[v]) return 0;
+    }
+    g_uf_state = 1;
+    uint32_t al = g_vk.props.limits.minUniformBufferOffsetAlignment;
+    if (al < 16) al = 256;
+    if (al & (al - 1)) al = (al + 255) & ~255u;
+    g_uf_align = al;
+    LOG("[mln] ufix pool ready: %u MB x %d variants, small slots <=%u, align=%u\n", mb, MLN_PLAN_VARIANTS, UF_MAX_CAP, al);
+    return 1;
+}
+static int uf_get(int v, uint64_t addr, uint32_t cap, uint32_t range, uint32_t *out_off) {
+    if (!g_uf_tab[v] || !addr || !cap || cap > UF_MAX_CAP) { g_uf_fail++; return 0; }
+    if (!range) range = cap;
+    if (range > cap) range = cap;
+    UfSlot *t = g_uf_tab[v];
+    uint32_t i = (uint32_t)(((addr >> 4) ^ (addr >> 16) ^ ((uint64_t)cap * 2654435761ull)) & (UF_TAB - 1));
+    UfSlot *e = NULL;
+    for (int k = 0; k < 32; k++) {
+        UfSlot *c = &t[(i + (uint32_t)k) & (UF_TAB - 1)];
+        if (!c->used) { e = c; break; }
+        if (c->addr == addr && c->cap == cap) { e = c; break; }
+    }
+    if (!e) { g_uf_fail++; return 0; }
+    uint64_t hh = plan_cached_hash((const void *)(uintptr_t)addr, range) ^ ((uint64_t)range << 32);
+    uint64_t pend = g_plan_pending;
+    if (e->used && e->range == range && e->hash == hh) {
+        g_uf_hits++; e->last_pend = pend; *out_off = e->off; return 1;
+    }
+    // Same submission already consumed the old contents of this slot (mid-submission compute/texture write-back
+    // changed the source): do not overwrite it under earlier draws; let this draw use the non-plan snapshot path.
+    if (e->used && e->last_pend == pend) { g_uf_fail++; return 0; }
+    uint32_t off;
+    if (e->used) off = e->off;
+    else {
+        off = (g_uf_used[v] + g_uf_align - 1u) / g_uf_align * g_uf_align;
+        if (off + cap > g_uf_bytes) { g_uf_fail++; return 0; }
+        g_uf_used[v] = off + cap;
+        e->used = 1; e->addr = addr; e->cap = cap; e->off = off;
+    }
+    memcpy(g_uf_ptr[v] + off, (const void *)(uintptr_t)addr, range);
+    e->range = range; e->hash = hh; e->last_pend = pend;
+    g_uf_copies++;
+    *out_off = off;
+    return 1;
+}
 static void plan_free(MlnPlan *pl);
 static uint64_t plan_mix(uint64_t h, uint64_t v) {
     h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
@@ -4490,11 +5054,58 @@ static void plan_reset_cache(void) {
         if (g_ppool[i]) vkResetDescriptorPool(g_vk.dev, g_ppool[i], 0);
         g_ppool_allocs[i] = 0;
     }
+    g_ppool_cur = 0;
     g_plan_resets++;
+}
+#define SM_REARM_HASH 65536
+static uint64_t g_sm_rhash[SM_REARM_HASH];
+static uint64_t g_sm_rpages[SM_REARM_HASH];
+static uint32_t g_sm_rn;
+static void sm_rearm_note(uint64_t addr, uint64_t size) {
+    if (!size) return;
+    uint64_t p0 = addr >> 12, p1 = (addr + size - 1) >> 12;
+    for (uint64_t p = p0; p <= p1; p++) {
+        uint32_t i = (uint32_t)((p * 2654435761ull) & (SM_REARM_HASH - 1));
+        for (int k = 0; k < 64; k++) {
+            uint64_t v = g_sm_rhash[i];
+            if (v == p + 1) break;
+            if (!v) {
+                g_sm_rhash[i] = p + 1;
+                if (g_sm_rn < SM_REARM_HASH) g_sm_rpages[g_sm_rn++] = p;
+                break;
+            }
+            i = (i + 1) & (SM_REARM_HASH - 1);
+        }
+    }
+}
+static int sm_rpage_cmp(const void *a, const void *b) {
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return x < y ? -1 : x > y;
+}
+static void sm_rearm_flush(void) {
+    if (!g_sm_rn) return;
+    qsort(g_sm_rpages, g_sm_rn, sizeof(uint64_t), sm_rpage_cmp);
+    uint32_t i = 0;
+    while (i < g_sm_rn) {
+        uint32_t j = i + 1;
+        while (j < g_sm_rn && g_sm_rpages[j] == g_sm_rpages[j - 1] + 1) j++;
+        plat_pages_rearm(g_sm_rpages[i] << 12, (uint64_t)(j - i) << 12);
+        i = j;
+    }
+    memset(g_sm_rhash, 0, sizeof g_sm_rhash);
+    g_sm_rn = 0;
+}
+static void plan_flush_cached(void) {
+    if (g_plan_rand_mem <= 0 || !g_vk.vma) return;
+    for (int i = 0; i < g_plan_nchunks; i++) {
+        MlnPlanChunk *c = &g_pchunks[i];
+        if (c->alloc && c->used) vmaFlushAllocation(g_vk.vma, c->alloc, 0, c->used);
+    }
 }
 static void plan_frame_sync(void) {
     uint64_t pend = vk_pending_seq();
     if (pend == g_plan_pending) return;
+    sm_rearm_flush();
     static uint64_t waited;
     if (g_plan_need_reset) {
         // A fresh scene needs new plans and the table is full: let the previous submission finish, then recycle the
@@ -4509,6 +5120,8 @@ static void plan_frame_sync(void) {
     }
     g_plan_pending = pend;
     g_plan_var = (int)((pend - 1) % MLN_PLAN_VARIANTS);
+    g_upool_used = 0;
+    if (g_upool_state == 0) plan_upool_ensure();
     memset(g_pocc, 0, sizeof g_pocc);
     // Rotate through plan variants across submissions; only wait if the same variant's previous submission (V
     // submissions ago) is still in flight, so CPU recording overlaps the GPU instead of serialising with it.
@@ -4579,9 +5192,29 @@ static int plan_store_alloc(uint32_t bytes, MlnPlanVar *out) {
         VkBuffer buf = VK_NULL_HANDLE; VmaAllocation alloc = NULL; VmaAllocationInfo info;
         VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = csize,
                                  .usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT};
+        // b368: HOST_ACCESS_RANDOM selects HOST_CACHED memory.  The plan data path reads its own writes
+        // (memcmp skip, big-UBO head hash) every draw; with write-combined memory those reads are uncached and
+        // slow.  LARECOMP_MLN_PLAN_RANDOM=0 falls back to sequential-write (WC).
+        if (g_plan_rand_mem < 0) {
+            const char *e = getenv("LARECOMP_MLN_PLAN_RANDOM");
+            // b369: default back to coherent write-combined.  The host-cached (RANDOM) type on this device is
+            // not HOST_COHERENT (mem type 0xb), so b412 adds an explicit per-submission flush in mlnVkSubmitFrame.
+            g_plan_rand_mem = (e && *e) ? atoi(e) != 0 : 0;
+            LOG("[mln] plan storage memory: %s\n", g_plan_rand_mem ? "host-cached (random) + flush" : "write-combined");
+        }
         VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
-                                      .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT};
-        if (vmaCreateBuffer(g_vk.vma, &bi, &ai, &buf, &alloc, &info) != VK_SUCCESS || !info.pMappedData) {
+                                      .flags = (g_plan_rand_mem ? VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT
+                                                              : VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT) |
+                                               VMA_ALLOCATION_CREATE_MAPPED_BIT};
+        VkResult vr = vmaCreateBuffer(g_vk.vma, &bi, &ai, &buf, &alloc, &info);
+        if (vr != VK_SUCCESS && g_plan_rand_mem) {
+            VmaAllocationCreateInfo ai2 = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+                                           .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT |
+                                                    VMA_ALLOCATION_CREATE_MAPPED_BIT};
+            vr = vmaCreateBuffer(g_vk.vma, &bi, &ai2, &buf, &alloc, &info);
+            if (vr == VK_SUCCESS) LOG("[mln] plan storage: host-cached unavailable, using write-combined\n");
+        }
+        if (vr != VK_SUCCESS || !info.pMappedData) {
             if (buf) vmaDestroyBuffer(g_vk.vma, buf, alloc);
             LOG("[mln] plan: storage chunk create failed (%u MB already)\n", g_plan_bytes >> 20);
             return 0;
@@ -4600,9 +5233,9 @@ static int plan_store_alloc(uint32_t bytes, MlnPlanVar *out) {
 static VkDescriptorPool plan_new_pool(void) {
     if (g_plan_npools >= MLN_PLAN_MAX_POOLS) return VK_NULL_HANDLE;
     VkDescriptorPoolSize sizes[] = {
-        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 32768}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8192},
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 32768}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 4096},
-        {VK_DESCRIPTOR_TYPE_SAMPLER, 2048}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 8192},
+        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 16384}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8192},
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 49152}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 8192},
+        {VK_DESCRIPTOR_TYPE_SAMPLER, 2048}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 65536},
         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, 4096}, {VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 2048},
         {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2048}, {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 4096},
         {VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 1024}
@@ -4618,12 +5251,19 @@ static VkDescriptorPool plan_new_pool(void) {
     return pool;
 }
 static VkDescriptorSet plan_alloc_set(VkDescriptorSetLayout layout) {
-    for (int attempt = 0; attempt < 2; attempt++) {
-        if (!g_plan_npools) { if (!plan_new_pool()) return VK_NULL_HANDLE; }
-        int i = g_plan_npools - 1;
-        if (g_ppool_allocs[i] >= MLN_PLAN_POOL_SETS) {
+    for (int attempt = 0; attempt < 4; attempt++) {
+        if (!g_plan_npools) {
             if (!plan_new_pool()) return VK_NULL_HANDLE;
-            i = g_plan_npools - 1;
+            g_ppool_cur = 0;
+        }
+        int i = g_ppool_cur;
+        if (i >= g_plan_npools) i = g_ppool_cur = g_plan_npools - 1;
+        if (g_ppool_allocs[i] >= MLN_PLAN_POOL_SETS) {
+            int j = i + 1;
+            while (j < g_plan_npools && g_ppool_allocs[j] >= MLN_PLAN_POOL_SETS) j++;
+            if (j < g_plan_npools) { g_ppool_cur = j; continue; }
+            if (!plan_new_pool()) return VK_NULL_HANDLE;
+            g_ppool_cur = g_plan_npools - 1; continue;
         }
         VkDescriptorSetAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
                                           .descriptorPool = g_ppool[i], .descriptorSetCount = 1, .pSetLayouts = &layout};
@@ -4645,6 +5285,7 @@ static int plan_reserve(uint32_t *cur, uint32_t bytes, uint32_t *out) {
 }
 static void plan_free(MlnPlan *pl) {
     if (!pl) return;
+    for (int s = 0; s < 4; s++) free(pl->sets[s].dyn_idx);
     free(pl->dyn);
     free(pl->desc);
     free(pl);
@@ -4717,7 +5358,13 @@ static MlnPlan *plan_build(uint64_t skey, uint32_t occ, uint64_t key, const MlnV
                     }
                     d->kind = PK_UBO_SLOT; d->cap = cap; d->zero_range = zr;
                     d->cbsz_set = cbsz[b] ? 1 : 0;
-                    if (cap) { ok = plan_reserve(&cur, cap, &d->off); pl->has_dyn = 1; }
+                    if (ty == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC) {
+                        // b381: data lives in the shared per-submission UBO pool, selected by dynamic offset in replay.
+                    } else if (cap) {
+                        // b406: small UBO slots live in the fixed-offset shared pool, not per-plan storage.
+                        if (!(g_uf_state > 0 && cap <= UF_MAX_CAP)) ok = plan_reserve(&cur, cap, &d->off);
+                        pl->has_dyn = 1;
+                    }
                 } else {
                     uint32_t sz = (b < 18 && cbsz[b]) ? cbsz[b] : 256;
                     d->kind = PK_UBO_ZERO; d->cap = plan_ubo_zero_range(sz, max_ubo);
@@ -4781,19 +5428,42 @@ static MlnPlan *plan_build(uint64_t skey, uint32_t occ, uint64_t key, const MlnV
     }
     if (!ok || di <= 0) { free(desc); free(pl); return NULL; }
     pl->desc = desc; pl->ndesc = (uint32_t)di; pl->bytes = cur;
+    for (int s = 0; s < 4; s++) {
+        MlnPlanSet *ps = &pl->sets[s];
+        if (!ps->cnt) continue;
+        uint32_t dn = 0;
+        for (uint32_t k = 0; k < ps->cnt; k++)
+            if (desc[ps->off + k].type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC) dn++;
+        if (!dn) continue;
+        ps->dyn_idx = (uint16_t *)malloc((size_t)dn * sizeof *ps->dyn_idx);
+        if (!ps->dyn_idx) { free(desc); pl->desc = NULL; plan_free(pl); return NULL; }
+        uint32_t j = 0;
+        for (uint32_t k = 0; k < ps->cnt; k++) {
+            if (desc[ps->off + k].type != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC) continue;
+            uint32_t idx = ps->off + k, q = j++;
+            while (q > 0 && desc[ps->dyn_idx[q - 1]].rb > desc[idx].rb) {
+                ps->dyn_idx[q] = ps->dyn_idx[q - 1]; q--;
+            }
+            ps->dyn_idx[q] = (uint16_t)idx;
+        }
+        ps->dyn_n = (uint16_t)dn;
+    }
     {   // b352: dynamic descriptors only (static PK_IMG / zero / rscale are skipped every frame otherwise)
+        // b377: PK_UBO_SLOT data is copied into the shared UBO pool during replay instead of per-plan storage.
         uint32_t nd = 0;
         for (uint32_t i = 0; i < pl->ndesc; i++) {
             uint8_t kd = desc[i].kind;
-            if ((kd == PK_UBO_CONST || kd == PK_UBO_DRV || kd == PK_UBO_SLOT || kd == PK_SSBO_SLOT) && desc[i].cap) nd++;
+            if ((kd == PK_UBO_CONST || kd == PK_UBO_DRV || kd == PK_SSBO_SLOT ||
+                 (kd == PK_UBO_SLOT && desc[i].type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER)) && desc[i].cap) nd++;
         }
         if (nd) {
             pl->dyn = (uint16_t *)malloc((size_t)nd * sizeof *pl->dyn);
-            if (!pl->dyn) { pl->desc = NULL; plan_free(pl); return NULL; }
+            if (!pl->dyn) { free(desc); pl->desc = NULL; plan_free(pl); return NULL; }
             uint32_t j = 0;
             for (uint32_t i = 0; i < pl->ndesc; i++) {
                 uint8_t kd = desc[i].kind;
-                if ((kd == PK_UBO_CONST || kd == PK_UBO_DRV || kd == PK_UBO_SLOT || kd == PK_SSBO_SLOT) && desc[i].cap)
+                if ((kd == PK_UBO_CONST || kd == PK_UBO_DRV || kd == PK_SSBO_SLOT ||
+                     (kd == PK_UBO_SLOT && desc[i].type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER)) && desc[i].cap)
                     pl->dyn[j++] = (uint16_t)i;
             }
             pl->ndyn = (uint16_t)nd;
@@ -4838,7 +5508,12 @@ typedef struct PlanTailSrc {
 static uint64_t g_plan_skip_bytes;
 static int g_plan_cmp_on = -1;
 static inline int plan_cmp_enabled(void) {
-    if (g_plan_cmp_on < 0) { const char *e = getenv("LARECOMP_MLN_PLANCMP"); g_plan_cmp_on = (!e || !*e) ? 1 : atoi(e) != 0; }
+    if (g_plan_cmp_on < 0) {
+        const char *e = getenv("LARECOMP_MLN_PLANCMP");
+        // b369: default off.  A/B: memcmp reads WC/uncached destination memory every descriptor; copying
+        // unconditionally was faster (data 4.8 vs 5.2 ms, PERF 17.23 vs 16.64).
+        g_plan_cmp_on = (!e || !*e) ? 0 : atoi(e) != 0;
+    }
     return g_plan_cmp_on;
 }
 #define PLAN_TAIL_SRC_N 64
@@ -4872,9 +5547,132 @@ static uint32_t plan_tail_src_epoch(uint64_t addr, uint64_t size) {
     }
     return 0;  // table full: safer to force a copy (epoch 0 never matches a valid plan except fresh)
 }
+// b394: page-write epoch for small UBO sources (separate larger table; per submission, one page-tracking query per
+// unique source; unchanged sources let the plan slot skip both content hashing and copying).
+#define PLAN_SM_SRC_N 8192
+static PlanTailSrc g_plan_sm_src[PLAN_SM_SRC_N];
+static int g_sm_epoch_on = -1;
+static uint32_t plan_sm_src_epoch(uint64_t addr, uint64_t size) {
+    if (g_sm_epoch_on < 0) {
+        const char *e = getenv("LARECOMP_MLN_SMEPOCH");
+        g_sm_epoch_on = (e && *e) ? atoi(e) != 0 : 0;  // b395: opt-in only; measured no gain (data 4.7->5.8ms)
+    }
+    if (!g_sm_epoch_on) return 0;
+    uint64_t h = (addr >> 4) ^ (addr >> 16) ^ (size * 0x9e3779b97f4a7c15ull);
+    uint32_t base = (uint32_t)(h & (PLAN_SM_SRC_N - 1));
+    uint64_t pend = vk_pending_seq();
+    for (uint32_t k = 0; k < PLAN_SM_SRC_N; k++) {
+        PlanTailSrc *e = &g_plan_sm_src[(base + k) & (PLAN_SM_SRC_N - 1)];
+        if (e->addr == addr && e->size == size) {
+            if (e->pend != pend) {
+                uint32_t now = 0;
+                int ch = vk_pages_changed(addr, size, e->seen, &now);
+                if (ch != 0) e->epoch++;
+                if (ch >= 0) e->seen = now;
+                e->pend = pend;
+            }
+            return e->epoch;
+        }
+        if (!e->addr) {
+            e->addr = addr; e->size = size; e->epoch = 1; e->seen = 0; e->pend = 0;
+            uint32_t now = 0;
+            int ch = vk_pages_changed(addr, size, 0, &now);
+            if (ch < 0) e->epoch++;
+            if (ch >= 0) e->seen = now;
+            e->pend = pend;
+            return e->epoch;
+        }
+    }
+    return 0;
+}
+static uint64_t g_sm_skip_bytes;
+static uint32_t g_plan_same_skips;
+#define PLAN_UD_N 65536
+typedef struct PlanUdBuck { uint64_t addr; uint64_t pend; uint32_t size; } PlanUdBuck;
+static PlanUdBuck g_plan_ud[PLAN_UD_N];
+static uint64_t g_ud_bytes_total, g_ud_bytes_uniq;
+static uint32_t g_ud_n_total, g_ud_n_uniq;
+static void plan_ud_note(uint64_t addr, uint32_t size) {
+    uint64_t pend = g_plan_pending;
+    uint32_t i = (uint32_t)(((addr >> 4) ^ (addr >> 16) ^ (size * 2654435761u)) & (PLAN_UD_N - 1));
+    for (int k = 0; k < 32; k++) {
+        PlanUdBuck *b = &g_plan_ud[(i + k) & (PLAN_UD_N - 1)];
+        if (b->pend != pend) { b->pend = pend; b->addr = addr; b->size = size; g_ud_n_uniq++; g_ud_bytes_uniq += size; break; }
+        if (b->addr == addr && b->size == size) break;
+    }
+    g_ud_n_total++; g_ud_bytes_total += size;
+}
+// b372: fast 4-way independent-chain content hash for small UBO slots (reads cached guest RAM; the destination plan
+// storage is write-combined so even a 1 KB memcpy there is slow).  Return nonzero.
+static uint64_t plan_fast_hash64(const void *p, uint32_t n) {
+    const uint8_t *q = (const uint8_t *)p;
+    const uint64_t K = 1099511628211ull;
+    uint64_t a = 0x243f6a8885a308d3ull ^ n, b = 0x13198a2e03707344ull, c = 0xa4093822299f31d0ull,
+             d = 0x082efa98ec4e6c89ull;
+    uint32_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        uint64_t w0, w1, w2, w3;
+        memcpy(&w0, q + i, 8); memcpy(&w1, q + i + 8, 8);
+        memcpy(&w2, q + i + 16, 8); memcpy(&w3, q + i + 24, 8);
+        a = (a ^ w0) * K; b = (b ^ w1) * K; c = (c ^ w2) * K; d = (d ^ w3) * K;
+    }
+    for (; i + 8 <= n; i += 8) {
+        uint64_t w; memcpy(&w, q + i, 8);
+        a = (a ^ w) * K;
+    }
+    uint64_t t = 0;
+    for (; i < n; i++) t = (t << 8) | q[i];
+    if (i > n - (n & 7)) a = (a ^ t) * K;
+    uint64_t h = a ^ ((b << 17) | (b >> 47)) ^ ((c << 31) | (c >> 33)) ^ ((d << 47) | (d >> 17));
+    h ^= h >> 29; h *= 0x9e3779b97f4a7c15ull; h ^= h >> 32;
+    return h | 1;
+}
+// b404: per-submission content-hash memo.  Many plans bind the same guest UBO ranges; hashing each range once
+// per submission avoids repeatedly reading the same write-combined guest pages in plan_update_data.
+#define PLAN_HC_N 8192
+typedef struct PlanHC { uint64_t pend, addr, h, ep; uint32_t size, pad; } PlanHC;
+static PlanHC g_plan_hc[PLAN_HC_N];
+static uint32_t g_phc_hit, g_phc_miss;
+uint64_t g_phc_epoch;  // bumped whenever lowering mutates the guest heap mid-submission (cswb_drain)
+static uint64_t plan_cached_hash(const void *p, uint32_t n) {
+    uint64_t addr = (uint64_t)(uintptr_t)p, pend = g_plan_pending, ep = g_phc_epoch;
+    if (!pend || !addr) return plan_fast_hash64(p, n);
+    uint32_t i = (uint32_t)(((addr >> 6) ^ (addr >> 18) ^ ((uint64_t)n * 2654435761ull)) & (PLAN_HC_N - 1));
+    for (int k = 0; k < 4; k++) {
+        PlanHC *e = &g_plan_hc[(i + (uint32_t)k) & (PLAN_HC_N - 1)];
+        if (e->pend != pend || e->ep != ep) break;
+        if (e->addr == addr && e->size == n) { g_phc_hit++; return e->h; }
+    }
+    uint64_t h = plan_fast_hash64(p, n);
+    PlanHC *e = &g_plan_hc[i];
+    for (int k = 0; k < 4; k++) {
+        PlanHC *c = &g_plan_hc[(i + (uint32_t)k) & (PLAN_HC_N - 1)];
+        if (c->pend != pend || c->ep != ep || c->addr == addr) { c->pend = pend; c->ep = ep; c->addr = addr; c->size = n; c->h = h; break; }
+        if (k == 3) { e->pend = pend; e->ep = ep; e->addr = addr; e->size = n; e->h = h; }
+    }
+    g_phc_miss++;
+    return h;
+}
+static uint32_t plan_ub_slot_range(const MlnShaderPair *sp, const MlnPlanDesc *d, const MlnLowerBufBind *ub) {
+    uint32_t max_ubo = g_vk.props.limits.maxUniformBufferRange ? g_vk.props.limits.maxUniformBufferRange : 65536;
+    const uint32_t *cbsz = d->stg ? sp->fs_cbuf_size : sp->vs_cbuf_size;
+    uint32_t sz = cbsz[d->aux] ? cbsz[d->aux] : 256;
+    uint32_t range = ub->size ? ub->size : 256;
+    if (range > sz) range = sz;
+    if (range > max_ubo) range = max_ubo;
+    if (range < 16) range = 16;
+    return range;
+}
 static int plan_update_data(MlnPlan *pl, const MlnShaderPair *sp, const MlnLowerState *st, uint8_t *vp, int pfo) {
     if (!pl->has_dyn) return 1;
-    if (!vp) return 0;
+    if (!vp) {
+        int all_pool = g_uf_state > 0;
+        for (uint32_t j = 0; all_pool && j < pl->ndyn; j++) {
+            MlnPlanDesc *d = &pl->desc[pl->dyn[j]];
+            if (!(d->kind == PK_UBO_SLOT && d->cap && d->cap <= UF_MAX_CAP)) all_pool = 0;
+        }
+        if (!all_pool) return 0;
+    }
     uint32_t max_ubo = g_vk.props.limits.maxUniformBufferRange ? g_vk.props.limits.maxUniformBufferRange : 65536;
     uint32_t max_ssbo = g_vk.props.limits.maxStorageBufferRange ? g_vk.props.limits.maxStorageBufferRange : 134217728;
     for (uint32_t jj = 0; jj < pl->ndyn; jj++) {
@@ -4882,11 +5680,20 @@ static int plan_update_data(MlnPlan *pl, const MlnShaderPair *sp, const MlnLower
         int slot = st_slot(d->stg);
         const uint32_t *cbsz = d->stg ? sp->fs_cbuf_size : sp->vs_cbuf_size;
         switch (d->kind) {
-            case PK_UBO_CONST:
+            case PK_UBO_CONST: {
                 if (!d->src) return 0;
                 if (pfo) { g_plan_copy_bytes += d->cap; g_plan_kind_bytes[0] += d->cap; }
-                memcpy(vp + d->off, (const void *)(uintptr_t)d->src, d->cap);
+                const void *psrc = (const void *)(uintptr_t)d->src;
+                uint64_t hh = plan_fast_hash64(psrc, d->cap);
+                uint32_t v = (uint32_t)(g_plan_var < MLN_PLAN_VARIANTS ? g_plan_var : 0);
+                if (d->sm_addr[v] == d->src && d->sm_range[v] == d->cap && d->sm_hash[v] == hh) {
+                    if (pfo) { g_plan_skip_bytes += d->cap; g_sm_skip_bytes += d->cap; }
+                } else {
+                    memcpy(vp + d->off, psrc, d->cap);
+                    d->sm_addr[v] = d->src; d->sm_hash[v] = hh; d->sm_range[v] = d->cap;
+                }
                 break;
+            }
             case PK_UBO_DRV: {
                 uint32_t sz = d->cap;
                 if (pfo) g_plan_kind_bytes[3] += sz;
@@ -4912,8 +5719,16 @@ static int plan_update_data(MlnPlan *pl, const MlnShaderPair *sp, const MlnLower
                 if (range > max_ubo) range = max_ubo;
                 if (range < 16) range = 16;
                 if (range > d->cap) return 0;
+                if (g_uf_state > 0 && d->cap && d->cap <= UF_MAX_CAP) {
+                    uint32_t uoff = 0;
+                    if (!uf_get(((g_plan_var >= 0 && g_plan_var < MLN_PLAN_VARIANTS) ? g_plan_var : 0),
+                                (uint64_t)ub->addr, d->cap, range, &uoff))
+                        return 0;
+                    break;
+                }
                 if (pfo) {
                     g_plan_copy_bytes += range; g_plan_kind_bytes[2] += range; g_plan_kind_bytes[4]++;
+                    if (d->aux < 64) { g_ub_bind_b[d->stg][d->aux] += range; g_ub_bind_n[d->stg][d->aux]++; }
                     if (!d->cbsz_set) g_plan_kind_bytes[5] += range;
                     int hb = range <= 256 ? 0 : range <= 512 ? 1 : range <= 1024 ? 2 : range <= 2048 ? 3 : 4;
                     g_ub_hist_b[hb] += range; g_ub_hist_n[hb]++;
@@ -4928,20 +5743,77 @@ static int plan_update_data(MlnPlan *pl, const MlnShaderPair *sp, const MlnLower
                     const uint32_t head = 8192;
                     const uint32_t tsz = range - head;
                     const uint64_t taddr = (uint64_t)ub->addr + head;
-                    memcpy(vp + d->off, (const void *)(uintptr_t)ub->addr, head);
+                    const void *psrc = (const void *)(uintptr_t)ub->addr;
+                    // b367: WC writes of the 8KB head are expensive; skip when its content matches what this
+                    // variant already holds (variant rotates mod 3, content of static big UBOs repeats).
+                    const uint8_t *hp = (const uint8_t *)psrc;
+                    static int headhash_on = -1;
+                    if (headhash_on < 0) {
+                        const char *e = getenv("LARECOMP_MLN_HEADHASH");
+                        headhash_on = (e && *e && atoi(e) == 0) ? 0 : 1;
+                    }
+                    uint64_t hh = 1469598103934665603ull;
+                    uint64_t hep = 0; int hok = g_sm_epoch_on && plat_pages_token((uint64_t)ub->addr, head, &hep);
+                    if (hok) sm_rearm_note((uint64_t)ub->addr, head);
+                    uint64_t hpend = vk_pending_seq();
+                    int hepskip = hok && d->head_addr[v] == (uint64_t)ub->addr && d->head_epoch[v] == hep &&
+                                  d->head_pend[v] != hpend;
+                    if (hepskip) {
+                        if (pfo) g_head_skip_bytes += head;
+                        d->head_pend[v] = hpend;
+                    } else {
+                        if (headhash_on) {
+                            for (uint32_t hi = 0; hi < head; hi += 8) {
+                                uint64_t w; memcpy(&w, hp + hi, 8);
+                                hh = (hh ^ w) * 1099511628211ull;
+                            }
+                            hh |= 1;
+                        } else hh = 0;
+                        if (headhash_on && d->head_chk[v] == hh) {
+                            if (pfo) g_head_skip_bytes += head;
+                        } else {
+                            memcpy(vp + d->off, psrc, head);
+                            if (pfo) { g_head_copy_bytes += head; if (d->aux < 64) g_ub_bind_c[d->stg][d->aux] += head; }
+                            d->head_chk[v] = hh;
+                        }
+                        d->head_epoch[v] = hep; d->head_pend[v] = hpend; d->head_addr[v] = (uint64_t)ub->addr;
+                    }
                     uint32_t ep = plan_tail_src_epoch(taddr, tsz);
                     if (ep && d->tail_addr[v] == taddr && d->tail_epoch[v] == ep) {
                         if (pfo) g_tail_skip_bytes += tsz;
                     } else {
                         memcpy(vp + d->off + head, (const void *)(uintptr_t)taddr, tsz);
-                        if (pfo) g_tail_copy_bytes += tsz;
+                        if (pfo) { g_tail_copy_bytes += tsz; if (d->aux < 64) g_ub_bind_c[d->stg][d->aux] += tsz; }
                         d->tail_addr[v] = ep ? taddr : 0;
                         d->tail_epoch[v] = ep;
                     }
                 } else {
+                    if (pfo) plan_ud_note((uint64_t)ub->addr, range);
                     const void *psrc = (const void *)(uintptr_t)ub->addr;
-                    if (plan_cmp_enabled() && memcmp(vp + d->off, psrc, range) == 0) g_plan_skip_bytes += range;
-                    else memcpy(vp + d->off, psrc, range);
+                    uint64_t sep = 0; int sep_ok = g_sm_epoch_on && plat_pages_token((uint64_t)ub->addr, range, &sep);
+                    if (sep_ok) sm_rearm_note((uint64_t)ub->addr, range);
+                    uint64_t spend = vk_pending_seq();
+                    if (sep_ok && d->sm_addr[v] == (uint64_t)ub->addr && d->sm_range[v] == range &&
+                        d->sm_epoch[v] == sep && d->sm_pend[v] != spend) {
+                        if (pfo) { g_plan_skip_bytes += range; g_sm_skip_bytes += range; }
+                        d->sm_pend[v] = spend;
+                    } else {
+                    static int smhash_on = -1;
+                    if (smhash_on < 0) {
+                        const char *e = getenv("LARECOMP_MLN_SMHASH");
+                        smhash_on = (!e || !*e) ? 1 : atoi(e) != 0;
+                    }
+                    uint64_t hh = smhash_on ? plan_fast_hash64(psrc, range) : 0;
+                    if (hh && d->sm_addr[v] == (uint64_t)ub->addr && d->sm_range[v] == range && d->sm_hash[v] == hh) {
+                        if (pfo) { g_plan_skip_bytes += range; g_sm_skip_bytes += range; }
+                    } else {
+                        if (plan_cmp_enabled() && memcmp(vp + d->off, psrc, range) == 0) g_plan_skip_bytes += range;
+                        else { memcpy(vp + d->off, psrc, range); if (pfo && d->aux < 64) g_ub_bind_c[d->stg][d->aux] += range; }
+                        if (hh) { d->sm_addr[v] = (uint64_t)ub->addr; d->sm_hash[v] = hh; d->sm_range[v] = range; }
+                        else d->sm_addr[v] = 0;
+                    }
+                    d->sm_epoch[v] = sep; d->sm_pend[v] = spend;
+                    }
                 }
                 break;
             }
@@ -4978,18 +5850,33 @@ static int plan_replay(VkCommandBuffer cb, MlnPlan *pl, const MlnVkPipe *p, cons
     VkBuffer vbuf = pl->var[v].buf;
     uint64_t vbase = pl->var[v].base;
     uint64_t pdt0 = pfo ? pf_now() : 0;
-    int data_ok = !pl->has_dyn || plan_update_data(pl, sp, st, vp, pfo);
+    int data_ok;
+    if (pl->has_dyn && g_plan_pending && pl->upd_seq[v] == g_plan_pending) {
+        // b374: every draw in a submission lowers against the same guest snapshot; a plan replayed more than once
+        // here sees identical source bytes, so copy its dynamic data at most once per submission.
+        data_ok = 1;
+        if (pfo) g_plan_same_skips++;
+    } else {
+        data_ok = !pl->has_dyn || plan_update_data(pl, sp, st, vp, pfo);
+        if (data_ok && pl->has_dyn && g_plan_pending) pl->upd_seq[v] = g_plan_pending;
+    }
     if (pfo) pf_plan_data_ns += pf_now() - pdt0;
-    if (!data_ok) { g_plan_fail++; return 0; }
+    if (!data_ok) { g_plan_fail++; g_pf_data++; return 0; }
     uint64_t pbl0 = pfo ? pf_now() : 0;
     VkBuffer zb = VK_NULL_HANDLE, rb = VK_NULL_HANDLE;
     int zb_tried = 0, rb_tried = 0;
+    VkDescriptorSet bind_ds[4];
+    uint8_t bind_s[4];
+    int nb = 0;
+    uint32_t doffs[MLN_PLAN_MAX_DESC];
+    uint32_t set_doff_off[4] = {0}, set_doff_cnt[4] = {0};
+    uint32_t doff_tot = 0;
     for (int s = 0; s < 4; s++) {
         MlnPlanSet *ps = &pl->sets[s];
         if (!ps->cnt) continue;
         if (!ps->ds[v]) {
             VkDescriptorSet ns = plan_alloc_set(ps->layout);
-            if (!ns) { g_plan_fail++; return 0; }
+            if (!ns) { g_plan_fail++; g_pf_alloc++; return 0; }
             ps->ds[v] = ns; ps->built[v] = 0; ps->h1[v] = ps->h2[v] = 0;
         }
         VkDescriptorSet ds = ps->ds[v];
@@ -5034,10 +5921,18 @@ static int plan_replay(VkCommandBuffer cb, MlnPlan *pl, const MlnVkPipe *p, cons
                     case PK_UBO_SLOT: {
                         int slot = st_slot(d->stg);
                         const MlnLowerBufBind *ub = &st->uni[slot][d->aux - 3];
-                        if (ub->valid && ub->addr) {
-                            if (!vp) { bad = 1; break; }
-                            spn.buf = vbuf; spn.off = vbase + d->off; spn.ptr = vp + d->off;
-                            range = d->cap;
+                        if (ub->valid && ub->addr && d->cap) {
+                            if (d->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC) {
+                                spn.buf = g_upool_buf[v]; spn.off = 0; range = d->cap;
+                            } else if (g_uf_state > 0 && d->cap && d->cap <= UF_MAX_CAP) {
+                                uint32_t rr = plan_ub_slot_range(sp, d, ub);
+                                uint32_t uoff = 0;
+                                if (!uf_get(v, (uint64_t)ub->addr, d->cap, rr, &uoff)) { bad = 1; break; }
+                                spn.buf = g_uf_buf[v]; spn.off = uoff; range = d->cap;
+                            } else {
+                                if (!vp) { bad = 1; break; }
+                                spn.buf = vbuf; spn.off = vbase + d->off; spn.ptr = vp + d->off; range = d->cap;
+                            }
                         } else {
                             if (!zb_tried) { zb = plan_zero_buffer(); zb_tried = 1; }
                             spn.buf = zb; spn.off = 0; range = d->zero_range;
@@ -5064,27 +5959,86 @@ static int plan_replay(VkCommandBuffer cb, MlnPlan *pl, const MlnVkPipe *p, cons
                 desc_write_buf(&wr[nw], ds, d->rb, (VkDescriptorType)d->type, &binfo[nw], spn.buf, spn.off, range ? range : 16);
                 nw++;
             }
-            if (bad) { g_plan_fail++; return 0; }
+            if (bad) { g_plan_fail++; g_pf_bad++; return 0; }
             uint64_t pfu0 = pfo ? pf_now() : 0;
             if (nw) vkUpdateDescriptorSets(g_vk.dev, nw, wr, 0, NULL);
+            {
+                static int pdy_log;
+                if (pdy_log < 6 && ps->dyn_n) {
+                    pdy_log++;
+                    LOG("[mln] pdyndbg#%d set=%d cnt=%u nw=%d dyn_n=%u:", pdy_log, s, ps->cnt, nw, ps->dyn_n);
+                    for (uint32_t k = 0; k < ps->dyn_n && k < 10; k++) {
+                        MlnPlanDesc *d = &pl->desc[ps->dyn_idx[k]];
+                        LOG(" [rb=%u kind=%u type=%u cap=%u aux=%u]", d->rb, d->kind, d->type, d->cap, d->aux);
+                    }
+                    LOG("\n");
+                }
+            }
             if (pfo) { pf_desc_upd_ns += pf_now() - pfu0; pf_descupd++; pf_descwrites += nw; }
             ps->built[v] = 1;
             g_plan_upd++;
         } else {
             g_plan_skip++;
         }
-        uint32_t offs[1] = {0};
-        if (g_dsc.valid && g_dsc.dslayout == p->layout && g_dsc.ds_v[s] && g_dsc.ds[s] == ds) {
+        if (ps->dyn_n) {
+            set_doff_off[s] = doff_tot;
+            for (uint32_t k = 0; k < ps->dyn_n; k++) {
+                MlnPlanDesc *d = &pl->desc[ps->dyn_idx[k]];
+                uint32_t off = 0;
+                if (d->kind == PK_UBO_SLOT && d->cap) {
+                    int slot = st_slot(d->stg);
+                    const MlnLowerBufBind *ub = &st->uni[slot][d->aux - 3];
+                    if (ub->valid && ub->addr) {
+                        if (!plan_upool_get(v, ub->addr, d->cap, d->cap, &off)) {
+                            g_plan_fail++; g_pf_pool++;
+                            return 0;
+                        }
+                    }
+                }
+                if (doff_tot >= MLN_PLAN_MAX_DESC) { g_plan_fail++; g_pf_doff++; return 0; }
+                doffs[doff_tot++] = off;
+            }
+            set_doff_cnt[s] = ps->dyn_n;
+            {
+                static int pdo_log;
+                if (pdo_log < 6) {
+                    pdo_log++;
+                    LOG("[mln] pdoff#%d s=%d dyn_n=%u:", pdo_log, s, ps->dyn_n);
+                    for (uint32_t k = 0; k < ps->dyn_n && k < 10; k++)
+                        LOG(" %u", doffs[set_doff_off[s] + k]);
+                    LOG("\n");
+                }
+            }
+        }
+        if (!ps->dyn_n && g_dsc.valid && g_dsc.dslayout == p->layout && g_dsc.ds_v[s] && g_dsc.ds[s] == ds) {
             g_dsc_skips[4]++;
         } else {
-            uint64_t pfb0 = pfo ? pf_now() : 0;
-            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p->layout, (uint32_t)s, 1, &ds, 0, offs);
-            if (pfo) pf_desc_bind_ns += pf_now() - pfb0;
+            bind_s[nb] = (uint8_t)s; bind_ds[nb] = ds; nb++;
         }
-        if (g_dsc.valid) {
-            if (g_dsc.dslayout != p->layout) { memset(g_dsc.ds_v, 0, sizeof g_dsc.ds_v); g_dsc.dslayout = p->layout; }
-            g_dsc.ds[s] = ds; g_dsc.ds_v[s] = 1;
+    }
+    if (nb) {
+        uint64_t pfb0 = pfo ? pf_now() : 0;
+        for (int i = 0; i < nb; ) {
+            int j = i + 1;
+            while (j < nb && bind_s[j] == (uint8_t)(bind_s[j - 1] + 1)) j++;
+            uint32_t dcnt = 0, first_off = 0;
+            int got_off = 0;
+            for (int k = i; k < j; k++) {
+                if (set_doff_cnt[bind_s[k]]) {
+                    if (!got_off) { first_off = set_doff_off[bind_s[k]]; got_off = 1; }
+                    dcnt += set_doff_cnt[bind_s[k]];
+                }
+            }
+            const uint32_t *po = dcnt ? &doffs[first_off] : NULL;
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p->layout, bind_s[i], (uint32_t)(j - i),
+                                    &bind_ds[i], dcnt, po);
+            i = j;
         }
+        if (pfo) pf_desc_bind_ns += pf_now() - pfb0;
+    }
+    if (nb && g_dsc.valid) {
+        if (g_dsc.dslayout != p->layout) { memset(g_dsc.ds_v, 0, sizeof g_dsc.ds_v); g_dsc.dslayout = p->layout; }
+        for (int i = 0; i < nb; i++) { g_dsc.ds[bind_s[i]] = bind_ds[i]; g_dsc.ds_v[bind_s[i]] = 1; }
     }
     if (pfo) pf_plan_bindloop_ns += pf_now() - pbl0;
     return 1;
@@ -5093,6 +6047,8 @@ static int plan_try_bind(VkCommandBuffer cb, const MlnVkPipe *p, const MlnShader
     static int on = -1;
     if (on < 0) { const char *e = getenv("LARECOMP_MLN_PLAN"); on = !(e && *e && atoi(e) == 0); }
     if (!on) return 0;
+    upool_fix_ensure();
+    if (!plan_upool_ensure()) { g_plan_bypass_setup++; return 0; }
     if (mln_push_on()) { g_plan_bypass_push++; return 0; }
     // b354: feedback draws are plan-cacheable too (the snapshot view is part of plan_struct_key)
     if (g_gmap_span.buf) { g_plan_bypass_gmap++; return 0; }
@@ -5105,8 +6061,48 @@ static int plan_try_bind(VkCommandBuffer cb, const MlnVkPipe *p, const MlnShader
     plan_frame_sync();
     if (pfo) pf_plan_wait_ns += pf_now() - pwt0;
     uint64_t pkt0 = pfo ? pf_now() : 0;
-    uint64_t skey = plan_struct_key(p, sp, st);
-    uint32_t occ = plan_occ_get(skey);
+    uint64_t skey;
+    {
+        // b369: bind_gen is now a narrow plan-structure generation (only valid/size/sig changes bump it), so
+        // consecutive draws usually share the same struct key.  16-entry direct-mapped cache keyed by (p, sp).
+        typedef struct { const MlnVkPipe *p; const MlnShaderPair *sp; uint64_t seq, gen, fbh, skey; int fbn; } PkMemo;
+        static PkMemo mk_memo[16];
+        static uint32_t mk_hits, mk_misses, mk_bad;
+        static int mk_chk = -1;
+        if (mk_chk < 0) mk_chk = getenv("LARECOMP_MLN_PKCHECK") != NULL;
+        uint64_t fbh = 0;
+        if (g_fb_n) {
+            fbh = 0x9e3779b97f4a7c15ull;
+            for (uint32_t k = 0; k < g_fb_n; k++) {
+                fbh ^= (uint64_t)(uintptr_t)g_fb_src[k];
+                fbh = fbh * 0x100000001b3ull + (uint64_t)(uintptr_t)g_fb_view[k];
+            }
+        }
+        uint64_t seq = g_plan_pending;
+        uint32_t mi = (uint32_t)(((uintptr_t)p >> 4) * 2654435761u ^ ((uintptr_t)sp >> 4) * 2246822519u) & 15;
+        PkMemo *me = &mk_memo[mi];
+        if (me->seq == seq && me->p == p && me->sp == sp && me->gen == st->bind_gen && me->fbn == g_fb_n &&
+            me->fbh == fbh) {
+            skey = me->skey;
+            if (mk_chk) {
+                uint64_t real = plan_struct_key(p, sp, st);
+                if (real != skey) {
+                    if (mk_bad++ < 8) LOG("[mln] pkcheck MISMATCH hit=%llx real=%llx p=%p sp=%p gen=%llu\n",
+                        (unsigned long long)skey, (unsigned long long)real, (void *)p, (void *)sp, (unsigned long long)st->bind_gen);
+                    skey = real; me->skey = real;
+                }
+            }
+            mk_hits++;
+        } else {
+            skey = plan_struct_key(p, sp, st);
+            *me = (PkMemo){ p, sp, seq, st->bind_gen, fbh, skey, g_fb_n };
+            mk_misses++;
+        }
+        g_pk_hits = mk_hits; g_pk_misses = mk_misses; g_pk_bad = mk_bad;
+    }
+    static int noocc = -1;
+    if (noocc < 0) { const char *e = getenv("LARECOMP_MLN_PLANOCC"); noocc = e ? atoi(e) != 0 : 0; }
+    uint32_t occ = noocc ? 0 : plan_occ_get(skey);
     if (occ == UINT32_MAX) { g_plan_bypass_occ++; return 0; }
     uint64_t key = plan_mix(skey, 0x9e3779b97f4a7c15ull * (occ + 1));
     MlnPlan *pl = plan_lookup(key, skey, occ, p, sp);
@@ -5158,8 +6154,26 @@ typedef struct MlnShPairCache {
     const MlnShaderPair *sp;
     uint64_t fs_key, vs_key;  // b283: passdbg_key() cached with the pair (was hashed 512B 4-6x per draw)
 } MlnShPairCache;
-static MlnShPairCache g_spc[8];
-static uint32_t g_spc_next;
+// b360: 8-entry linear cache thrashed in the open world (pair lookup = 22 ms/frame under PERF: every miss
+// re-hashed both shader code blocks and scanned the global pair list under its mutex).  Use a 4096-slot
+// open-addressed cache keyed by program pointer + flags, plus a last-hit fast path for runs of the same program.
+// b361: 256 slots / 4-way still missed 6% of draws in the open world; open addressing never evicts a live pair.
+#define MLN_SPC_N 4096
+static MlnShPairCache g_spc[MLN_SPC_N];
+static uint32_t g_spc_used;
+static const MlnShPairCache *g_spc_last;
+static uint32_t g_spc_hits, g_spc_misses;
+static inline uint32_t shpair_cache_idx(const MlnProgram *pr, uint64_t flags) {
+    uint64_t x = (uint64_t)(uintptr_t)pr;
+    x ^= x >> 17; x *= 0x9e3779b97f4a7c15ull; x ^= x >> 29;
+    x ^= flags * 0x100000001b3ull;
+    return (uint32_t)(x ^ (x >> 32)) & (MLN_SPC_N - 1);
+}
+static inline int shpair_cache_match(const MlnShPairCache *c, const MlnProgram *pr, const MlnShaderStage *vs,
+                                     const MlnShaderStage *fs, uint64_t flags) {
+    return c->sp && c->pr == pr && c->vs == vs && c->fs == fs && c->flags == flags &&
+           c->vs->code_addr == vs->code_addr && c->fs->code_addr == fs->code_addr;
+}
 
 // b185: LARECOMP_MLN_WATCH_FK=<comma-separated 8-hex fs keys> diagnostic.
 //   fkpair#N  = shader_pair_for() looked up/compiled a pair for a watched fs key (the game built a program with it)
@@ -5192,13 +6206,29 @@ int mlnVkWatchFkIdx(uint32_t fk8) { return watch_fk_idx(fk8); }  // b190: used b
 
 static const MlnShaderPair *shader_pair_for(const MlnProgram *pr, const MlnShaderStage *vs, const MlnShaderStage *fs,
                                             uint64_t flags, uint64_t *fs_key_out, uint64_t *vs_key_out) {
-    for (int i = 0; i < 8; i++)
-        if (g_spc[i].pr == pr && g_spc[i].vs == vs && g_spc[i].fs == fs && g_spc[i].flags == flags &&
-            g_spc[i].vs->code_addr == vs->code_addr && g_spc[i].fs->code_addr == fs->code_addr) {
-            if (fs_key_out) *fs_key_out = g_spc[i].fs_key;
-            if (vs_key_out) *vs_key_out = g_spc[i].vs_key;
-            return g_spc[i].sp;
+    if (g_spc_last && shpair_cache_match(g_spc_last, pr, vs, fs, flags)) {
+        g_spc_hits++;
+        if (fs_key_out) *fs_key_out = g_spc_last->fs_key;
+        if (vs_key_out) *vs_key_out = g_spc_last->vs_key;
+        return g_spc_last->sp;
+    }
+    uint32_t ci_ = shpair_cache_idx(pr, flags);
+    MlnShPairCache *ce_ = NULL;
+    int cache_room_ = g_spc_used < (MLN_SPC_N * 3) / 4;
+    if (cache_room_) {
+        for (int probe_ = 0; probe_ < 64; probe_++) {
+            MlnShPairCache *c_ = &g_spc[(ci_ + (uint32_t)probe_) & (MLN_SPC_N - 1)];
+            if (!c_->sp) { ce_ = c_; break; }
+            if (shpair_cache_match(c_, pr, vs, fs, flags)) {
+                g_spc_hits++;
+                g_spc_last = c_;
+                if (fs_key_out) *fs_key_out = c_->fs_key;
+                if (vs_key_out) *vs_key_out = c_->vs_key;
+                return c_->sp;
+            }
         }
+    }
+    g_spc_misses++;
     uint64_t fskey_ = passdbg_key(fs->code_addr), vskey_ = passdbg_key(vs->code_addr);
     if (fs_key_out) *fs_key_out = fskey_;
     if (vs_key_out) *vs_key_out = vskey_;
@@ -5216,9 +6246,12 @@ static const MlnShaderPair *shader_pair_for(const MlnProgram *pr, const MlnShade
                                             vs->const_addr, vs->const_size, fs->code_addr,
                                             fs->code_size ? (uint32_t)fs->code_size : 0x10000u, fs->const_size, fs->const_addr,
                                             fs->const_size, flags);
-    MlnShPairCache *c = &g_spc[g_spc_next++ & 7];
-    c->pr = pr; c->vs = vs; c->fs = fs; c->flags = flags; c->sp = sp;
-    c->fs_key = fskey_; c->vs_key = vskey_;
+    if (ce_ && sp) {
+        ce_->pr = pr; ce_->vs = vs; ce_->fs = fs; ce_->flags = flags; ce_->sp = sp;
+        ce_->fs_key = fskey_; ce_->vs_key = vskey_;
+        g_spc_used++;
+        g_spc_last = ce_;
+    }
     return sp;
 }
 
@@ -5230,13 +6263,11 @@ static int bi_off_mode(void) {  // b232: LARECOMP_MLN_BI_OFF=1 -> fold base_inst
 static VkSpan vb_span_for(const MlnPipeKey *k, const MlnLowerDraw *d, const MlnLowerState *st, uint32_t s) {
     const MlnLowerVb *vb = &st->vb[s];
     if (!vb->bound || !vb->addr) return (VkSpan){0};
+    // b358/b360: a bound vertex stream that no vertex attribute of the current pipeline reads does not need to be
+    // snapshotted or bound; used mask and per-stream max attribute end are precomputed in build_pipe_key.
+    if (k && s < MLN_MAX_VERTEX_STREAMS && !(k->stream_used_mask & (1u << s))) return (VkSpan){0};
     uint32_t stride = k ? k->stream_stride[s] : 0;
-    uint64_t maxoff = 0;
-    if (k) {
-        for (uint32_t i = 0; i < k->attrib_count && i < MLN_MAX_VERTEX_ATTRIBS; i++)
-            if (k->attrib_stream[i] == s && k->attrib_offset[i] > 0)
-                if ((uint64_t)k->attrib_offset[i] + 16 > maxoff) maxoff = (uint64_t)k->attrib_offset[i] + 16;
-    }
+    uint64_t maxoff = (k && s < MLN_MAX_VERTEX_STREAMS) ? (uint64_t)k->stream_maxoff[s] : 0;
     uint64_t sz;
     if (d->indexed) {
         sz = vb->size ? vb->size : (maxoff + (uint64_t)(stride ? stride : 16) * 1024);
@@ -5582,6 +6613,7 @@ static int draw_needs_preupload(const MlnLowerState *st, const MlnShaderPair *sp
 static void vk_draw_inner(void *u, const MlnLowerDraw *d, const MlnLowerState *st) {
     (void)u;
     g_hook_draw++;
+    if (g_scope_close_pending) vk_scope_close_flush();
     int pfo = pf_on();
     if (pfo) pf_draws++;
     uint64_t pfht = pfo ? pf_now() : 0;
@@ -6395,6 +7427,7 @@ static void cswb_drain(void) {
             LOG("[mln] cs store#%u (async) %u KB ranges=%d changed=%u words\n", g_cs_store, w->bytes >> 10, w->nr, changed);
     }
     g_cs_ns_drain += cs_now_ns() - ct0;
+    g_phc_epoch++;
 }
 
 // b191 (Phase C experiment): nvnSyncWait used to return instantly, so a guest that fences + waits after a compute
@@ -6700,6 +7733,7 @@ static VkDescriptorSet cs_desc_bind(const MlnVkCPipe *p, const MlnShaderCompute 
 
 static void vk_dispatch(void *u, uint64_t program, uint32_t gx, uint32_t gy, uint32_t gz, const MlnLowerState *st) {
     (void)u;
+    if (g_scope_close_pending) vk_scope_close_flush();
     g_hook_dispatch++;
     g_guest_bar_pending = 0;  // the dispatch's own full barrier below covers any deferred guest barrier
     g_bar_pending = 0;
@@ -7229,20 +8263,18 @@ static void fp_flush_check(void) {
 }
 
 // ================================================================ other hooks
-static void vk_end_render_inner(void *u, uint32_t scope_id) {
-    (void)u; (void)scope_id;
-    g_hook_end++;
-    passdbg_pass_end();  // (pass debugger: close the passdump pass; no-op unless armed)
-    if (!vk_on() || !have_device()) return;
-    ring_push(4, 0, 0, 0, 0);
-    VDBG("end_render active=%d\n", (int)vk_rendering_active());
+static void vk_scope_close_flush(void) {
+    extern void vk_pass_barrier_export(VkCommandBuffer cb);
+    g_scope_close_pending = 0;
+    g_scope_merge_flushes++;
     if (vk_rendering_active()) {
         VkCommandBuffer cb = vk_cmd();
         vk_end_rendering(cb);
         g_bar_pending = 0;
         g_rb_valid = 0;
         VDBG("end_render end_rendering ok\n");
-        vk_full_barrier(cb);  // GENERAL layout everywhere: publish colour/depth writes to sampling / copies
+        vk_pass_barrier_export(cb);  // b423: scoped via LARECOMP_VK_BARRIER=scoped, else full barrier as before
+        if (g_gpuprof_frame) vk_gp_note(cb, "mln close");
         g_bar_pending = 1;    // b285: a guest barrier right after this exact duplicate has no GPU work between
         g_guest_bar_pending = 0;  // b299: any deferred guest barrier is subsumed by this full pass barrier
         uint32_t wbn = g_wb_nscope;
@@ -7253,6 +8285,7 @@ static void vk_end_render_inner(void *u, uint32_t scope_id) {
         mln_wb_scope_reset();
     }
     g_rb_acnt = 0; g_fb_n = 0; g_fb_pass_n = 0;
+    g_rb_valid = 0;
     draw_state_reset();
     if (g_pd_id >= 0) mln_pass_img_dump();  // b94: armed-frame pass image -> passdump/f<frame>/p<id>.png
     if (g_db10n) db10_flush();             // b253: DUMPB10 queued 0x3d textures (pass is closed here, copy is legal)
@@ -7271,6 +8304,26 @@ static void vk_end_render_inner(void *u, uint32_t scope_id) {
         else if (g_ffs_nowait) renderer_submit();
         else renderer_flush();
     }
+}
+static void vk_end_render_inner(void *u, uint32_t scope_id) {
+    (void)u; (void)scope_id;
+    g_hook_end++;
+    int pd_armed0 = passdbg_armed();
+    passdbg_pass_end();  // (pass debugger: close the passdump pass; no-op unless armed)
+    if (!vk_on() || !have_device()) return;
+    ring_push(4, 0, 0, 0, 0);
+    VDBG("end_render active=%d\n", (int)vk_rendering_active());
+    if (g_scope_close_pending) { vk_scope_close_flush(); return; }
+    if (vk_rendering_active() && scope_merge_enabled() && g_rb_valid && !wb_scope_has_eligible() && !pd_armed0 &&
+        !(g_ffs_on && g_ffs_hit) && g_fp_mode == 0 && !vk_tex_any_pending()) {
+        // b416: keep the pass open; front-end of the next scope either adopts this pass (same attachments) or flushes.
+        g_scope_close_pending = 1;
+        g_scope_merge_tries++;
+        g_fb_n = 0; g_fb_pass_n = 0;
+        draw_state_reset();
+        return;
+    }
+    vk_scope_close_flush();
 }
 static void vk_end_render(void *u, uint32_t scope_id) {
     int pfo = pf_on();
@@ -7321,6 +8374,7 @@ static void vk_barrier(void *u, const MlnOpBarrier *b) {
     (void)u; (void)b;
     g_hook_barrier++;
     if (!vk_on() || !have_device()) return;
+    if (g_scope_close_pending) vk_scope_close_flush();
     // b299: inside a render pass, the pass-end full barrier (vk_end_render) covers ordering; a full barrier here
     // splits the classic render pass / costs ~85us on Maleoon.  Legacy ignores CMD_BARRIER too; color-feedback
     // dependencies inside a pass are handled by vk_feedback_prepare snapshots.
@@ -7351,6 +8405,13 @@ static const MlnLowerHooks g_hooks = {
 // Lower a finalized MLN command buffer through the Vulkan hooks.
 uint32_t mlnVkLower(MlnCmdBuffer *cb) {
     int pfo = pf_on();
+    uint64_t ctt0 = ct_on() ? pf_now() : 0;
+    {
+        static long gp_at = -2;
+        if (gp_at == -2) { const char *e = getenv("LARECOMP_MLN_GPUPROF_AT"); gp_at = (e && *e) ? atol(e) : -1; }
+        if (gp_at >= 0 && (long)g_frames >= gp_at && g_prev_frame_scopes >= 80) g_gpuprof_frame = true;  // b427: first steady gameplay frame >= target (load frames have ~30 scopes)
+    }
+    if (g_scope_close_pending) vk_scope_close_flush();
     if (pfo) pf_note_gap(0);
     g_mln_low_prof = pfo;
     uint64_t pfl0 = pfo ? pf_now() : 0, pft;
@@ -7364,8 +8425,13 @@ uint32_t mlnVkLower(MlnCmdBuffer *cb) {
     VDBG("lower enter cb=%p\n", (void *)cb);
     if (!cb) return 0;
     {   // b59 guard: only walk buffers we created (a corrupt handle crashed apply_op on op->hdr.code)
+        // b371: QueueSubmit now lowers with the shim lock released; take it briefly for the frozen-LRU lookup.
         extern bool mlnShimCmdRegistered(const MlnCmdBuffer *);
-        if (!mlnShimCmdRegistered(cb)) { LOG("[mln] lower: cb %p is not one of ours, skipped\n", (void *)cb); return 0; }
+        extern void mlnShimCmdLock(void), mlnShimCmdUnlock(void);
+        mlnShimCmdLock();
+        int known = mlnShimCmdRegistered(cb);
+        mlnShimCmdUnlock();
+        if (!known) { LOG("[mln] lower: cb %p is not one of ours, skipped\n", (void *)cb); return 0; }
     }
     if (cb->op_count > cb->op_cap || (cb->op_count && !cb->ops)) {
         LOG("[mln] lower: bad cb %p ops=%p n=%u cap=%u\n", (void *)cb, (void *)cb->ops, cb->op_count, cb->op_cap);
@@ -7389,6 +8455,7 @@ uint32_t mlnVkLower(MlnCmdBuffer *cb) {
     la_submit_end();
     if (pfo) { pf_lower_ns += pf_now() - pfl0; pf_last_hook_end = pf_now(); }
     VDBG("lower done r=%u\n", r);
+    if (ctt0) ct_lower_ns += pf_now() - ctt0;
     return r;
 }
 
@@ -7397,6 +8464,8 @@ static uint32_t g_presents, g_presfail;  // g_frames is declared above (shared w
 void mlnVkSubmitFrame(void) {
     if (!vk_on() || !have_device()) return;
     int pfo = pf_on();
+    uint64_t ctt0 = ct_on() ? pf_now() : 0;
+    if (g_scope_close_pending) vk_scope_close_flush();
     if (pfo) pf_note_gap(1);
     uint64_t pft = pfo ? pf_now() : 0;
     g_bar_pending = 0;
@@ -7415,10 +8484,14 @@ void mlnVkSubmitFrame(void) {
     } else {
         mln_wb_scope_reset();
     }
+    plan_flush_cached();
     g_frames++;
+    g_prev_frame_scopes = g_frame_scopes;
+    g_frame_scopes = 0;
     g_fp_cur = -1;  // b271 experiment: next frame restarts the pass ordinal
     VDBG("submit_frame ok frames=%u\n", g_frames);
     if (pfo) { pf_submitframe_ns += pf_now() - pft; pf_last_hook_end = pf_now(); }
+    if (ctt0) ct_sub_ns += pf_now() - ctt0;
 }
 // b272: LARECOMP_MLN_PRESDUMP=<every N>[:<max>]: dry-frame contents of the 1600x900 scene targets at present start.
 static void presdump_at_present(void) {
@@ -7467,6 +8540,8 @@ static void presdump_at_present(void) {
 void mlnVkPresent(uint64_t guest_tex_handle) {
     if (!vk_on() || !have_device() || !guest_tex_handle) return;
     int pfo = pf_on();
+    uint64_t ctt0 = ct_on() ? pf_now() : 0;
+    if (g_scope_close_pending) vk_scope_close_flush();
     if (pfo) pf_note_gap(2);
     uint64_t pfw0 = pfo ? pf_now() : 0;
     g_fp_cur = -1;  // b271 experiment: next frame restarts the pass ordinal
@@ -7542,6 +8617,9 @@ void mlnVkPresent(uint64_t guest_tex_handle) {
     if ((g_presents & 15) == 1)
         LOG("[mln] passdbg skipdraws=%u attdraws=%u\n", g_pd_skipdraws, g_pd_attdraws);  // b218: skipfs/attctl fire counter
     if ((g_presents & 15) == 1)
+        LOG("[mln] scopemerge merged=%u tries=%u flushes=%u on=%d\n", g_scope_merges, g_scope_merge_tries,
+            g_scope_merge_flushes, scope_merge_enabled());
+    if ((g_presents & 15) == 1)
         LOG("[mln] rtfb calls=%llu copies=%llu hits=%llu reuse=%d passcache=%u breaks=%u dc_hits=%u dc_miss=%u dp_hits=%u dp_alloc=%u smp=%u drain_wait=%llu drain_skip=%llu plan{hit=%u miss=%u upd=%u skip=%u ds=%u fail=%u afail=%u admitfail=%u wait=%u bytes=%.1fMB n=%u reset=%u}\n",
             (unsigned long long)g_rtfb_calls, (unsigned long long)g_rtfb_copies, (unsigned long long)g_rtfb_hits,
             g_rtfb_reuse, g_fb_pass_n, g_rb_breaks, g_dc_hits, g_dc_miss, g_dp_hits, g_dp_allocs, g_nsmp,
@@ -7605,30 +8683,48 @@ void mlnVkPresent(uint64_t guest_tex_handle) {
                 (double)g_dp_skip / n, (double)g_dp_upd / n, (double)g_dp_alloc / n, (double)g_dp_unavail / n);
             LOG("[mln] perfsk pipe=%.0f state=%.0f vb=%.0f ib=%.0f desc=%.0f bias=%.0f\n",
                 g_dsc_skips[0] / n, g_dsc_skips[1] / n, g_dsc_skips[2] / n, g_dsc_skips[3] / n, g_dsc_skips[4] / n, g_dsc_skips[5] / n);
-            LOG("[mln] perf2 plan{key=%.1f build=%.1f data=%.1f bindloop=%.1f wait=%.1f} olddesc=%.1f presT=%.1f gap=%.1f\n",
+            LOG("[mln] perf2 plan{key=%.1f build=%.1f data=%.1f bindloop=%.1f wait=%.1f} olddesc=%.1f presT=%.1f gap=%.1f spc=%u/%u\n",
                 pf_plan_key_ns / n / u, pf_plan_build_ns / n / u, pf_plan_data_ns / n / u, pf_plan_bindloop_ns / n / u,
-                pf_plan_wait_ns / n / u, pf_desc_old_ns / n / u, pf_present_total_ns / n / u, (pf_wall_acc_ns - pf_present_total_ns) / n / u);
+                pf_plan_wait_ns / n / u, pf_desc_old_ns / n / u, pf_present_total_ns / n / u, (pf_wall_acc_ns - pf_present_total_ns) / n / u,
+                g_spc_hits, g_spc_misses);
+            LOG("[mln] perf2b pkey memo hit=%u miss=%u bad=%u head_skip=%.2fMB head_copy=%.2fMB shim=%.1fms shimcalls=%.0f wall=%.1fms phc=%u/%u uf(h=%u c=%u f=%u used=%u/%u/%u)\n", g_pk_hits, g_pk_misses,
+                g_pk_bad, g_head_skip_bytes / 1048576.0, g_head_copy_bytes / 1048576.0, g_shim_ns / n / u,
+                (double)g_shim_calls / n, pf_wall_acc_ns / n / u, g_phc_hit, g_phc_miss,
+                g_uf_hits, g_uf_copies, g_uf_fail, g_uf_used[0], g_uf_used[1], g_uf_used[2]);
+            g_phc_hit = g_phc_miss = 0; g_uf_hits = g_uf_copies = g_uf_fail = 0;
+            g_pk_hits = g_pk_misses = g_pk_bad = 0; g_head_skip_bytes = g_head_copy_bytes = 0;
+            g_shim_ns = 0; g_shim_calls = 0;
             LOG("[mln] perf3 low{walk=%.1f emit=%.1f pkey=%.1f pintern=%.1f applyrest=%.1f emitrest=%.1f}\n",
                 g_low_walk_ns / n / u, g_low_emit_ns / n / u, g_low_pipekey_ns / n / u, g_low_pipeintern_ns / n / u,
                 (g_low_walk_ns > g_low_emit_ns ? (g_low_walk_ns - g_low_emit_ns) : 0) / n / u,
                 (g_low_emit_ns > pf_draw_ns ? (g_low_emit_ns - pf_draw_ns) : 0) / n / u);
-            LOG("[mln] perf4 gaps low=%.1f submit=%.1f present=%.1f plan dataMB=%.2f skipMB=%.2f bypass{push=%.0f fb=%.0f gmap=%.0f gfast=%.0f desc=%.0f occ=%.0f build=%.0f}\n",
+            LOG("[mln] perf4 gaps low=%.1f submit=%.1f present=%.1f plan dataMB=%.2f skipMB=%.2f uniqtot=%.0f/%.2fMB uniq=%.0f/%.2fMB bypass{push=%.0f fb=%.0f gmap=%.0f gfast=%.0f desc=%.0f occ=%.0f build=%.0f}\n",
                 pf_gap_ns[0] / n / u, pf_gap_ns[1] / n / u, pf_gap_ns[2] / n / u,
                 (double)g_plan_copy_bytes / n / 1048576.0, (double)g_plan_skip_bytes / n / 1048576.0,
+                (double)g_ud_n_total / n, (double)g_ud_bytes_total / n / 1048576.0,
+                (double)g_ud_n_uniq / n, (double)g_ud_bytes_uniq / n / 1048576.0,
                 (double)g_plan_bypass_push / n, (double)g_plan_bypass_fb / n, (double)g_plan_bypass_gmap / n,
                 (double)g_plan_bypass_gfast / n, (double)g_plan_bypass_desc / n, (double)g_plan_bypass_occ / n,
                 (double)g_plan_bypass_build / n);
+            g_ud_n_total = g_ud_n_uniq = 0; g_ud_bytes_total = g_ud_bytes_uniq = 0;
             g_plan_copy_bytes = 0;
             g_plan_skip_bytes = 0;
             g_plan_bypass_push = g_plan_bypass_fb = g_plan_bypass_gmap = g_plan_bypass_gfast = 0;
             g_plan_bypass_desc = g_plan_bypass_occ = g_plan_bypass_build = 0;
-            LOG("[mln] perf5 kindMB const=%.2f uboslot=%.2f(n=%.0f avg=%.0f zsz=%.2f) ssbo=%.2f drv=%.2f\n",
+            LOG("[mln] pfd fail{data=%u alloc=%u bad=%u pool=%u doff=%u} upool{req=%.0f hit=%.0f copy=%.0f copyMB=%.2f used=%u/%u ovf=%u slots=%u}\n",
+                g_pf_data, g_pf_alloc, g_pf_bad, g_pf_pool, g_pf_doff,
+                (double)g_upool_req / n, (double)g_upool_hits / n, (double)g_upool_copies / n,
+                (double)g_upool_bytes / n / 1048576.0, g_upool_used, g_upool_cap, g_upool_overflow, g_upool_slots);
+            g_upool_req = g_upool_hits = g_upool_bytes = g_upool_overflow = 0;
+            g_upool_copies = g_upool_slots = 0;
+        LOG("[mln] perf5 kindMB const=%.2f uboslot=%.2f(n=%.0f avg=%.0f zsz=%.2f) ssbo=%.2f drv=%.2f sameplanskip=%.0f\n",
                 (double)g_plan_kind_bytes[0] / n / 1048576.0, (double)g_plan_kind_bytes[2] / n / 1048576.0,
                 (double)g_plan_kind_bytes[4] / n,
                 (double)g_plan_kind_bytes[2] / (g_plan_kind_bytes[4] ? g_plan_kind_bytes[4] : 1),
                 (double)g_plan_kind_bytes[5] / n / 1048576.0, (double)g_plan_kind_bytes[1] / n / 1048576.0,
-                (double)g_plan_kind_bytes[3] / n / 1048576.0);
+                (double)g_plan_kind_bytes[3] / n / 1048576.0, (double)g_plan_same_skips / n);
             for (int z = 0; z < 6; z++) g_plan_kind_bytes[z] = 0;
+            g_plan_same_skips = 0;
             LOG("[mln] perf6 ubhist MB<=256=%.2f <=512=%.2f <=1k=%.2f <=2k=%.2f >2k=%.2f n>2k=%.0f same=%.0f\n",
                 g_ub_hist_b[0] / n / 1048576.0, g_ub_hist_b[1] / n / 1048576.0, g_ub_hist_b[2] / n / 1048576.0,
                 g_ub_hist_b[3] / n / 1048576.0, g_ub_hist_b[4] / n / 1048576.0, (double)g_ub_hist_n[4] / n,
@@ -7645,12 +8741,38 @@ void mlnVkPresent(uint64_t guest_tex_handle) {
                     g_big_grp_b[bs][bb] / n / 1048576.0, (double)g_big_grp_n[bs][bb] / n);
                 g_big_grp_b[bs][bb] = 0; g_big_grp_n[bs][bb] = 0;
             }
-            if (g_tail_skip_bytes || g_tail_copy_bytes)
-                LOG("[mln] perf8 tail skipMB=%.2f copyMB=%.2f frz add=%.0f res=%.0f cloneOps=%.0f cloneMB=%.2f cloneSets=%.0f\n", g_tail_skip_bytes / n / 1048576.0,
-                    g_tail_copy_bytes / n / 1048576.0, (double)g_frozen_adds / n, (double)g_frozen_resolves / n,
-                    (double)g_freeze_ops / n, (double)g_freeze_bytes / n / 1048576.0, (double)g_freeze_calls / n);
-            g_tail_skip_bytes = g_tail_copy_bytes = 0; g_frozen_adds = g_frozen_resolves = 0;
+            for (int pass = 0; pass < 30; pass++) {
+                int bs = -1, bb = -1; uint64_t bv = 0;
+                for (int s = 0; s < 2; s++) for (int b = 3; b < 18; b++)
+                    if (g_ub_bind_b[s][b] > bv) { bv = g_ub_bind_b[s][b]; bs = s; bb = b; }
+                if (bs < 0) break;
+                LOG("[mln] perf9#%d stg=%d b=%d MB=%.2f copyMB=%.2f n=%.0f\n", pass, bs, bb,
+                    g_ub_bind_b[bs][bb] / n / 1048576.0, g_ub_bind_c[bs][bb] / n / 1048576.0,
+                    (double)g_ub_bind_n[bs][bb] / n);
+                g_ub_bind_b[bs][bb] = g_ub_bind_c[bs][bb] = 0; g_ub_bind_n[bs][bb] = 0;
+            }
+            if (g_tail_skip_bytes || g_tail_copy_bytes || g_sm_skip_bytes)
+                LOG("[mln] perf8 tail skipMB=%.2f copyMB=%.2f smskipMB=%.2f frz add=%.0f res=%.0f cloneOps=%.0f cloneMB=%.2f cloneSets=%.0f spcpc=%u/%u/%u/%u\n", g_tail_skip_bytes / n / 1048576.0,
+                    g_tail_copy_bytes / n / 1048576.0, g_sm_skip_bytes / n / 1048576.0, (double)g_frozen_adds / n, (double)g_frozen_resolves / n,
+                    (double)g_freeze_ops / n, (double)g_freeze_bytes / n / 1048576.0, (double)g_freeze_calls / n,
+                    g_psc_hits, g_psc_new, g_psc_dyn_hits, g_psc_fallback);
+            g_tail_skip_bytes = g_tail_copy_bytes = g_sm_skip_bytes = 0;
+            g_spc_hits = g_spc_misses = 0;
+            g_psc_hits = g_psc_new = g_psc_dyn_hits = g_psc_fallback = 0;
+            g_frozen_adds = g_frozen_resolves = 0;
             g_freeze_ops = g_freeze_bytes = g_freeze_calls = 0;
+            {   // b356: op histogram (PERF only), top 12 opcodes per frame
+                uint32_t cp[64];
+                memcpy(cp, g_low_op_hist, sizeof cp);
+                memset(g_low_op_hist, 0, sizeof cp);
+                for (int pass = 0; pass < 12; pass++) {
+                    int bi = 0; uint32_t bv = 0;
+                    for (int c = 1; c < MLN_OP_COUNT && c < 64; c++) if (cp[c] > bv) { bv = cp[c]; bi = c; }
+                    if (!bv) break;
+                    LOG("[mln] opmix#%d %s=%.0f\n", pass, mlnOpName((uint32_t)bi), (double)bv / n);
+                    cp[bi] = 0;
+                }
+            }
             for (int s = 0; s < 2; s++) for (int b = 0; b < 64; b++) g_big_grp_b[s][b] = 0, g_big_grp_n[s][b] = 0;
             g_big_max = 0;
             memcpy(pf_rp_last, vk_rp_prof, sizeof pf_rp_last);
@@ -7674,6 +8796,29 @@ void mlnVkPresent(uint64_t guest_tex_handle) {
             g_dp_skip = g_dp_upd = g_dp_alloc = g_dp_unavail = 0;
             pf_dyn_ntex = pf_dyn_q = pf_dyn_h = pf_dyn_calls = 0;
             pf_spanbytes = 0;
+        }
+    }
+    if (g_gpuprof_frame) {
+        g_gpuprof_frame = false;
+        extern void vk_gpuprof_report(void);
+        vk_gpuprof_report();
+    }
+    if (ctt0) {
+        uint64_t now = pf_now();
+        ct_pres_ns += now - ctt0;
+        if (ct_frame_last) ct_frame_acc_ns += now - ct_frame_last;
+        ct_frame_last = now;
+        ct_n++;
+        if (ct_n >= 16) {
+            static uint32_t ct_print_n;
+            double n = (double)ct_n, u = 1e6;
+            double frame_ms = ct_frame_acc_ns / n / u;
+            LOG("[mln] cputime#%u n=%u frame=%.2fms(%.2ffps) lower=%.2f submit=%.2f present=%.2f other=%.2f\n",
+                ++ct_print_n, ct_n, frame_ms, frame_ms > 0 ? 1000.0 / frame_ms : 0.0,
+                ct_lower_ns / n / u, ct_sub_ns / n / u, ct_pres_ns / n / u,
+                (double)ct_frame_acc_ns / n / u - (ct_lower_ns + ct_sub_ns + ct_pres_ns) / n / u);
+            ct_lower_ns = ct_sub_ns = ct_pres_ns = 0;
+            ct_frame_acc_ns = 0; ct_n = 0;
         }
     }
 }
