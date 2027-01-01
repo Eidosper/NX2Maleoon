@@ -1,4 +1,4 @@
-// NX2Maleoon shell: the whole UI is this one page — the backend switch [NVN]/[MLN], 开始游戏, and one status line.
+// NX2Maleoon shell: the whole UI is this one page — the backend switch [NVN]/[Vulkan]/[Mln], 开始游戏, and one status line.
 // 开始游戏 writes the embedded templates (runtime settings with driver_env = chosen backend, launcher preferences,
 // settings.json) into filesDir and then shows the SDL3 XComponent (libraryname 'SDL3'): SDL's OHOS startup dlopen()s
 // libmain.so (the botwrecomp runtime) when the surface is created. Settings pages, saves, cheats and the on-screen pad
@@ -7,7 +7,7 @@
 // CLI channel (no screenshots / no simulated taps needed, see doc\NX2Maleoon前端重构说明.md §2):
 //   - commands arrive as an ability Want parameter (aa start --ps nx2m <base64(json)>): EntryAbility decodes it into
 //     AppStorage 'nx2m.cmd', this page runs it on change (and on load for a cold start). One JSON command each:
-//       {"seq": <ms>, "cmd": "start", "backend": "nvn|mln", "env": "<extra driver_env tokens>"}
+//       {"seq": <ms>, "cmd": "start", "backend": "nvn|vulkan|mln", "env": "<extra driver_env tokens>"}
 //       {"seq": <ms>, "cmd": "input", "keys": "A,WAIT:20,UP+A:6"}   (scripted buttons, relative to now)
 //       {"seq": <ms>, "cmd": "stop"}
 //       {"seq": <ms>, "cmd": "save_snap|save_restore|save_del", "name": "<point>"}   save points (before start only);
@@ -106,29 +106,51 @@ function jsonWithDriverEnv(text: string, env: string): string {
 }
 
 // driver_env for the chosen backend: keep every other token (test ids, tuning flags), replace LARECOMP_BACKEND, and
-// make sure MLN's Vulkan emission switch is on for mln (mln_abi_available() needs LARECOMP_MLN_VK) and gone for nvn.
+// make sure MLN's Vulkan emission switch is on for the MLN-based lowerings (mln_abi_available() needs LARECOMP_MLN_VK)
+// and gone for nvn.
+//   nvn    : NVN backend (LARECOMP_BACKEND=nvn)
+//   vulkan : MLN lowering emitting Vulkan (LARECOMP_BACKEND=mln, LARECOMP_MLN_VK=1)
+//   mln    : MLN direct-Maleoon lowering (LARECOMP_MLN_IMPL=direct)
 function envFor(env: string, backend: string): string {
   const out: string[] = [];
   const parts = env.split(' ');
   for (let i = 0; i < parts.length; i++) {
     const t = parts[i].trim();
     if (t.length === 0) continue;
-    if (t.startsWith('LARECOMP_BACKEND=') || t.startsWith('LARECOMP_MLN_VK=')) continue;
+    if (t.startsWith('LARECOMP_BACKEND=') || t.startsWith('LARECOMP_MLN_VK=') ||
+      t.startsWith('LARECOMP_MLN_IMPL=')) continue;
     out.push(t);
   }
-  out.unshift('LARECOMP_BACKEND=' + backend);
-  if (backend === 'mln') out.push('LARECOMP_MLN_VK=1');
+  if (backend === 'nvn') {
+    out.unshift('LARECOMP_BACKEND=nvn');
+  } else if (backend === 'mln') {
+    out.unshift('LARECOMP_BACKEND=mln', 'LARECOMP_MLN_VK=1', 'LARECOMP_MLN_IMPL=direct');
+  } else {
+    out.unshift('LARECOMP_BACKEND=mln', 'LARECOMP_MLN_VK=1');
+  }
   return out.join(' ');
 }
 
+// driver_env -> backend key ('nvn' | 'vulkan' | 'mln')
 function backendOf(env: string): string {
   const parts = env.toLowerCase().split(' ');
+  let mln = false;
+  let direct = false;
   for (let i = 0; i < parts.length; i++) {
     const t = parts[i].trim();
     if (t === 'larecomp_backend=mln' || t === 'larecomp_backend=1' || t === 'larecomp_backend=on' ||
-      t === 'larecomp_backend=true') return 'mln';
+      t === 'larecomp_backend=true') mln = true;
+    if (t === 'larecomp_mln_impl=direct' || t === 'larecomp_mln_impl=maleoon' || t === 'larecomp_mln_impl=mln' ||
+      t === 'larecomp_mln_impl=1') direct = true;
   }
-  return 'nvn';
+  if (!mln) return 'nvn';
+  return direct ? 'mln' : 'vulkan';
+}
+
+function backendLabel(b: string): string {
+  if (b === 'vulkan') return 'Vulkan';
+  if (b === 'mln') return 'Mln';
+  return 'NVN';
 }
 
 @Entry
@@ -278,12 +300,17 @@ struct Index {
       const cmd = c.cmd ? c.cmd : '';
       hilog.info(DOMAIN, TAG, 'cmd %{public}s seq=%{public}d', cmd, c.seq);
       if (cmd === 'start') {
-        if (c.backend === 'nvn' || c.backend === 'mln') this.backend = c.backend;
+        if (c.backend === 'nvn' || c.backend === 'vulkan' || c.backend === 'mln') this.backend = c.backend;
+        if (c.backend === 'mln-vk' || c.backend === 'mln_direct') this.backend = c.backend === 'mln-vk' ? 'vulkan' : 'mln';
         if (!this.started) this.startGame(c.env ? c.env : '');
       } else if (cmd === 'input') {
         if (this.started) this.scheduleInput(c.keys ? c.keys : '');
       } else if (cmd === 'stop') {
         this.context().terminateSelf();
+      } else if (cmd === 'capture') {
+        // host-triggered native capture: mln_direct_shadow polls filesDir/direct_capture.req every frame
+        this.writeText(this.filesDir + '/direct_capture.req', '1');
+        this.notice = 'capture:ok';
       } else if (cmd === 'save_snap' || cmd === 'save_restore' || cmd === 'save_del') {
         this.saveOp(cmd, c.name ? c.name : '');
       }
@@ -456,10 +483,10 @@ struct Index {
     let tail = this.logTail;
     if (tail.length > 140) tail = tail.substring(0, 140) + '…';
     if (tail.length === 0) tail = '无';
-    if (!this.started) return '后端 ' + this.backend.toUpperCase() + ' · 未启动 · 日志尾: ' + tail;
+    if (!this.started) return '后端 ' + backendLabel(this.backend) + ' · 未启动 · 日志尾: ' + tail;
     let state = '未加载';
     if (this.loaded) state = this.frames > 0 ? ('运行中 ' + this.frames + ' 帧') : (this.stage.length > 0 ? this.stage : '启动中');
-    return '后端 ' + this.backend.toUpperCase() + ' · ' + state + ' ' + this.elapsed.toFixed(1) + 's · 日志尾: ' + tail;
+    return '后端 ' + backendLabel(this.backend) + ' · ' + state + ' ' + this.elapsed.toFixed(1) + 's · 日志尾: ' + tail;
   }
 
   aboutToAppear(): void {
@@ -482,7 +509,9 @@ struct Index {
       .fontWeight(this.backend === value ? FontWeight.Bolder : FontWeight.Normal)
       .height(52)
       .width(150)
-      .backgroundColor(this.backend === value ? (value === 'mln' ? '#2E8B57' : '#3A7BD5') : '#22262C')
+      .backgroundColor(this.backend === value
+        ? (value === 'mln' ? '#2E8B57' : (value === 'vulkan' ? '#7A5BD5' : '#3A7BD5'))
+        : '#22262C')
       .fontColor(this.backend === value ? '#FFFFFF' : '#9AA4B2')
       .borderRadius(10)
       .border({ width: 1, color: this.backend === value ? '#88FFFFFF' : '#33FFFFFF' })
@@ -511,7 +540,8 @@ struct Index {
             .margin({ top: 6 })
           Row({ space: 16 }) {
             this.BackendButton('nvn', 'NVN')
-            this.BackendButton('mln', 'MLN')
+            this.BackendButton('vulkan', 'Vulkan')
+            this.BackendButton('mln', 'Mln')
           }
           .margin({ top: 36 })
           Button('开始游戏')

@@ -304,9 +304,11 @@ static VkFramebuffer get_fb(VkRenderPass rp, const VkImageView *v, uint32_t nv, 
     return fb;
 }
 
+extern void mlnCmdCacheInvalidateAll(const char *why);
 // A view is gone (textures.c vk_collect_dead: the GPU is past its last use, and so past every framebuffer holding it)
 void vk_rp_forget_view(VkImageView v) {
     if (g_vk.dyn_render || !v) return;
+    mlnCmdCacheInvalidateAll("view forgotten");
     pthread_mutex_lock(&lock);
     uint32_t s = vset_slot(v);
     if (vset_full || (s != ~0u && vset[s].v == v && vset[s].n)) {
@@ -333,6 +335,7 @@ void vk_rp_forget_view(VkImageView v) {
 // The framebuffers dropped with a full table, destroyed once the GPU is past them (textures.c vk_collect_dead)
 void vk_rp_collect(uint64_t done) {
     if (g_vk.dyn_render || !atomic_load_explicit(&nlate, memory_order_acquire)) return;
+    mlnCmdCacheInvalidateAll("late framebuffer destroyed");
     pthread_mutex_lock(&lock);
     int n = atomic_load_explicit(&nlate, memory_order_relaxed);
     int k = 0;

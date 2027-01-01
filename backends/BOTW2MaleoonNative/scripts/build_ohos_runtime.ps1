@@ -70,6 +70,7 @@ $c += Get-ChildItem "$stage\third_party\lzma" -Filter *.c
 $c += Get-Item "$stage\android\common\guest_window.c"
 $cxx = @()
 $cxx += Get-ChildItem "$stage\runtime\nvn\vulkan" -Filter *.cpp
+$cxx += Get-ChildItem "$stage\runtime\nvn\mln" -Filter *.cpp
 $cxx += Get-ChildItem "$stage\runtime\ui" -Filter *.mm
 $cxx += Get-ChildItem "$stage\runtime\ui" -Filter *.cpp
 $cxx += Get-ChildItem "$stage\third_party\imgui" -Filter *.cpp
@@ -79,6 +80,8 @@ $incdirs = @("-I$compat", "-I$stage\runtime", "-I$stage\runtime\nvn", "-I$stage\
     "-I$sdl\include", "-I$deps\include", "-I$deps\volk", "-I$stage\third_party\imgui",
     "-I$stage\third_party\imgui\backends", "-I$stage\third_party\smaa\Textures", "-I$gen", "-I$gen\inc", "-I$gen\benchmark",
     "-I$stage\runtime\nvn\vulkan", "-I$stage\runtime\nvn\mln", "-I$stage\third_party\smaa", "-I$stage\third_party\lzma",
+    "-I$repo\马良架构参考项目\MaleoonVK\third_party\maleoon", "-I$repo\马良架构参考项目\MaleoonVK\Common",
+    "-I$repo\马良架构参考项目\MaleoonVK\probes\common",
     "-I$vpx\include")
 $defs = @('-DVK_NO_PROTOTYPES', '-DIMGUI_IMPL_VULKAN_USE_VOLK', '-DVMA_STATIC_VULKAN_FUNCTIONS=0', '-DVMA_DYNAMIC_VULKAN_FUNCTIONS=1',
     '-DLARECOMP_NO_FFMPEG', "-DGAMELIB_ID=`"$gamelibId`"")

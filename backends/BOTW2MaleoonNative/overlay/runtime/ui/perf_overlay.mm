@@ -49,6 +49,7 @@ bool vk_present_generated(void);        // vulkan/device.c: a generated frame's 
 unsigned vk_background_count(void);     // vulkan/device.c: the times the app went to the background
 unsigned rt_reboot_count(void);         // main.c: the game's restarts and returns to the start screen
 void ohos_output_scale_last(int *out_w, int *out_h, int *scene_w, int *scene_h);  // nvn/output_scale.c: current sizes
+const char *mln_lowering_name(void);  // nvn/mln/mln_backend.c: NVN / Vulkan / Mln perf overlay tag
 }
 #include "low1.h"
 
@@ -400,7 +401,7 @@ void perf_overlay_draw(ImVec2 display, float scale, bool menu_open) {
     bool vrs_on = vk_vrs_mode() != 0;
     uint32_t rt_col = 0xFF8DFF9C;
     char res_line[128];
-    int rn = snprintf(res_line, sizeof res_line, "%s", res);
+    int rn = snprintf(res_line, sizeof res_line, "%s %s", mln_lowering_name(), res);
     if (rt_on && rn > 0 && rn < (int)sizeof res_line) rn += snprintf(res_line + rn, sizeof res_line - rn, " | RayTrace");
     if (vrs_on && rn > 0 && rn < (int)sizeof res_line) rn += snprintf(res_line + rn, sizeof res_line - rn, " | VRS");
     font = g_overlay_font ? g_overlay_font : ImGui::GetFont();
@@ -412,7 +413,7 @@ void perf_overlay_draw(ImVec2 display, float scale, bool menu_open) {
     const uint32_t ccol[8] = {fcol, 0xFFFFFFFF, 0xFFFFCE78, 0xFFE3EAF5, 0xFFFFD477, 0xFFFFD477, 0xFF8FE3F2, rt_col};
     const int cbit[8] = {OVERLAY_FPS, OVERLAY_FPS, OVERLAY_LOW1, OVERLAY_MEMORY, OVERLAY_BATTERY, OVERLAY_BATTERY, -1, -1};
     const char *widest[8] = {gen ? "88.8 > 88.8 FPS" : "88.8 FPS", "888.8 ms", "1% LOW 88.8", "RAM 8888 MB", "SoC 88.8\xc2\xb0",
-                             "BAT 88.8\xc2\xb0", "8888x8888>8888x8888 | RayTrace | VRS", ""};
+                             "BAT 88.8\xc2\xb0", "Vulkan 8888x8888>8888x8888 | RayTrace | VRS", ""};
     char low1s[24];
     snprintf(low1s, sizeof low1s, "1%% LOW %s", number(a, low1v));
     snprintf(cs[0], sizeof cs[0], "%s", f);

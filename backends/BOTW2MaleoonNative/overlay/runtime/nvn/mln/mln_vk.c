@@ -15,6 +15,7 @@
 #include "mln_vk.h"
 #include "mln_lower.h"
 #include "mln_shader.h"
+#include "mln_direct_shadow.h"
 #include "../vulkan/passdbg.h"  // (pass debugger: passdump / skipfs / attctl; passdbg.c)
 #include "../vulkan/nvn_probe.h"  // (LARECOMP_PROBE=1: game-visible event probe, shared with the NVN path)
 #include "../vulkan/vk.h"
@@ -76,6 +77,7 @@ static inline int ct_on(void) {
     return g_ct_on;
 }
 static uint64_t ct_lower_ns, ct_sub_ns, ct_pres_ns, ct_frame_last, ct_frame_acc_ns;
+static uint64_t ct_p_pre_ns, ct_p_dp_ns, ct_p_rgba_ns, ct_p_post_ns;  // b645: present sub-stage split (CPUTIME only)
 static uint32_t ct_n;
 static inline uint64_t pf_now(void);
 static inline uint64_t pf_now(void) {
@@ -95,6 +97,8 @@ static uint64_t pf_draw_ns, pf_preup_ns, pf_pair_ns, pf_pipe_ns, pf_gmem_ns, pf_
 static uint64_t pf_head_ns, pf_mid_ns, pf_mid2_ns, pf_dump_ns;
 static uint64_t pf_bind_ns, pf_state_ns;
 static uint64_t pf_plan_key_ns, pf_plan_build_ns, pf_plan_data_ns, pf_plan_bindloop_ns, pf_present_total_ns, pf_plan_wait_ns;
+static uint64_t pf_data_kind_ns[10], pf_data_kind_n[10], pf_sm_hash_ns, pf_sm_copy_ns, pf_sm_copy_bytes, pf_sm_copy_n;
+static uint64_t pf_const_hash_ns, pf_const_copy_ns, pf_const_copy_bytes, pf_big_ns, pf_ssbo_ns, pf_drv_ns;
 static uint64_t pf_desc_old_ns;
 extern int g_mln_low_prof;
 extern uint64_t g_low_walk_ns, g_low_emit_ns, g_low_pipekey_ns, g_low_pipeintern_ns;
@@ -156,6 +160,26 @@ typedef struct MlnDrawStateCache {
 static MlnDrawStateCache g_dsc;
 static uint32_t g_dsc_skips[8];  // pipe, state, vb, ib, desc, bias, 0, 0
 static inline void draw_state_reset(void) { memset(&g_dsc, 0, sizeof g_dsc); g_dsc.valid = 1; }
+
+// b465: MLN frame command-cache (LARECOMP_MLN_CMDCACHE=1).  The frozen submit list is lowered once into a persistent
+// VkCommandBuffer per (frame-signature, plan-variant); later frames refresh the dynamic plan/VB/IB data from the
+// recorded recipes and resubmit that CB, skipping the ~3860-draw lowering walk.  Compute dispatches are recorded as
+// recipes and re-dispatched live into the submission's live main CB (after the cached graphics CB, before present).
+static int g_mln_cc_capture;   // 1 while lowering a frame into a cache entry's CB
+static int g_mln_cc_skip_dyn;  // 1 during capture/replay: mlnVkLower skips vk_tex_refresh_dyn (done separately)
+static int g_mln_cc_fail;      // capture unsupported path seen
+static int g_cc_why;
+#define CC_FAIL(r) do { g_mln_cc_fail = 1; if (!g_cc_why) g_cc_why = (r); } while (0)
+static void *g_mln_cc_cur;     // current CmdCacheEntry being captured (opaque here)
+static VkSpan mln_cc_transient_alloc(uint64_t size, uint64_t align, const void *copy_src, int is_copy);
+static void mln_cc_event_plan(void *pl);
+static void mln_cc_event_update(uint64_t dst, const void *src, uint32_t size);
+static void mln_cc_event_report(uint32_t type, uint64_t addr);
+static void mln_cc_event_compute(uint64_t program, uint32_t gx, uint32_t gy, uint32_t gz, const MlnLowerState *st);
+static void mln_cc_wb_add(uint32_t idx);
+static int mln_cc_enabled(void);
+static void mln_cc_log_stats(void);
+void mlnCmdCacheInvalidateAll(const char *why);
 
 static inline uint64_t pf_mix64(uint64_t h, uint64_t v) { h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2); return h; }
 static uint64_t pf_sig_hash_writes(const VkWriteDescriptorSet *wr, uint32_t nw) {
@@ -575,6 +599,10 @@ static int g_vkdbg = -1;
 static uint32_t g_vkdbg_n;
 static __thread char t_last_vdbg[512];
 const char *mlnVkLastDbg(void) { return t_last_vdbg; }
+// b520: let the direct-shadow path record its last driver step for rt_fatal_trace ("last vkdbg: ...")
+void mlnVkSetLastDbg(const char *s) {
+    if (s) { snprintf(t_last_vdbg, sizeof t_last_vdbg, "%s", s); }
+}
 #define VDBG(...)                                                                                \
     do {                                                                                         \
         if (g_vkdbg < 0) {                                                                       \
@@ -888,8 +916,67 @@ static int span_pc_get(uint64_t addr, uint32_t size, uint32_t align, VkSpan *out
     *out = sp;
     return 1;
 }
+// b461: content-hashed persistent VB/IB span cache (experiment, LARECOMP_MLN_SPANHASH=1).  PSC (b364-420) used OS page
+// write tracking and had no net gain; this validates by hashing the guest bytes (word-wise fast hash) and only promotes
+// a range to an immutable persistent slice once the same (addr,size,hash) was seen in two different submissions.  Slices
+// are never overwritten (frames in flight can keep reading them); changed content goes through the transient copy.
+static uint64_t plan_fast_hash64(const void *p, uint32_t n);
+#define SHC_TAB 16384
+typedef struct ShcEnt {
+    uint64_t addr, hash, last_pend;
+    uint32_t size;
+    uint8_t state;  // 0 empty, 1 candidate, 2 persistent slice
+    VkSpan sp;
+} ShcEnt;
+static ShcEnt *g_shc;
+static int g_shc_on = -1;
+static uint32_t g_shc_hits, g_shc_new, g_shc_promote, g_shc_changed;
+static inline uint32_t shc_slot(uint64_t addr, uint32_t size) {
+    uint64_t x = addr ^ ((uint64_t)size * 0x9e3779b97f4a7c15ull);
+    x ^= x >> 33; x *= 0xff51afd7ed558ccdull; x ^= x >> 33;
+    return (uint32_t)x & (SHC_TAB - 1);
+}
+static int span_hash_get(uint64_t addr, uint32_t size, uint32_t align, VkSpan *out) {
+    if (g_shc_on < 0) {
+        const char *e = getenv("LARECOMP_MLN_SPANHASH");
+        g_shc_on = e && *e && atoi(e) != 0;
+    }
+    if (!g_shc_on) return 0;
+    if (!addr || size < 8192 || size > (8u << 20)) return 0;
+    if (!g_shc) { g_shc = (ShcEnt *)calloc(SHC_TAB, sizeof *g_shc); if (!g_shc) { g_shc_on = 0; return 0; } }
+    uint64_t pend = vk_pending_seq();
+    uint64_t h = plan_fast_hash64((const void *)(uintptr_t)addr, size);
+    uint32_t s = shc_slot(addr, size);
+    ShcEnt *e = NULL;
+    for (int i = 0; i < 16; i++, s = (s + 1) & (SHC_TAB - 1)) {
+        ShcEnt *c = &g_shc[s];
+        if (c->state == 0) { e = c; break; }
+        if (c->addr == addr && c->size == size) { e = c; break; }
+    }
+    if (!e) return 0;
+    if (e->state == 2 && e->hash == h) {
+        g_shc_hits++;
+        *out = e->sp;
+        return 1;
+    }
+    if (e->state != 0 && e->hash == h) {  // candidate from an earlier submission: promote to persistent
+        VkSpan sp;
+        if (!psc_alloc_slice(size, align, &sp)) return 0;
+        memcpy(sp.ptr, (const void *)(uintptr_t)addr, size);
+        psc_flush_slice(sp, size);
+        e->state = 2; e->sp = sp; e->last_pend = pend;
+        g_shc_promote++;
+        *out = sp;
+        return 1;
+    }
+    if (e->state != 0) g_shc_changed++;
+    e->addr = addr; e->size = size; e->hash = h; e->state = 1; e->last_pend = pend;
+    g_shc_new++;
+    return 0;
+}
 static VkSpan span_new_copy(uint64_t addr, uint32_t size, uint32_t align) {
     VkSpan sp;
+    if (!g_span_nocache && span_hash_get(addr, size, align, &sp)) return sp;
     if (!g_span_nocache && span_pc_get(addr, size, align, &sp)) return sp;
     return vk_transient_copy((const void *)(uintptr_t)addr, size, align);
 }
@@ -2290,7 +2377,7 @@ static int vk_feedback_prepare(const MlnLowerState *st, uint32_t fk8) {
         MlnVkTex *vt = &g_tex[cidx[k]];
         int fresh = 0;
         if (vt->fb_img && (vt->fb_w != vt->w || vt->fb_h != vt->h || vt->fb_fmt != vt->fmt)) {
-            if (vt->fb_view) { vk_view_gen++; vkDestroyImageView(g_vk.dev, vt->fb_view, NULL); }
+            if (vt->fb_view) { vk_view_gen++; mlnCmdCacheInvalidateAll("fb view destroyed"); vkDestroyImageView(g_vk.dev, vt->fb_view, NULL); }
             vt->fb_view = VK_NULL_HANDLE; vt->fb_sig = 0;
             vmaDestroyImage(g_vk.vma, vt->fb_img, vt->fb_alloc);
             vt->fb_img = VK_NULL_HANDLE; vt->fb_alloc = NULL;
@@ -2323,7 +2410,7 @@ static int vk_feedback_prepare(const MlnLowerState *st, uint32_t fk8) {
         uint32_t sig = 0;
         VkComponentMapping sm = mln_bind_swz_map(cbind[k], &sig);
         if (!vt->fb_view || vt->fb_sig != sig) {
-            if (vt->fb_view) { vk_view_gen++; vkDestroyImageView(g_vk.dev, vt->fb_view, NULL); }
+            if (vt->fb_view) { vk_view_gen++; mlnCmdCacheInvalidateAll("fb view destroyed"); vkDestroyImageView(g_vk.dev, vt->fb_view, NULL); }
             VkImageViewCreateInfo vci;
             memset(&vci, 0, sizeof vci);
             vci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
@@ -2862,6 +2949,10 @@ static int mln_wb_ensure(void) {
 
 static void mln_wb_queue_one(MlnVkTex *e, VkCommandBuffer cb) {
     if (!e || !e->wb_kind || !e->wb_wb || !e->wb_hb) return;
+    if (g_mln_cc_capture && g_mln_cc_cur) {  // b465: cached CB leaves the copy to replay's live main CB
+        mln_cc_wb_add((uint32_t)(e - g_tex));
+        return;
+    }
     MlnTexture *t = e->src;
     if (!t || !t->storage_addr) return;
     pthread_mutex_lock(&g_wb_lock);
@@ -3549,6 +3640,7 @@ static uint32_t g_coptex_done, g_coptex_log;
 static void vk_copy_buffer_to_texture(void *u, uint64_t src, MlnTexture *t, const MlnTextureView *v, bool has_view,
                                       const int32_t region[6], uint64_t row_stride, uint64_t image_stride) {
     (void)u;
+    if (g_mln_cc_capture) CC_FAIL(1);  // movie/texture upload from a guest buffer: not cacheable in this pass
     if (g_scope_close_pending) vk_scope_close_flush();
     if (!vk_on() || !have_device() || !t || !src) { MISS(MS_CPYTEX); return; }
     const FormatInfo *fi = nvn_format_info(t->format);
@@ -4653,6 +4745,11 @@ typedef struct MlnPlanDesc {
     uint64_t head_epoch[MLN_PLAN_VARIANTS];
     uint64_t head_pend[MLN_PLAN_VARIANTS];
     uint64_t head_addr[MLN_PLAN_VARIANTS];
+    // b465: command-cache replay recipe: last guest binding of this dynamic descriptor for the variant
+    uint64_t rec_addr[MLN_PLAN_VARIANTS];
+    uint32_t rec_range[MLN_PLAN_VARIANTS];
+    uint8_t rec_valid[MLN_PLAN_VARIANTS];
+    uint32_t uf_off[MLN_PLAN_VARIANTS];     // b443: shared small-UBO pool offset the cached descriptor set points at
     VkImageView view;      // PK_IMG: resolved view
     VkSampler sampler;     // PK_IMG: resolved sampler
 } MlnPlanDesc;
@@ -4685,6 +4782,7 @@ typedef struct MlnPlan {
     MlnPlanSet sets[4];
     MlnPlanVar var[MLN_PLAN_VARIANTS];
     uint64_t upd_seq[MLN_PLAN_VARIANTS]; // b374: submission seq whose snapshot was last copied into this variant
+    uint8_t uf_dirty[MLN_PLAN_VARIANTS]; // b443: a shared-pool offset changed; rebuild this variant's descriptor sets
 } MlnPlan;
 typedef struct MlnPlanOcc { uint64_t skey; uint32_t cnt; } MlnPlanOcc;
 typedef struct MlnPlanChunk { VkBuffer buf; VmaAllocation alloc; uint8_t *ptr; uint32_t size, used; } MlnPlanChunk;
@@ -5045,6 +5143,7 @@ static uint32_t plan_occ_get(uint64_t skey) {
     return UINT32_MAX;
 }
 static void plan_reset_cache(void) {
+    mlnCmdCacheInvalidateAll("plan cache reset");
     for (uint32_t i = 0; i < MLN_PLAN_BUCKETS; i++) {
         if (g_ptab[i]) { plan_free(g_ptab[i]); g_ptab[i] = NULL; }
     }
@@ -5665,6 +5764,7 @@ static uint32_t plan_ub_slot_range(const MlnShaderPair *sp, const MlnPlanDesc *d
 }
 static int plan_update_data(MlnPlan *pl, const MlnShaderPair *sp, const MlnLowerState *st, uint8_t *vp, int pfo) {
     if (!pl->has_dyn) return 1;
+    if (g_mln_cc_capture && g_uf_state > 0) CC_FAIL(2);  // shared-pool dynamic offsets are not cacheable yet
     if (!vp) {
         int all_pool = g_uf_state > 0;
         for (uint32_t j = 0; all_pool && j < pl->ndyn; j++) {
@@ -5677,6 +5777,7 @@ static int plan_update_data(MlnPlan *pl, const MlnShaderPair *sp, const MlnLower
     uint32_t max_ssbo = g_vk.props.limits.maxStorageBufferRange ? g_vk.props.limits.maxStorageBufferRange : 134217728;
     for (uint32_t jj = 0; jj < pl->ndyn; jj++) {
         MlnPlanDesc *d = &pl->desc[pl->dyn[jj]];
+        uint64_t it0 = pfo ? pf_now() : 0;
         int slot = st_slot(d->stg);
         const uint32_t *cbsz = d->stg ? sp->fs_cbuf_size : sp->vs_cbuf_size;
         switch (d->kind) {
@@ -5684,12 +5785,18 @@ static int plan_update_data(MlnPlan *pl, const MlnShaderPair *sp, const MlnLower
                 if (!d->src) return 0;
                 if (pfo) { g_plan_copy_bytes += d->cap; g_plan_kind_bytes[0] += d->cap; }
                 const void *psrc = (const void *)(uintptr_t)d->src;
-                uint64_t hh = plan_fast_hash64(psrc, d->cap);
+                uint64_t ch0 = pfo ? pf_now() : 0;
+                // b459: share the per-submission content hash across plans (same guest range is bound by ~9 plans on average):
+// 18k slot updates/frame were hashing only ~1.9k distinct ranges.
+uint64_t hh = plan_cached_hash(psrc, d->cap);
+                if (pfo) pf_const_hash_ns += pf_now() - ch0;
                 uint32_t v = (uint32_t)(g_plan_var < MLN_PLAN_VARIANTS ? g_plan_var : 0);
                 if (d->sm_addr[v] == d->src && d->sm_range[v] == d->cap && d->sm_hash[v] == hh) {
                     if (pfo) { g_plan_skip_bytes += d->cap; g_sm_skip_bytes += d->cap; }
                 } else {
+                    uint64_t cc0 = pfo ? pf_now() : 0;
                     memcpy(vp + d->off, psrc, d->cap);
+                    if (pfo) { pf_const_copy_ns += pf_now() - cc0; pf_const_copy_bytes += d->cap; }
                     d->sm_addr[v] = d->src; d->sm_hash[v] = hh; d->sm_range[v] = d->cap;
                 }
                 break;
@@ -5719,11 +5826,21 @@ static int plan_update_data(MlnPlan *pl, const MlnShaderPair *sp, const MlnLower
                 if (range > max_ubo) range = max_ubo;
                 if (range < 16) range = 16;
                 if (range > d->cap) return 0;
+                if (g_mln_cc_capture) {
+                    int rv = g_plan_var < MLN_PLAN_VARIANTS ? g_plan_var : 0;
+                    d->rec_addr[rv] = (uint64_t)ub->addr;
+                    d->rec_range[rv] = range;
+                    d->rec_valid[rv] = 1;
+                }
                 if (g_uf_state > 0 && d->cap && d->cap <= UF_MAX_CAP) {
                     uint32_t uoff = 0;
-                    if (!uf_get(((g_plan_var >= 0 && g_plan_var < MLN_PLAN_VARIANTS) ? g_plan_var : 0),
-                                (uint64_t)ub->addr, d->cap, range, &uoff))
+                    uint32_t v = (uint32_t)(g_plan_var < MLN_PLAN_VARIANTS ? g_plan_var : 0);
+                    if (!uf_get(v, (uint64_t)ub->addr, d->cap, range, &uoff))
                         return 0;
+                    if (d->uf_off[v] != uoff) {
+                        d->uf_off[v] = uoff;
+                        pl->uf_dirty[v] = 1;
+                    }
                     break;
                 }
                 if (pfo) {
@@ -5803,12 +5920,27 @@ static int plan_update_data(MlnPlan *pl, const MlnShaderPair *sp, const MlnLower
                         const char *e = getenv("LARECOMP_MLN_SMHASH");
                         smhash_on = (!e || !*e) ? 1 : atoi(e) != 0;
                     }
-                    uint64_t hh = smhash_on ? plan_fast_hash64(psrc, range) : 0;
-                    if (hh && d->sm_addr[v] == (uint64_t)ub->addr && d->sm_range[v] == range && d->sm_hash[v] == hh) {
+                    uint64_t hh = 0;
+                    if (smhash_on) {
+                        uint64_t sh0 = pfo ? pf_now() : 0;
+                        // b459: per-submission hash memo for small UBO slots too (see PK_UBO_CONST note above)
+                        hh = plan_cached_hash(psrc, range);
+                        if (pfo) pf_sm_hash_ns += pf_now() - sh0;
+                    }
+                    // b458: the plan variant storage only cares about bytes, not the guest source address.  The game rotates UBO
+// addresses every frame; requiring sm_addr[v]==addr made every rotating-but-identical UBO copy again (perfdata
+// smcopy ~4.3 MB/frame for only 0.65 MB of distinct content).  Matching on (range, content hash) alone reuses the
+// already-copied bytes in this variant.  Hash collisions are the same 64-bit FNV risk the existing same-address skip accepts.
+                    if (hh && d->sm_range[v] == range && d->sm_hash[v] == hh) {
                         if (pfo) { g_plan_skip_bytes += range; g_sm_skip_bytes += range; }
                     } else {
                         if (plan_cmp_enabled() && memcmp(vp + d->off, psrc, range) == 0) g_plan_skip_bytes += range;
-                        else { memcpy(vp + d->off, psrc, range); if (pfo && d->aux < 64) g_ub_bind_c[d->stg][d->aux] += range; }
+                        else {
+                            uint64_t sc0 = pfo ? pf_now() : 0;
+                            memcpy(vp + d->off, psrc, range);
+                            if (pfo) { pf_sm_copy_ns += pf_now() - sc0; pf_sm_copy_bytes += range; pf_sm_copy_n++; }
+                            if (pfo && d->aux < 64) g_ub_bind_c[d->stg][d->aux] += range;
+                        }
                         if (hh) { d->sm_addr[v] = (uint64_t)ub->addr; d->sm_hash[v] = hh; d->sm_range[v] = range; }
                         else d->sm_addr[v] = 0;
                     }
@@ -5823,9 +5955,121 @@ static int plan_update_data(MlnPlan *pl, const MlnShaderPair *sp, const MlnLower
                 uint32_t range = sb2->size ? sb2->size : 256;
                 if (range > max_ssbo) range = max_ssbo;
                 if (range > d->cap) return 0;
+                if (g_mln_cc_capture) {
+                    int rv = g_plan_var < MLN_PLAN_VARIANTS ? g_plan_var : 0;
+                    d->rec_addr[rv] = (uint64_t)sb2->addr;
+                    d->rec_range[rv] = range;
+                    d->rec_valid[rv] = 1;
+                }
                 if (range) {
                     if (pfo) { g_plan_copy_bytes += range; g_plan_kind_bytes[1] += range; }
                     memcpy(vp + d->off, (const void *)(uintptr_t)sb2->addr, range);
+                }
+                break;
+            }
+            default: break;
+        }
+        if (pfo) { pf_data_kind_ns[d->kind] += pf_now() - it0; pf_data_kind_n[d->kind]++; }
+    }
+    return 1;
+}
+// b465: refresh a plan variant from the bindings recorded at capture time (command-cache replay).  Mirrors
+// plan_update_data's per-kind copy/skip paths without needing the live MlnLowerState; driver-constant blocks are
+// left as captured (their storage-buffer bindings are part of the frozen plan structure).
+static int plan_update_data_rec(MlnPlan *pl, uint8_t *vp, int v) {
+    if (!pl->has_dyn) return 1;
+    if (v < 0 || v >= MLN_PLAN_VARIANTS) return 0;
+    uint32_t max_ubo = g_vk.props.limits.maxUniformBufferRange ? g_vk.props.limits.maxUniformBufferRange : 65536;
+    uint32_t max_ssbo = g_vk.props.limits.maxStorageBufferRange ? g_vk.props.limits.maxStorageBufferRange : 134217728;
+    for (uint32_t jj = 0; jj < pl->ndyn; jj++) {
+        MlnPlanDesc *d = &pl->desc[pl->dyn[jj]];
+        switch (d->kind) {
+            case PK_UBO_CONST: {
+                if (!d->src) return 0;
+                const void *psrc = (const void *)(uintptr_t)d->src;
+                uint64_t hh = plan_cached_hash(psrc, d->cap);
+                if (!(d->sm_addr[v] == d->src && d->sm_range[v] == d->cap && d->sm_hash[v] == hh)) {
+                    memcpy(vp + d->off, psrc, d->cap);
+                    d->sm_addr[v] = d->src; d->sm_hash[v] = hh; d->sm_range[v] = d->cap;
+                }
+                break;
+            }
+            case PK_UBO_DRV:
+                break;  // captured bytes stay in this plan's variant storage
+            case PK_UBO_SLOT: {
+                if (!d->rec_valid[v] || !d->rec_addr[v]) break;
+                uint64_t uaddr = d->rec_addr[v];
+                uint32_t range = d->rec_range[v];
+                if (!range) break;
+                if (range > max_ubo) range = max_ubo;
+                if (range < 16) range = 16;
+                if (range > d->cap) return 0;
+                if (range >= 12288) {
+                    const uint32_t head = 8192;
+                    const uint32_t tsz = range - head;
+                    const uint64_t taddr = uaddr + head;
+                    const void *psrc = (const void *)(uintptr_t)uaddr;
+                    const uint8_t *hp = (const uint8_t *)psrc;
+                    uint64_t hh = 1469598103934665603ull;
+                    uint64_t hep = 0; int hok = g_sm_epoch_on && plat_pages_token(uaddr, head, &hep);
+                    if (hok) sm_rearm_note(uaddr, head);
+                    uint64_t hpend = vk_pending_seq();
+                    int hepskip = hok && d->head_addr[v] == uaddr && d->head_epoch[v] == hep && d->head_pend[v] != hpend;
+                    if (hepskip) {
+                        d->head_pend[v] = hpend;
+                    } else {
+                        for (uint32_t hi = 0; hi < head; hi += 8) {
+                            uint64_t w; memcpy(&w, hp + hi, 8);
+                            hh = (hh ^ w) * 1099511628211ull;
+                        }
+                        hh |= 1;
+                        if (d->head_chk[v] != hh) {
+                            memcpy(vp + d->off, psrc, head);
+                            d->head_chk[v] = hh;
+                        }
+                        d->head_epoch[v] = hep; d->head_pend[v] = hpend; d->head_addr[v] = uaddr;
+                    }
+                    uint32_t ep = plan_tail_src_epoch(taddr, tsz);
+                    if (ep && d->tail_addr[v] == taddr && d->tail_epoch[v] == ep) {
+                    } else {
+                        memcpy(vp + d->off + head, (const void *)(uintptr_t)taddr, tsz);
+                        d->tail_addr[v] = ep ? taddr : 0;
+                        d->tail_epoch[v] = ep;
+                    }
+                } else {
+                    const void *psrc = (const void *)(uintptr_t)uaddr;
+                    uint64_t sep = 0; int sep_ok = g_sm_epoch_on && plat_pages_token(uaddr, range, &sep);
+                    if (sep_ok) sm_rearm_note(uaddr, range);
+                    uint64_t spend = vk_pending_seq();
+                    if (sep_ok && d->sm_addr[v] == uaddr && d->sm_range[v] == range &&
+                        d->sm_epoch[v] == sep && d->sm_pend[v] != spend) {
+                        d->sm_pend[v] = spend;
+                    } else {
+                        uint64_t hh = plan_cached_hash(psrc, range);
+                        if (hh && d->sm_range[v] == range && d->sm_hash[v] == hh) {
+                        } else {
+                            if (!(plan_cmp_enabled() && memcmp(vp + d->off, psrc, range) == 0))
+                                memcpy(vp + d->off, psrc, range);
+                            if (hh) { d->sm_addr[v] = uaddr; d->sm_hash[v] = hh; d->sm_range[v] = range; }
+                            else d->sm_addr[v] = 0;
+                        }
+                        d->sm_epoch[v] = sep; d->sm_pend[v] = spend;
+                    }
+                }
+                break;
+            }
+            case PK_SSBO_SLOT: {
+                if (!d->rec_valid[v] || !d->rec_addr[v] || !d->rec_range[v]) break;
+                uint64_t saddr = d->rec_addr[v];
+                uint32_t range = d->rec_range[v];
+                if (range > max_ssbo) range = max_ssbo;
+                if (range > d->cap) return 0;
+                const void *psrc = (const void *)(uintptr_t)saddr;
+                uint64_t hh = plan_cached_hash(psrc, range);
+                if (hh && d->sm_range[v] == range && d->sm_hash[v] == hh) {
+                } else {
+                    memcpy(vp + d->off, psrc, range);
+                    d->sm_addr[v] = saddr; d->sm_hash[v] = hh; d->sm_range[v] = range;
                 }
                 break;
             }
@@ -5859,9 +6103,15 @@ static int plan_replay(VkCommandBuffer cb, MlnPlan *pl, const MlnVkPipe *p, cons
     } else {
         data_ok = !pl->has_dyn || plan_update_data(pl, sp, st, vp, pfo);
         if (data_ok && pl->has_dyn && g_plan_pending) pl->upd_seq[v] = g_plan_pending;
+        if (data_ok && pl->has_dyn && g_mln_cc_capture) mln_cc_event_plan(pl);
+        if (!data_ok && g_mln_cc_capture) CC_FAIL(3);
     }
     if (pfo) pf_plan_data_ns += pf_now() - pdt0;
     if (!data_ok) { g_plan_fail++; g_pf_data++; return 0; }
+    if (v >= 0 && v < MLN_PLAN_VARIANTS && pl->uf_dirty[v]) {
+        for (int s = 0; s < 4; s++) pl->sets[s].built[v] = 0;
+        pl->uf_dirty[v] = 0;
+    }
     uint64_t pbl0 = pfo ? pf_now() : 0;
     VkBuffer zb = VK_NULL_HANDLE, rb = VK_NULL_HANDLE;
     int zb_tried = 0, rb_tried = 0;
@@ -5928,6 +6178,7 @@ static int plan_replay(VkCommandBuffer cb, MlnPlan *pl, const MlnVkPipe *p, cons
                                 uint32_t rr = plan_ub_slot_range(sp, d, ub);
                                 uint32_t uoff = 0;
                                 if (!uf_get(v, (uint64_t)ub->addr, d->cap, rr, &uoff)) { bad = 1; break; }
+                                d->uf_off[v] = uoff;
                                 spn.buf = g_uf_buf[v]; spn.off = uoff; range = d->cap;
                             } else {
                                 if (!vp) { bad = 1; break; }
@@ -6141,6 +6392,7 @@ static void vk_desc_bind(VkCommandBuffer cb, const MlnVkPipe *p, const MlnShader
         return;
     }
     uint64_t old0 = pfo ? pf_now() : 0;
+    if (g_mln_cc_capture) CC_FAIL(4);  // generic descriptor path uses per-submission pools: not cacheable
     vk_desc_bind_inner(cb, p, sp, st);
     if (pfo) { uint64_t d = pf_now() - old0; pf_desc_old_ns += d; pf_desc_ns += d; }
 }
@@ -7796,6 +8048,18 @@ static void vk_dispatch(void *u, uint64_t program, uint32_t gx, uint32_t gy, uin
         }
     }
     uint64_t ct0 = cs_now_ns();
+    if (g_mln_cc_capture && g_mln_cc_cur) {
+        cswb_drain();
+        VkCommandBuffer cb = vk_cmd();
+        if (vk_rendering_active()) { vk_end_rendering(cb); g_rb_valid = 0; vk_full_barrier(cb); mln_wb_queue_scope(cb); g_cs_inpass++; }
+        {
+            static int nobar_i = -1;
+            if (nobar_i < 0) { const char *e = getenv("LARECOMP_MLN_CS_NOBAR"); nobar_i = (e && *e && *e != '0'); }
+            if (!nobar_i) vk_full_barrier(cb);
+        }
+        mln_cc_event_compute(program, gx, gy, gz, st);
+        return;
+    }
     VkCommandBuffer cb = vk_cmd();
     if (vk_rendering_active()) { vk_end_rendering(cb); g_rb_valid = 0; vk_full_barrier(cb); mln_wb_queue_scope(cb); g_cs_inpass++; }  // (the lowerer closed the scope already)
     {   // b183 (diagnostic): LARECOMP_MLN_CS_NOBAR=1 drops the pre-dispatch full barrier (the b182 path has no GPU-side
@@ -8341,6 +8605,7 @@ static void vk_update_uniform(void *u, uint64_t dst_addr, uint32_t size, const v
     uint64_t pft = pfo ? pf_now() : 0;
     memcpy((void *)(uintptr_t)dst_addr, src, size);  // MLN address identity: the guest address is the host storage
     span_invalidate(dst_addr, size);                 // earlier snapshots of this range stay valid for earlier draws
+    if (g_mln_cc_capture) mln_cc_event_update(dst_addr, src, size);
     if (pfo) pf_uniform_ns += pf_now() - pft;
 }
 
@@ -8351,6 +8616,7 @@ static void vk_update_uniform(void *u, uint64_t dst_addr, uint32_t size, const v
 static void vk_report_counter(void *u, uint32_t type, uint64_t addr) {
     (void)u;
     g_hook_counter++;
+    if (g_mln_cc_capture) { mln_cc_event_report(type, addr); return; }
     if (!vk_on() || !addr) return;
     uint64_t *out = (uint64_t *)(uintptr_t)addr;
     extern uint64_t renderer_present_count(void);
@@ -8402,6 +8668,52 @@ static const MlnLowerHooks g_hooks = {
     .barrier = vk_barrier,
 };
 
+// b640: LARECOMP_MLN_DIRECT_ONLY=<mode>
+//   1 = the direct (Maleoon) frame is the only displayed output; skip the Vulkan lowering pass entirely.
+//       (NOTE: breaks the Vulkan compute chain that feeds the direct renderer, e.g. grass -> for A/B measurement only.)
+//   2 = direct from the bridge + Vulkan lowering only for COMPUTE (dispatch/report/update/barrier); graphics lowering
+//       hooks are no-ops.  Keeps the compute->guest-heap stores alive while dropping the 3.8k-draw Vulkan lowering.
+// The Vulkan device/swapchain/present bridge (vk_mln_present_rgba) always stays: it still puts the direct RGBA8 on screen.
+static int mlnDirectOnlyMode(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("LARECOMP_MLN_DIRECT_ONLY"); v = (e && *e) ? atoi(e) : 0; }
+    return (v > 0 && mlnDirectShadowEnabled()) ? v : 0;
+}
+static void cs_begin_render(void *u, const MlnRenderTargets *rt, uint32_t id) { (void)u; (void)rt; (void)id; }
+static void cs_end_render(void *u, uint32_t id) { (void)u; (void)id; }
+static void cs_clear_color(void *u, uint32_t index, const float color[4], uint32_t mask, int32_t sx, int32_t sy, int32_t sw, int32_t sh) {
+    (void)u; (void)index; (void)color; (void)mask; (void)sx; (void)sy; (void)sw; (void)sh;
+}
+static void cs_clear_depth(void *u, uint32_t depth_enable, float depth, uint32_t stencil, uint32_t stencil_mask,
+                           int32_t sx, int32_t sy, int32_t sw, int32_t sh) {
+    (void)u; (void)depth_enable; (void)depth; (void)stencil; (void)stencil_mask; (void)sx; (void)sy; (void)sw; (void)sh;
+}
+static void cs_clear_texture(void *u, MlnTexture *t, const MlnTextureView *v, bool has_view, const int32_t region[6],
+                             const float color[4], uint32_t mask) {
+    (void)u; (void)t; (void)v; (void)has_view; (void)region; (void)color; (void)mask;
+}
+static void cs_copy_buf_tex(void *u, uint64_t src, MlnTexture *t, const MlnTextureView *v, bool has_view,
+                            const int32_t region[6], uint64_t row_stride, uint64_t image_stride) {
+    (void)u; (void)src; (void)t; (void)v; (void)has_view; (void)region; (void)row_stride; (void)image_stride;
+}
+static void cs_draw(void *u, const MlnLowerDraw *d, const MlnLowerState *st) { (void)u; (void)d; (void)st; }
+static const MlnLowerHooks g_hooks_cs = {
+    .user = NULL,
+    .begin_render = cs_begin_render,
+    .end_render = cs_end_render,
+    .clear_color = cs_clear_color,
+    .clear_depth_stencil = cs_clear_depth,
+    .clear_texture = cs_clear_texture,
+    .copy_buffer_to_texture = cs_copy_buf_tex,
+    .draw = cs_draw,
+    .dispatch = vk_dispatch,
+    .update_uniform = vk_update_uniform,
+    .report_counter = vk_report_counter,
+    .barrier = vk_barrier,
+};
+static MlnLowerer g_low_cs;
+static int g_low_cs_init;
+
 // Lower a finalized MLN command buffer through the Vulkan hooks.
 uint32_t mlnVkLower(MlnCmdBuffer *cb) {
     int pfo = pf_on();
@@ -8437,16 +8749,31 @@ uint32_t mlnVkLower(MlnCmdBuffer *cb) {
         LOG("[mln] lower: bad cb %p ops=%p n=%u cap=%u\n", (void *)cb, (void *)cb->ops, cb->op_count, cb->op_cap);
         return 0;
     }
+    if (mlnDirectOnlyMode() == 1) {  // b640 DIRECT_ONLY=1: only the direct bridge consumes the command buffer
+        if (mlnDirectShadowEnabled()) mlnDirectShadowRun(g_frames, cb);
+        if (ctt0) ct_lower_ns += pf_now() - ctt0;
+        return 0;
+    }
     pft = pfo ? pf_now() : 0;
     g_bar_pending = 0;
     draw_state_reset();
-    vk_tex_refresh_dyn();  // b96: re-upload CPU-rewritten (linear) textures whose guest bytes changed
+    if (!g_mln_cc_skip_dyn) vk_tex_refresh_dyn();  // b96: re-upload CPU-rewritten (linear) textures whose guest bytes changed
     if (pfo) { pf_dyn_ns += pf_now() - pft; pft = pf_now(); }
     mln_wb_drain(vk_completed_seq());  // b199: land finished texture write-backs (frees slots too)
     if (pfo) { pf_wb_ns += pf_now() - pft; pft = pf_now(); }
     la_submit_begin();     // b120: LARECOMP_MLN_DLOGALL per-submission draw log
-    uint32_t r = mlnLowerSubmit(&g_low, cb);
+    MlnLowerer *low_use = &g_low;
+    if (mlnDirectOnlyMode() == 2) {  // b640: Vulkan lowering for compute only (graphics hooks are no-ops)
+        if (!g_low_cs_init) { mlnLowererInit(&g_low_cs, &g_hooks_cs); g_low_cs_init = 1; }
+        low_use = &g_low_cs;
+    }
+    uint32_t r = mlnLowerSubmit(low_use, cb);
     if (pfo) { pf_lowersubmit_ns += pf_now() - pft; pft = pf_now(); }
+    // b478: optional shadow lowering to native Maleoon API on one selected frame (direct backend bring-up)
+    if (mlnDirectShadowEnabled()) {
+        mlnDirectShadowRun(g_frames, cb);
+        if (pfo) { pf_lowersubmit_ns += pf_now() - pft; pft = pf_now(); }
+    }
     // b246: diagnostic - scopes that dropped a sampled depth attachment (Vulkan feedback-loop avoidance).
     if (g_low.feedback_depth_drops) {
         static uint32_t fb_logs;
@@ -8463,6 +8790,14 @@ uint32_t mlnVkLower(MlnCmdBuffer *cb) {
 static uint32_t g_presents, g_presfail;  // g_frames is declared above (shared with draw_dump_state)
 void mlnVkSubmitFrame(void) {
     if (!vk_on() || !have_device()) return;
+    if (mlnDirectOnlyMode() == 1) {  // b640: no Vulkan lowering ran this frame -> only direct frame-end + frame bookkeeping
+        if (mlnDirectShadowEnabled()) mlnDirectShadowFrameEnd();
+        g_frames++;
+        g_prev_frame_scopes = g_frame_scopes;
+        g_frame_scopes = 0;
+        g_fp_cur = -1;
+        return;
+    }
     int pfo = pf_on();
     uint64_t ctt0 = ct_on() ? pf_now() : 0;
     if (g_scope_close_pending) vk_scope_close_flush();
@@ -8485,14 +8820,539 @@ void mlnVkSubmitFrame(void) {
         mln_wb_scope_reset();
     }
     plan_flush_cached();
+    if (mlnDirectShadowEnabled()) mlnDirectShadowFrameEnd();  // b509: submit the DIRECT frame's pass batch (one SG)
     g_frames++;
     g_prev_frame_scopes = g_frame_scopes;
     g_frame_scopes = 0;
     g_fp_cur = -1;  // b271 experiment: next frame restarts the pass ordinal
+    {
+        // b464 experiment: hand the lowered game command buffer to the Vulkan submit worker now instead of leaving
+        // it in the present submission; the worker can process the big vkQueueSubmit2 while the guest proceeds to
+        // its present call (where only the small window pass submission remains).
+        static int early_sub = -1;
+        if (early_sub < 0) { const char *e = getenv("LARECOMP_MLN_EARLY_SUBMIT"); early_sub = e && *e && atoi(e) != 0; }
+        if (early_sub && !g_mln_cc_capture && !g_mln_cc_skip_dyn) { extern void renderer_submit(void); renderer_submit(); }
+    }
     VDBG("submit_frame ok frames=%u\n", g_frames);
     if (pfo) { pf_submitframe_ns += pf_now() - pft; pf_last_hook_end = pf_now(); }
     if (ctt0) ct_sub_ns += pf_now() - ctt0;
 }
+// b465: MLN frame command cache (see declarations near the top).
+#define MLN_CC_MAX 6
+enum { CC_EV_UPDATE = 1, CC_EV_SPAN, CC_EV_SNAP, CC_EV_PLAN, CC_EV_REPORT, CC_EV_COMPUTE };
+typedef struct CcCompute {
+    uint64_t program;
+    uint32_t gx, gy, gz;
+    MlnLowerState st;
+} CcCompute;
+typedef struct CcEvent {
+    uint8_t kind;
+    uint8_t _pad[3];
+    uint32_t size;
+    uint64_t a, b, c, d;
+    void *ptr;
+} CcEvent;
+typedef struct CmdCacheEntry {
+    uint64_t key;
+    int var;
+    int ready;
+    VkCommandPool pool;
+    VkCommandBuffer cb;
+    VkBuffer arena_buf;
+    VmaAllocation arena_alloc;
+    uint8_t *arena_ptr;
+    uint64_t arena_size, arena_used;
+    CcEvent *ev;
+    uint32_t nev, cev;
+    uint32_t *wb;
+    uint32_t nwb, cwb;
+    uint64_t uses;
+} CmdCacheEntry;
+static CmdCacheEntry *g_cc_entries[MLN_CC_MAX];
+static int g_cc_n;
+static int g_cc_need_inval;
+static uint64_t g_cc_hits, g_cc_misses, g_cc_fail, g_cc_replays, g_cc_caps, g_cc_evtotal, g_cc_spanbytes, g_cc_snapbytes;
+
+static int mln_cc_enabled(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("LARECOMP_MLN_CMDCACHE");
+        on = e && *e && atoi(e) != 0;
+        if (on) LOG("[mln] cmdcache: enabled (b465 experimental)\n");
+    }
+    return on;
+}
+
+static uint64_t cc_arena_mb(void) {
+    static uint64_t mb;
+    if (!mb) {
+        const char *e = getenv("LARECOMP_MLN_CMDCACHE_MB");
+        mb = (e && *e) ? strtoull(e, NULL, 0) : 64;
+        if (mb < 8) mb = 8;
+        if (mb > 256) mb = 256;
+    }
+    return mb;
+}
+
+static void cc_free_event_payload(CcEvent *ev) {
+    if (!ev->ptr) return;
+    if (ev->kind == CC_EV_UPDATE || ev->kind == CC_EV_SNAP || ev->kind == CC_EV_COMPUTE) free(ev->ptr);
+    ev->ptr = NULL;
+}
+static void cc_entry_destroy(CmdCacheEntry *e) {
+    if (!e) return;
+    for (uint32_t i = 0; i < e->nev; i++) cc_free_event_payload(&e->ev[i]);
+    free(e->ev);
+    free(e->wb);
+    if (g_vk.dev) {
+        if (e->pool) vkDestroyCommandPool(g_vk.dev, e->pool, NULL);
+        if (e->arena_buf) vmaDestroyBuffer(g_vk.vma, e->arena_buf, e->arena_alloc);
+    }
+    free(e);
+}
+void mlnCmdCacheInvalidateAll(const char *why) {
+    if (g_mln_cc_capture) { CC_FAIL(5); g_cc_need_inval = 1; return; }
+    if (!g_cc_n) return;
+    uint64_t last = vk_pending_seq();
+    if (last > 1 && g_vk.dev) vk_wait_seq(last - 1);
+    int n = g_cc_n;
+    for (int i = 0; i < g_cc_n; i++) cc_entry_destroy(g_cc_entries[i]);
+    g_cc_n = 0;
+    g_cc_need_inval = 0;
+    LOG("[mln] cmdcache: invalidated %d entries (%s)\n", n, why ? why : "?");
+}
+
+static CcEvent *cc_push(CmdCacheEntry *e, int kind, uint32_t size) {
+    if (!e) return NULL;
+    if (e->nev >= e->cev) {
+        uint32_t nc = e->cev ? e->cev * 2 : 1024;
+        if (nc > (1u << 21)) { CC_FAIL(6); return NULL; }
+        CcEvent *nv = (CcEvent *)realloc(e->ev, (size_t)nc * sizeof *nv);
+        if (!nv) { CC_FAIL(7); return NULL; }
+        e->ev = nv; e->cev = nc;
+    }
+    CcEvent *ev = &e->ev[e->nev++];
+    memset(ev, 0, sizeof *ev);
+    ev->kind = (uint8_t)kind;
+    ev->size = size;
+    return ev;
+}
+static int cc_arena_off(CmdCacheEntry *e, uint64_t size, uint64_t align, uint64_t *off) {
+    if (align < 16) align = 16;
+    uint64_t o = (e->arena_used + align - 1) & ~(align - 1);
+    if (o + size > e->arena_size) return 0;
+    e->arena_used = o + size;
+    *off = o;
+    return 1;
+}
+static VkSpan mln_cc_transient_alloc(uint64_t size, uint64_t align, const void *copy_src, int is_copy) {
+    CmdCacheEntry *e = (CmdCacheEntry *)g_mln_cc_cur;
+    if (!e) return (VkSpan){0};
+    if (size < 16) size = 16;
+    uint64_t off = 0;
+    if (!cc_arena_off(e, size, align, &off)) { CC_FAIL(8); return (VkSpan){0}; }
+    VkSpan sp = {e->arena_buf, off, e->arena_ptr + off};
+    if (is_copy) {
+        CcEvent *ev = cc_push(e, CC_EV_SPAN, (uint32_t)size);
+        if (!ev) return (VkSpan){0};
+        ev->a = (uint64_t)(uintptr_t)copy_src;
+        ev->b = off;
+        if (copy_src && size) memcpy(sp.ptr, copy_src, (size_t)size);
+        g_cc_spanbytes += size;
+    } else {
+        CcEvent *ev = cc_push(e, CC_EV_SNAP, (uint32_t)size);
+        if (!ev) return (VkSpan){0};
+        ev->a = off;
+        g_cc_snapbytes += size;
+    }
+    return sp;
+}
+static void mln_cc_event_plan(void *pl) {
+    CmdCacheEntry *e = (CmdCacheEntry *)g_mln_cc_cur;
+    if (!e) return;
+    CcEvent *ev = cc_push(e, CC_EV_PLAN, 0);
+    if (ev) ev->a = (uint64_t)(uintptr_t)pl;
+}
+static void mln_cc_event_update(uint64_t dst, const void *src, uint32_t size) {
+    CmdCacheEntry *e = (CmdCacheEntry *)g_mln_cc_cur;
+    if (!e || !size) return;
+    CcEvent *ev = cc_push(e, CC_EV_UPDATE, size);
+    if (!ev) return;
+    void *snap = malloc(size);
+    if (!snap) { CC_FAIL(9); return; }
+    if (src) memcpy(snap, src, size);
+    else memset(snap, 0, size);
+    ev->a = dst; ev->b = size; ev->ptr = snap;
+}
+static void mln_cc_event_report(uint32_t type, uint64_t addr) {
+    CmdCacheEntry *e = (CmdCacheEntry *)g_mln_cc_cur;
+    if (!e) return;
+    CcEvent *ev = cc_push(e, CC_EV_REPORT, 0);
+    if (ev) { ev->a = type; ev->b = addr; }
+}
+static void mln_cc_event_compute(uint64_t program, uint32_t gx, uint32_t gy, uint32_t gz, const MlnLowerState *st) {
+    CmdCacheEntry *e = (CmdCacheEntry *)g_mln_cc_cur;
+    if (!e || !st) return;
+    CcEvent *ev = cc_push(e, CC_EV_COMPUTE, 0);
+    if (!ev) return;
+    CcCompute *c = (CcCompute *)malloc(sizeof *c);
+    if (!c) { CC_FAIL(10); return; }
+    memset(c, 0, sizeof *c);
+    c->program = program; c->gx = gx; c->gy = gy; c->gz = gz;
+    memcpy(&c->st, st, sizeof c->st);
+    ev->a = program; ev->b = gx; ev->c = gy; ev->d = gz; ev->ptr = c;
+}
+static void mln_cc_wb_add(uint32_t idx) {
+    CmdCacheEntry *e = (CmdCacheEntry *)g_mln_cc_cur;
+    if (!e) return;
+    if (e->nwb >= e->cwb) {
+        uint32_t nc = e->cwb ? e->cwb * 2 : 16;
+        if (nc > 4096) { CC_FAIL(11); return; }
+        uint32_t *nv = (uint32_t *)realloc(e->wb, (size_t)nc * sizeof *nv);
+        if (!nv) { CC_FAIL(12); return; }
+        e->wb = nv; e->cwb = nc;
+    }
+    e->wb[e->nwb++] = idx;
+}
+static int cc_capture_snapshots(CmdCacheEntry *e) {
+    for (uint32_t i = 0; i < e->nev; i++) {
+        CcEvent *ev = &e->ev[i];
+        if (ev->kind != CC_EV_SNAP || ev->ptr || !ev->size) continue;
+        uint8_t *s = (uint8_t *)malloc(ev->size);
+        if (!s) { CC_FAIL(13); return 0; }
+        memcpy(s, e->arena_ptr + ev->a, ev->size);
+        ev->ptr = s;
+    }
+    return 1;
+}
+// Execute the recorded per-frame recipe.  capture_frame=1 skips the CPU side effects already done by the capture walk
+// (update/span/snapshot/plan), only replaying the deferred compute dispatches and report-counter writes.
+static int cc_run_events(CmdCacheEntry *e, int capture_frame, int var) {
+    for (uint32_t i = 0; i < e->nev; i++) {
+        CcEvent *ev = &e->ev[i];
+        switch (ev->kind) {
+            case CC_EV_UPDATE:
+                if (!capture_frame) {
+                    if (ev->ptr && ev->size) memcpy((void *)(uintptr_t)ev->a, ev->ptr, ev->size);
+                    span_invalidate(ev->a, ev->size);
+                }
+                break;
+            case CC_EV_SPAN:
+                if (!capture_frame && ev->size) {
+                    memcpy(e->arena_ptr + ev->b, (const void *)(uintptr_t)ev->a, ev->size);
+                }
+                break;
+            case CC_EV_SNAP:
+                if (!capture_frame && ev->ptr && ev->size) memcpy(e->arena_ptr + ev->a, ev->ptr, ev->size);
+                break;
+            case CC_EV_PLAN:
+                if (!capture_frame) {
+                    MlnPlan *pl = (MlnPlan *)(uintptr_t)ev->a;
+                    if (!pl) return 0;
+                    if (!pl->var[var].ready) {
+                        if (pl->bytes) {
+                            if (!plan_store_alloc(pl->bytes, &pl->var[var])) return 0;
+                        } else {
+                            pl->var[var] = g_plan_novar;
+                        }
+                    }
+                    if (pl->has_dyn && !plan_update_data_rec(pl, pl->var[var].ptr, var)) return 0;
+                    if (pl->has_dyn && g_plan_pending) pl->upd_seq[var] = g_plan_pending;
+                }
+                break;
+            case CC_EV_REPORT:
+                vk_report_counter(NULL, (uint32_t)ev->a, ev->b);
+                break;
+            case CC_EV_COMPUTE: {
+                CcCompute *c = (CcCompute *)ev->ptr;
+                if (c) vk_dispatch(NULL, c->program, c->gx, c->gy, c->gz, &c->st);
+                break;
+            }
+            default: break;
+        }
+    }
+    return 1;
+}
+static int cc_new_entry(CmdCacheEntry *e, uint64_t key, int var) {
+    memset(e, 0, sizeof *e);
+    e->key = key; e->var = var;
+    e->arena_size = cc_arena_mb() << 20;
+    VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                             .size = e->arena_size,
+                             .usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+                                      VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                                      VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+    VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+                                  .requiredFlags = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                                  .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT |
+                                           VMA_ALLOCATION_CREATE_MAPPED_BIT};
+    VmaAllocationInfo info;
+    memset(&info, 0, sizeof info);
+    VkResult r = vmaCreateBuffer(g_vk.vma, &bi, &ai, &e->arena_buf, &e->arena_alloc, &info);
+    if (r != VK_SUCCESS || !info.pMappedData) {
+        LOG("[mln] cmdcache: arena alloc failed (%d, %llu MB)\n", (int)r, (unsigned long long)(e->arena_size >> 20));
+        if (r == VK_SUCCESS) vmaDestroyBuffer(g_vk.vma, e->arena_buf, e->arena_alloc);
+        e->arena_buf = VK_NULL_HANDLE; e->arena_alloc = VK_NULL_HANDLE;
+        return 0;
+    }
+    e->arena_ptr = (uint8_t *)info.pMappedData;
+    VkCommandPoolCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .queueFamilyIndex = g_vk.qfam};
+    if (vkCreateCommandPool(g_vk.dev, &pi, NULL, &e->pool) != VK_SUCCESS) { e->pool = VK_NULL_HANDLE; return 0; }
+    VkCommandBufferAllocateInfo ci = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = e->pool,
+                                      .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
+    if (vkAllocateCommandBuffers(g_vk.dev, &ci, &e->cb) != VK_SUCCESS) { e->cb = VK_NULL_HANDLE; return 0; }
+    VkCommandBufferBeginInfo cbi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = 0};
+    if (vkBeginCommandBuffer(e->cb, &cbi) != VK_SUCCESS) return 0;
+    return 1;
+}
+static CmdCacheEntry *cc_lookup(uint64_t key, int var) {
+    for (int i = 0; i < g_cc_n; i++) {
+        CmdCacheEntry *e = g_cc_entries[i];
+        if (e->ready && e->key == key && e->var == var) return e;
+    }
+    return NULL;
+}
+static uint64_t cc_min_draws(void) {
+    static uint64_t v;
+    if (!v) {
+        const char *e = getenv("LARECOMP_MLN_CMDCACHE_MIN_OPS");
+        v = (e && *e) ? strtoull(e, NULL, 0) : 5000;
+        if (v == 0) v = 5000;
+        LOG("[mln] cmdcache: min ops/frame=%llu\n", (unsigned long long)v);
+    }
+    return v;
+}
+static uint64_t cc_mix_cb(uint64_t h, const MlnCmdBuffer *cb, int depth) {
+    if (!cb || depth > 16) return h;
+#define CCMIX(v) do { h ^= (uint64_t)(v); h *= 1099511628211ull; } while (0)
+    uint32_t n = cb->op_count;
+    CCMIX(n);
+    if (cb->ops) {
+        for (uint32_t i = 0; i < n; i++) {
+            const MlnOp *op = &cb->ops[i];
+            uint32_t sz = op->hdr.size ? op->hdr.size : (uint32_t)sizeof(MlnOp);
+            if (sz > sizeof(MlnOp)) sz = (uint32_t)sizeof(MlnOp);
+            if (op->hdr.code == MLN_OP_CALL) {
+                CCMIX(op->hdr.code);
+                h = cc_mix_cb(h, op->call.sub, depth + 1);
+            } else {
+                const uint8_t *p = (const uint8_t *)op;
+                for (uint32_t k = 0; k < sz; k++) { h ^= p[k]; h *= 1099511628211ull; }
+            }
+        }
+    }
+#undef CCMIX
+    return h;
+}
+static uint64_t cc_cb_ops(const MlnCmdBuffer *cb, int depth) {
+    if (!cb || depth > 16) return 0;
+    uint64_t t = cb->op_count;
+    if (cb->ops) for (uint32_t i = 0; i < cb->op_count; i++)
+        if (cb->ops[i].hdr.code == MLN_OP_CALL) t += cc_cb_ops(cb->ops[i].call.sub, depth + 1);
+    return t;
+}
+static uint64_t cc_frame_key(MlnCmdBuffer **cbs, uint32_t n, int var) {
+    uint64_t h = 1469598103934665603ull;
+#define CCMIX(v) do { h ^= (uint64_t)(v); h *= 1099511628211ull; } while (0)
+    CCMIX(n); CCMIX(var);
+    for (uint32_t i = 0; i < n; i++) h = cc_mix_cb(h, cbs[i], 0);
+#undef CCMIX
+    return h ? h : 1;
+}
+// Refresh CPU-rewritten textures into the upload CB (submitted ahead of the cached graphics CB).
+static void cc_refresh_into_upload(void) {
+    VkCommandBuffer ucb = vk_upload_cmd();
+    vk_set_cmd_override(ucb);
+    vk_tex_refresh_dyn();
+    vk_set_cmd_override(NULL);
+}
+static void cc_frame_tail_only(void) {
+    g_bar_pending = 0;
+    g_guest_bar_pending = 0;
+    if (vk_rendering_active()) {
+        VkCommandBuffer cb = vk_cmd();
+        vk_end_rendering(cb);
+        g_rb_valid = 0;
+        vk_full_barrier(cb);
+        g_guest_bar_pending = 0;
+        mln_wb_queue_scope(cb);
+    } else {
+        mln_wb_scope_reset();
+    }
+    plan_flush_cached();
+}
+static void cc_attach_to_submit(CmdCacheEntry *e, int capture_frame) {
+    int var = e->var;
+    int ok = cc_run_events(e, capture_frame, var);
+    if (!ok) {
+        LOG("[mln] cmdcache: event replay failed (plan data) - frame may be incomplete\n");
+    }
+    VkCommandBuffer live = vk_cmd();
+    for (uint32_t i = 0; i < e->nwb; i++) {
+        uint32_t idx = e->wb[i];
+        if (idx < g_ntex) mln_wb_queue_one(&g_tex[idx], live);
+    }
+    vk_set_pre_cb(e->cb);
+    e->uses++;
+}
+// Replay a cached frame: refresh plans/VB/IB/UD updates and deferred compute into the live main CB, then hand the
+// cached graphics CB to vk_submit_extra as the pre-main command buffer.
+static int cc_frame_replay(CmdCacheEntry *e) {
+    uint64_t t0 = ct_on() ? pf_now() : 0;
+    int var = e->var;
+    if (var != g_plan_var) {
+        LOG("[mln] cmdcache: variant mismatch entry=%d plan=%d\n", var, g_plan_var);
+        return 0;
+    }
+    g_mln_cc_skip_dyn = 1;
+    mln_wb_drain(vk_completed_seq());
+    int ok = cc_run_events(e, 0, var);
+    if (!ok) { g_mln_cc_skip_dyn = 0; return 0; }
+    VkCommandBuffer live = vk_cmd();
+    for (uint32_t i = 0; i < e->nwb; i++) {
+        uint32_t idx = e->wb[i];
+        if (idx < g_ntex) mln_wb_queue_one(&g_tex[idx], live);
+    }
+    vk_set_pre_cb(e->cb);
+    g_mln_cc_skip_dyn = 0;
+    g_cc_hits++; g_cc_replays++;
+    if (ct_on() && t0) ct_lower_ns += pf_now() - t0;
+    return 1;
+}
+
+// Entry point from nvnQueueSubmitCommands (replaces the per-CB lowering loop + mlnVkSubmitFrame).
+void mlnVkSubmitFrameCBs(MlnCmdBuffer **cbs, uint32_t n) {
+    if (mlnDirectOnlyMode() == 1) {  // b640: skip the Vulkan lowering + cmdcache; walk each cb through the direct bridge only
+        for (uint32_t i = 0; i < n; i++) mlnVkLower(cbs[i]);
+        mlnVkSubmitFrame();
+        return;
+    }
+    static int cc_probe_n;
+    uint64_t tot_ops = 0, tot_draws = 0;
+    for (uint32_t i = 0; i < n; i++) if (cbs[i]) { tot_ops += cc_cb_ops(cbs[i], 0); tot_draws += cbs[i]->draw_count; }
+    if (mln_cc_enabled() && cc_probe_n < 8 && tot_ops > 1000) {
+        cc_probe_n++;
+        LOG("[mln] cmdcache: probe#%d n=%u ops=%llu draws=%llu", cc_probe_n, n,
+            (unsigned long long)tot_ops, (unsigned long long)tot_draws);
+        for (uint32_t i = 0; i < n && i < 3; i++)
+            LOG(" cb%u=%p ops=%u draws=%u passes=%u sealed=%u", i, cbs[i] ? (void *)cbs[i] : NULL,
+                cbs[i] ? cbs[i]->op_count : 0u, cbs[i] ? cbs[i]->draw_count : 0u,
+                cbs[i] ? cbs[i]->pass_count : 0u, cbs[i] ? cbs[i]->sealed_op_count : 0u);
+        LOG("\n");
+    }
+    int cc_on = mln_cc_enabled() && n > 0 && n <= 256;
+    if (cc_on) {
+        if (tot_ops < cc_min_draws()) cc_on = 0;
+    }
+    if (!cc_on) {
+        for (uint32_t i = 0; i < n; i++) mlnVkLower(cbs[i]);
+        mlnVkSubmitFrame();
+        return;
+    }
+    // plan_frame_sync may reset the plan cache (which invalidates cached entries) and waits for the plan variant.
+    plan_frame_sync();
+    int var = g_plan_var;
+    if (var < 0 || var >= MLN_PLAN_VARIANTS) var = 0;
+    uint64_t key = cc_frame_key(cbs, n, var);
+    CmdCacheEntry *hit = cc_lookup(key, var);
+    if (hit) {
+        cc_refresh_into_upload();
+        if (cc_frame_replay(hit)) {
+            mlnVkSubmitFrame();
+            mln_cc_log_stats();
+            return;
+        }
+        // replay prep failed (e.g. allocation): fall through to regular lowering this frame
+        g_cc_fail++;
+        LOG("[mln] cmdcache: replay prep failed, falling back\n");
+    }
+    // miss: capture into a new persistent CB
+    cc_refresh_into_upload();
+    g_cc_misses++;
+    if (g_cc_misses <= 4 || (g_cc_misses & 127) == 0) {
+        uint64_t td = 0;
+        for (uint32_t i = 0; i < n; i++) if (cbs[i]) td += cbs[i]->draw_count;
+        LOG("[mln] cmdcache: miss#%llu key=%llx var=%d n=%u draws=%llu\n",
+            (unsigned long long)g_cc_misses, (unsigned long long)key, var, n, (unsigned long long)td);
+    }
+    if (g_cc_n >= MLN_CC_MAX) {
+        mlnCmdCacheInvalidateAll("entry limit");
+    }
+    CmdCacheEntry *e = (CmdCacheEntry *)calloc(1, sizeof *e);
+    if (!e || !cc_new_entry(e, key, var)) {
+        if (e) cc_entry_destroy(e);
+        LOG("[mln] cmdcache: entry alloc failed, regular lowering\n");
+        g_mln_cc_skip_dyn = 1;
+        for (uint32_t i = 0; i < n; i++) mlnVkLower(cbs[i]);
+        mlnVkSubmitFrame();
+        g_mln_cc_skip_dyn = 0;
+        return;
+    }
+    g_mln_cc_capture = 1;
+    g_mln_cc_cur = e;
+    g_mln_cc_fail = 0;
+    g_cc_why = 0;
+    g_mln_cc_skip_dyn = 1;
+    vk_set_cmd_override(e->cb);
+    extern VkSpan (*g_vk_transient_hook)(uint64_t, uint64_t, const void *, int);
+    g_vk_transient_hook = mln_cc_transient_alloc;
+    for (uint32_t i = 0; i < n; i++) mlnVkLower(cbs[i]);
+    mlnVkSubmitFrame();  // ends rendering/barrier/wb-queue inside the cached CB and advances frame bookkeeping once
+    vk_set_cmd_override(NULL);
+    g_vk_transient_hook = NULL;
+    g_mln_cc_capture = 0;
+    g_mln_cc_cur = NULL;
+    g_mln_cc_skip_dyn = 0;
+    VkResult er = vkEndCommandBuffer(e->cb);
+    if (er != VK_SUCCESS) CC_FAIL(14);
+    if (g_mln_cc_fail || g_cc_need_inval) {
+        g_cc_fail++;
+        LOG("[mln] cmdcache: capture rejected (fail=%d why=%d inval=%d) - re-lowering normally\n", g_mln_cc_fail, g_cc_why, g_cc_need_inval);
+        cc_entry_destroy(e);
+        if (g_cc_need_inval) mlnCmdCacheInvalidateAll("deferred");
+        g_mln_cc_skip_dyn = 1;
+        for (uint32_t i = 0; i < n; i++) mlnVkLower(cbs[i]);
+        cc_frame_tail_only();  // mlnVkSubmitFrame already did the once-per-frame bookkeeping in capture
+        g_mln_cc_skip_dyn = 0;
+        mln_cc_log_stats();
+        return;
+    }
+    if (!cc_capture_snapshots(e)) {
+        cc_entry_destroy(e);
+        g_cc_fail++;
+        g_mln_cc_skip_dyn = 1;
+        for (uint32_t i = 0; i < n; i++) mlnVkLower(cbs[i]);
+        cc_frame_tail_only();
+        g_mln_cc_skip_dyn = 0;
+        mln_cc_log_stats();
+        return;
+    }
+    e->ready = 1;
+    g_cc_entries[g_cc_n++] = e;
+    g_cc_caps++;
+    g_cc_evtotal += e->nev;
+    LOG("[mln] cmdcache: captured key=%llx var=%d cb=%p events=%u wb=%u arena=%lluKB/%lluMB (total entries=%d)\n",
+        (unsigned long long)key, var, (void *)e->cb, e->nev, e->nwb,
+        (unsigned long long)(e->arena_used >> 10), (unsigned long long)cc_arena_mb(), g_cc_n);
+    // the capture frame itself also runs its deferred compute/report + writeback copies + cached CB
+    cc_attach_to_submit(e, 1);
+    mln_cc_log_stats();
+}
+
+static void mln_cc_log_stats(void) {
+    static uint64_t last_present;
+    extern uint64_t renderer_present_count(void);
+    uint64_t pr = renderer_present_count();
+    if (last_present && pr < last_present + 64) return;
+    last_present = pr;
+    if (g_cc_hits || g_cc_misses || g_cc_fail)
+        LOG("[mln] cmdcache: hits=%llu misses=%llu caps=%llu fails=%llu replays=%llu entries=%d ev/frame~%llu\n",
+            (unsigned long long)g_cc_hits, (unsigned long long)g_cc_misses,
+            (unsigned long long)g_cc_caps, (unsigned long long)g_cc_fail,
+            (unsigned long long)g_cc_replays, g_cc_n,
+            (unsigned long long)(g_cc_caps ? g_cc_evtotal / g_cc_caps : 0));
+}
+
 // b272: LARECOMP_MLN_PRESDUMP=<every N>[:<max>]: dry-frame contents of the 1600x900 scene targets at present start.
 static void presdump_at_present(void) {
     static int every = -1, maxd, nd;
@@ -8519,15 +9379,22 @@ static void presdump_at_present(void) {
     }
     snprintf(dir, sizeof dir, "%s/android/presdump", root);
     mkdir(dir, 0755);
+    // b608: LARECOMP_MLN_PRESDUMP_EX=1 also dumps the 800x450 lighting-input targets (any colour format), so the
+    // direct backend's half-res G-buffer / LUT / fog targets can be compared against the Vulkan reference.
+    static int dpex = -1;
+    if (dpex < 0) { const char *e = getenv("LARECOMP_MLN_PRESDUMP_EX"); dpex = (e && *e && atoi(e)) ? 1 : 0; }
     int n = 0;
     for (uint32_t i = 0; i < g_ntex; i++) {
         MlnVkTex *e = &g_tex[i];
         if (!e->img || !e->src || !e->has_content || e->levels != 1 || e->layers != 1 || e->is3d || e->depth || e->stencil)
             continue;
-        if (e->w != 1600 || e->h != 900) continue;
         uint32_t nf = e->src->format;
-        if (nf != 0x3f && nf != 0x38 && nf != 0x25 && nf != 0x0a && nf != 0x05) continue;
-        snprintf(path, sizeof path, "%s/f%u_g%u_%x.png", dir, g_presents, i, nf);
+        int ismain = (e->w == 1600 && e->h == 900) && (nf == 0x3f || nf == 0x38 || nf == 0x25 || nf == 0x0a || nf == 0x05);
+        // b610: EX now also covers the small LUT / probe chain targets (<= 800x450, any colour format), so the
+        // sky/atmosphere LUT outputs can be diffed against the direct backend's dumps.
+        int ishalf = dpex && e->w <= 800 && e->h <= 450;
+        if (!ismain && !ishalf) continue;
+        snprintf(path, sizeof path, "%s/f%u_g%u_%ux%u_%x.png", dir, g_presents, i, e->w, e->h, nf);
         g_pd_outpath = path;
         mln_pass_img_dump_one(900000 + (int)i, e->img, e->fmt, e->w, e->h, 0, 0, 0);
         g_pd_outpath = NULL;
@@ -8535,6 +9402,43 @@ static void presdump_at_present(void) {
     }
     nd++;
     LOG("[mln] presdump #%d pres=%u files=%d\n", nd, g_presents, n);
+}
+
+// b456: LARECOMP_MLN_FRAMEDUMP=<every N>[:<max>] dumps the final presented MLN texture (the frame the window is
+// about to show) to <root>/android/framedump/f<pres>_<w>x<h>.png, independent of the scene targets' format/size.
+// This is the Vulkan-lowering reference image the direct Maleoon lowering will later compare against.
+static void framedump_at_present(MlnVkTex *vt) {
+    static int every = -1, maxd = 8, nd;
+    if (every < 0) {
+        every = 0;
+        const char *e = getenv("LARECOMP_MLN_FRAMEDUMP");
+        if (e && *e) {
+            every = atoi(e);
+            const char *c = strchr(e, ':');
+            if (c) maxd = atoi(c + 1);
+            if (maxd < 1) maxd = 1;
+            if (every < 1) every = 0;
+        }
+    }
+    if (nd >= maxd || !vt || !vt->img) return;
+    const char *root = rt_data_root();
+    if (!root || !*root) return;
+    // disabled: only poll the trigger file every 8th present, so the debug hook adds no per-frame syscall in benchmarks
+    if (!every && (g_presents & 7u) != 0) return;
+    char dir[1300], path[1600], req[1300];
+    snprintf(req, sizeof req, "%s/android/framedump_req", root);
+    int trig = 0;
+    FILE *rf = fopen(req, "rb");
+    if (rf) { fclose(rf); remove(req); trig = 1; }
+    if (!trig && (!every || (g_presents % (uint32_t)every) != 0)) return;
+    snprintf(dir, sizeof dir, "%s/android/framedump", root);
+    mkdir(dir, 0755);
+    snprintf(path, sizeof path, "%s/f%u_%ux%u.png", dir, g_presents, vt->w, vt->h);
+    g_pd_outpath = path;
+    mln_pass_img_dump_one(950000 + nd, vt->img, vt->fmt, vt->w, vt->h, 0, 0, 0);
+    g_pd_outpath = NULL;
+    nd++;
+    LOG("[mln] framedump #%d pres=%u %ux%u vkfmt=%d trigger=%d -> %s\n", nd, g_presents, vt->w, vt->h, (int)vt->fmt, trig, path);
 }
 
 void mlnVkPresent(uint64_t guest_tex_handle) {
@@ -8566,20 +9470,60 @@ void mlnVkPresent(uint64_t guest_tex_handle) {
     }
     MlnTexture *mt = mlnShimTextureOf(guest_tex_handle);
     MlnVkTex *vt = mt ? vk_tex_get(mt) : NULL;
-    if (!vt) {
+    // b541: direct present: in mln mode the screen shows the MLN direct renderer's image of the window texture;
+    // Vulkan lowering keeps running as the shadow frame (dumps above still describe it).  No direct RT yet (first
+    // frames) or LARECOMP_MLN_DIRECT_PRESENT=0 -> the Vulkan image is presented as before.
+    int dp_on = mlnDirectPresentEnabled();
+    const unsigned char *dpx = NULL;
+    uint32_t dpw = 0, dph = 0;
+    uint64_t ctq0 = (ctt0) ? pf_now() : 0;
+    int dpres = dp_on && mt && mlnDirectPresentTexture((void *)mt, &dpx, &dpw, &dph);
+    uint64_t ctq1 = (ctt0) ? pf_now() : 0;
+    if (ctq0) ct_p_dp_ns += ctq1 - ctq0;
+    if (!vt && !dpres) {
         g_presfail++;
         if ((g_presfail & 63) == 1) LOG("[mln] present: no image for tex=0x%llx (frames=%u pres=%u fail=%u)\n",
                                         (unsigned long long)guest_tex_handle, g_frames, g_presents, g_presfail);
         return;
     }
     presdump_at_present();  // b272: LARECOMP_MLN_PRESDUMP (no-op unless set)
+    framedump_at_present(vt);  // b456: LARECOMP_MLN_FRAMEDUMP final presented texture
     // all MLN images live in GENERAL; device.c's vk_mln_present_image barriers GENERAL -> SHADER_READ_ONLY and blits
     uint64_t pfvt = pfo ? pf_now() : 0;
-    int pfpres = vk_mln_present_image(vt->img, vt->view, (int)VK_IMAGE_LAYOUT_GENERAL, (int)vt->w, (int)vt->h);
+    int pfpres = 0;
+    if (dpres) {
+        extern bool vk_mln_present_rgba(const uint8_t *rgba, uint32_t w, uint32_t h);
+        pfpres = vk_mln_present_rgba(dpx, dpw, dph) ? 1 : 0;
+    }
+    if (!pfpres && vt)
+        pfpres = vk_mln_present_image(vt->img, vt->view, (int)VK_IMAGE_LAYOUT_GENERAL, (int)vt->w, (int)vt->h);
     if (pfo) pf_presentvulkan_ns += pf_now() - pfvt;
+    if (ctq0) {
+        uint64_t now2 = pf_now();
+        ct_p_rgba_ns += now2 - ctq1; ct_p_pre_ns += ctq0 - ctt0;
+        ctq1 = now2;  // start of post-present section
+    }
+    {
+        static uint32_t dp_ok, dp_fb, dp_n;
+        if (dpres) dp_ok++;
+        else if (dp_on) dp_fb++;
+        if (dp_on && (++dp_n & 127) == 1)
+            LOG("[mln] direct present: ok=%u fallback=%u shown=%s\n", dp_ok, dp_fb, dpres ? "mln-direct" : "vulkan");
+    }
+    {
+        extern uint64_t g_presbrk_begin_ns, g_presbrk_record_ns, g_presbrk_end_ns, g_presbrk_submit_ns, g_presbrk_presentkhr_ns;
+        static uint64_t acc_b, acc_r, acc_e, acc_s, acc_q; static uint32_t acc_n;
+        acc_b += g_presbrk_begin_ns; acc_r += g_presbrk_record_ns; acc_e += g_presbrk_end_ns;
+        acc_s += g_presbrk_submit_ns; acc_q += g_presbrk_presentkhr_ns;
+        if (++acc_n == 16) {
+            if (ct_on()) LOG("[mln] presbrk begin=%.2fms record=%.2fms end=%.2fms(submit=%.2fms qpresent=%.2fms)\n",
+                acc_b / 16.0 / 1e6, acc_r / 16.0 / 1e6, acc_e / 16.0 / 1e6, acc_s / 16.0 / 1e6, acc_q / 16.0 / 1e6);
+            acc_b = acc_r = acc_e = acc_s = acc_q = 0; acc_n = 0;
+        }
+    }
     if (pfpres) {
         g_presents++;
-        ring_push(7, vt->w, vt->h, (uint64_t)g_frames, 0);
+        ring_push(7, vt ? vt->w : dpw, vt ? vt->h : dph, (uint64_t)g_frames, 0);
         extern uint64_t renderer_present_count(void);
         passdbg_frame_flush(renderer_present_count());      // pass debugger: write the armed frame's passdump
         passdbg_frame_arm_check(renderer_present_count());  // ... and arm the next frame on request
@@ -8587,6 +9531,7 @@ void mlnVkPresent(uint64_t guest_tex_handle) {
         g_presfail++;
     }
     mln_wb_drain(vk_completed_seq());  // b199: the frame's submission completed -> swizzle its write-backs into the heap
+    if (ctq0) ct_p_post_ns += pf_now() - ctq1;
     if ((g_presents & 15) == 1) {
         int pend = 0;
         for (int wi = 0; wi < MLN_WB_SLOTS; wi++) if (g_wb_ent[wi].busy) pend++;
@@ -8601,7 +9546,7 @@ void mlnVkPresent(uint64_t guest_tex_handle) {
             " ms={brctx=%u brnoimg=%u brnodep=%u brnosz=%u brbeg=%u clrnr=%u clrds=%u clrtex=%u cptex=%u descalloc=%u dctx=%u dnr=%u dnoshr=%u dpair=%u dpipe=%u dib=%u disp=%u} ctok=%u"
             " cs{vk=%u/%u fail=%u noprog=%u pipe=%u store=%u kb=%u pend=%d sync=%u wbfail=%u words=%u skip=%u dir=%u}"
             " csT{all=%lums prep=%lums fin=%lums drain=%lums endr=%u}\n",
-            g_presents, vt->w, vt->h, g_frames, g_presfail, g_tex_uploads, g_tex_skip_comp, g_tex_skip_fmt, g_tex_skip_size,
+            g_presents, vt ? vt->w : dpw, vt ? vt->h : dph, g_frames, g_presfail, g_tex_uploads, g_tex_skip_comp, g_tex_skip_fmt, g_tex_skip_size,
             g_npipes, mlnShaderPairCount(), mlnShaderFailCount(), g_hook_begin, g_hook_end, g_hook_draw, g_hook_dispatch,
             g_hook_clear, g_hook_uniform, g_missing, g_desc_miss, g_desc_bindless, g_desc_fix, g_low.stats.texbinds,
             g_low.stats.texdeferred, g_low.stats.draws, g_low.stats.indexed_draws, g_low.stats.scopes, g_low.stats.clears,
@@ -8717,7 +9662,16 @@ void mlnVkPresent(uint64_t guest_tex_handle) {
                 (double)g_upool_bytes / n / 1048576.0, g_upool_used, g_upool_cap, g_upool_overflow, g_upool_slots);
             g_upool_req = g_upool_hits = g_upool_bytes = g_upool_overflow = 0;
             g_upool_copies = g_upool_slots = 0;
-        LOG("[mln] perf5 kindMB const=%.2f uboslot=%.2f(n=%.0f avg=%.0f zsz=%.2f) ssbo=%.2f drv=%.2f sameplanskip=%.0f\n",
+        LOG("[mln] perfdata const=%.2f(hash%.2f copy%.2f %.2fMB n%.0f) uboslot=%.2f(n%.0f) smhash=%.2f smcopy=%.2f(%.2fMB n%.0f) big=%.2f ssbo=%.2f drv=%.2f\n",
+                pf_data_kind_ns[3] / n / u, pf_const_hash_ns / n / u, pf_const_copy_ns / n / u,
+                (double)pf_const_copy_bytes / n / 1048576.0, (double)pf_data_kind_n[3] / n,
+                pf_data_kind_ns[5] / n / u, (double)pf_data_kind_n[5] / n,
+                pf_sm_hash_ns / n / u, pf_sm_copy_ns / n / u, (double)pf_sm_copy_bytes / n / 1048576.0,
+                (double)pf_sm_copy_n / n, pf_data_kind_ns[6] / n / u, pf_data_kind_ns[7] / n / u,
+                pf_data_kind_ns[4] / n / u);
+            pf_const_hash_ns = pf_const_copy_ns = pf_const_copy_bytes = pf_sm_hash_ns = pf_sm_copy_ns = pf_sm_copy_bytes = pf_sm_copy_n = 0;
+            for (int z = 0; z < 10; z++) { pf_data_kind_ns[z] = 0; pf_data_kind_n[z] = 0; }
+            LOG("[mln] perf5 kindMB const=%.2f uboslot=%.2f(n=%.0f avg=%.0f zsz=%.2f) ssbo=%.2f drv=%.2f sameplanskip=%.0f\n",
                 (double)g_plan_kind_bytes[0] / n / 1048576.0, (double)g_plan_kind_bytes[2] / n / 1048576.0,
                 (double)g_plan_kind_bytes[4] / n,
                 (double)g_plan_kind_bytes[2] / (g_plan_kind_bytes[4] ? g_plan_kind_bytes[4] : 1),
@@ -8813,11 +9767,13 @@ void mlnVkPresent(uint64_t guest_tex_handle) {
             static uint32_t ct_print_n;
             double n = (double)ct_n, u = 1e6;
             double frame_ms = ct_frame_acc_ns / n / u;
-            LOG("[mln] cputime#%u n=%u frame=%.2fms(%.2ffps) lower=%.2f submit=%.2f present=%.2f other=%.2f\n",
+            LOG("[mln] cputime#%u n=%u frame=%.2fms(%.2ffps) lower=%.2f submit=%.2f present=%.2f other=%.2f | pres{pre=%.2f dp=%.2f rgba=%.2f post=%.2f}\n",
                 ++ct_print_n, ct_n, frame_ms, frame_ms > 0 ? 1000.0 / frame_ms : 0.0,
                 ct_lower_ns / n / u, ct_sub_ns / n / u, ct_pres_ns / n / u,
-                (double)ct_frame_acc_ns / n / u - (ct_lower_ns + ct_sub_ns + ct_pres_ns) / n / u);
+                (double)ct_frame_acc_ns / n / u - (ct_lower_ns + ct_sub_ns + ct_pres_ns) / n / u,
+                ct_p_pre_ns / n / u, ct_p_dp_ns / n / u, ct_p_rgba_ns / n / u, ct_p_post_ns / n / u);
             ct_lower_ns = ct_sub_ns = ct_pres_ns = 0;
+            ct_p_pre_ns = ct_p_dp_ns = ct_p_rgba_ns = ct_p_post_ns = 0;
             ct_frame_acc_ns = 0; ct_n = 0;
         }
     }

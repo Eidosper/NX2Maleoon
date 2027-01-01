@@ -2298,6 +2298,7 @@ static void swcap_schedule(VkCommandBuffer cb, VkImage img, uint32_t w, uint32_t
     g_swcap_issue++;
 }
 
+uint64_t g_presbrk_submit_ns, g_presbrk_presentkhr_ns;  // b463 diagnostic: vk_frame_end sub-stages
 // End rendering into the window image and present it. shot_path: also save the window image as PNG.
 void vk_frame_end(const char *shot_path) {
     if (!cur_frame.ok) return;
@@ -2349,7 +2350,9 @@ void vk_frame_end(const char *shot_path) {
     BenchPresentStages *s = cur_frame.stages.render ? &cur_frame.stages : NULL;
     if (s) s->submit = plat_now_ns();
 #endif
+    uint64_t ps0 = plat_now_ns();
     vk_submit_extra(cur_frame.acquired, done_sem[img], VK_NULL_HANDLE);
+    uint64_t ps1 = plat_now_ns();
     // b355: record the submission that actually carries the acquire-semaphore wait / done-semaphore signal.  The
     // early slot_seq set at acquire only covered the frame's first submission; frame_begin's vk_wait_seq(slot_seq[slot])
     // could then return while this frame's present submission still held acquire_sem[slot], so the semaphore was reused
@@ -2392,6 +2395,9 @@ void vk_frame_end(const char *shot_path) {
         r = vkQueuePresentKHR(g_vk.queue, &pi);
         pthread_mutex_unlock(&g_vk_queue_m);
     }
+    uint64_t ps2 = plat_now_ns();
+    g_presbrk_submit_ns = ps1 - ps0;
+    g_presbrk_presentkhr_ns = ps2 - ps1;
 #if defined(__ANDROID__) || defined(__OHOS__)
     if (s) {
         s->returned = plat_now_ns();
@@ -3644,6 +3650,7 @@ void vk_mln_count_frame(void) {
     if (vk_async_on()) __atomic_add_fetch(&g_game_frames, 1, __ATOMIC_RELAXED);
 #endif
 }
+uint64_t g_presbrk_begin_ns, g_presbrk_record_ns, g_presbrk_end_ns;  // b462 diagnostic: present sub-stage times
 bool vk_mln_present_image(VkImage img, VkImageView view, int old_layout, int src_w, int src_h) {
     if (!g_vk.dev || !g_vk.swapchain || !img || !view) return false;
 #if defined(__ANDROID__) || defined(__OHOS__)
@@ -3653,7 +3660,9 @@ bool vk_mln_present_image(VkImage img, VkImageView view, int old_layout, int src
     present_asked = plat_now_ns();
 #endif
     static const float black[4] = {0, 0, 0, 1};
+    uint64_t pb0 = plat_now_ns();
     if (!vk_frame_begin(black)) return false;
+    uint64_t pb1 = plat_now_ns();
     VkCommandBuffer cb = vk_cmd();
     image_barrier(cb, img, (VkImageLayout)old_layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     // b114: keep the image's aspect in the window: a fitted, centred rectangle with black bars (the legacy present's
@@ -3674,7 +3683,12 @@ bool vk_mln_present_image(VkImage img, VkImageView view, int old_layout, int src
         extern void menu_render(void *cmd, uint32_t target_w, uint32_t target_h);
         menu_render((void *)cb, g_vk.sc_extent.width, g_vk.sc_extent.height);
     }
+    uint64_t pb2 = plat_now_ns();
     vk_frame_end(swcap_want() ? "@swcap" : NULL);
+    uint64_t pb3 = plat_now_ns();
+    g_presbrk_begin_ns = pb1 - pb0;
+    g_presbrk_record_ns = pb2 - pb1;
+    g_presbrk_end_ns = pb3 - pb2;
     // MLN presents skip vk_present_now: count the frame here so renderer_present_count() (boot status on the loading
     // overlay, framepace, input, overlay FPS) advances just like a legacy present.
     __atomic_add_fetch(&total_frames, 1, __ATOMIC_RELAXED);
@@ -3683,6 +3697,97 @@ bool vk_mln_present_image(VkImage img, VkImageView view, int old_layout, int src
     // b112: MLN presents skipped vk_present_now / backend_present's game half - input_frame (SDL gamepad/keyboard and
     // LARECOMP_INPUT), vk_pace_frame and botw_ohos_tick never ran, so a real controller and the scripted input were both
     // dead in MLN mode. (Called unconditionally: with vk_async_on() the legacy path calls it in backend_present.)
+    present_game_half();
+#endif
+    return true;
+}
+
+// b541: MLN direct present (mln_vk.c mlnVkPresent -> here, pixels from mln_maleoon.cpp mlnDirectPresentTexture): the
+// MLN direct renderer's window image lives in the Maleoon context, not in Vulkan, and arrives as host RGBA8 pixels.
+// Upload them into a reusable Vulkan image (host-visible staging buffer + vkCmdCopyBufferToImage recorded in this
+// frame's own command buffer, rendering suspended around the copy) and compose it into the swapchain image exactly
+// like vk_mln_present_image: aspect-fitted, centred viewport, present shader, runtime menu, vk_frame_end.
+bool vk_mln_present_rgba(const uint8_t *rgba, uint32_t w, uint32_t h) {
+    if (!g_vk.dev || !g_vk.swapchain || !rgba || !w || !h) return false;
+    static VkImage up_img;
+    static VmaAllocation up_mem;
+    static VkImageView up_view;
+    static uint32_t up_w, up_h;
+    static VkBuffer sbuf;
+    static VmaAllocation smem;
+    static uint8_t *sptr;
+    static VkDeviceSize scap;
+    static uint64_t up_seq;  // present submission that last sampled up_img (waited before rewriting it)
+    if (up_w != w || up_h != h) {
+        if (up_img) {
+            vkDeviceWaitIdle(g_vk.dev);
+            vkDestroyImageView(g_vk.dev, up_view, NULL);
+            vmaDestroyImage(g_vk.vma, up_img, up_mem);
+            up_img = VK_NULL_HANDLE; up_view = VK_NULL_HANDLE; up_mem = VK_NULL_HANDLE;
+        }
+        VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
+                                .format = VK_FORMAT_R8G8B8A8_UNORM, .extent = {w, h, 1}, .mipLevels = 1, .arrayLayers = 1,
+                                .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+                                .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                                .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
+        VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO};
+        if (vmaCreateImage(g_vk.vma, &ci, &ai, &up_img, &up_mem, NULL) != VK_SUCCESS) return false;
+        VkImageViewCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = up_img,
+                                    .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = VK_FORMAT_R8G8B8A8_UNORM,
+                                    .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+        if (vkCreateImageView(g_vk.dev, &vi, NULL, &up_view) != VK_SUCCESS) return false;
+        up_w = w; up_h = h;
+    }
+    VkDeviceSize bytes = (VkDeviceSize)w * h * 4;
+    if (scap < bytes) {
+        if (sbuf) { vkDeviceWaitIdle(g_vk.dev); vmaDestroyBuffer(g_vk.vma, sbuf, smem); sbuf = VK_NULL_HANDLE; sptr = NULL; scap = 0; }
+        VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = bytes,
+                                 .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT};
+        VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+                                      .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT};
+        VmaAllocationInfo info;
+        if (vmaCreateBuffer(g_vk.vma, &bi, &ai, &sbuf, &smem, &info) != VK_SUCCESS) return false;
+        sptr = (uint8_t *)info.pMappedData; scap = bytes;
+    }
+    if (up_seq) { vk_wait_seq(up_seq); up_seq = 0; }  // previous direct present finished sampling up_img / reading sbuf
+    memcpy(sptr, rgba, (size_t)bytes);
+    vmaFlushAllocation(g_vk.vma, smem, 0, bytes);
+#if defined(__ANDROID__) || defined(__OHOS__)
+    present_asked = plat_now_ns();
+#endif
+    static const float black[4] = {0, 0, 0, 1};
+    uint64_t pb0 = plat_now_ns();
+    if (!vk_frame_begin(black)) return false;
+    uint64_t pb1 = plat_now_ns();
+    vk_frame_suspend();
+    VkCommandBuffer cb = vk_cmd();
+    image_barrier(cb, up_img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    VkBufferImageCopy rg = {.bufferOffset = 0, .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {w, h, 1}};
+    vkCmdCopyBufferToImage(cb, sbuf, up_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &rg);
+    image_barrier(cb, up_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    vk_frame_resume();
+    {
+        cb = vk_cmd();
+        double ew = g_vk.sc_extent.width, eh = g_vk.sc_extent.height;
+        double fit = ew / (double)w < eh / (double)h ? ew / (double)w : eh / (double)h;
+        float vw = (float)(w * fit), vh = (float)(h * fit);
+        VkViewport vp = {(float)((ew - vw) * 0.5), (float)((eh - vh) * 0.5), vw, vh, 0.0f, 1.0f};
+        vkCmdSetViewport(cb, 0, 1, &vp);
+        extern void vk_present_image_copy(VkCommandBuffer cb, VkImageView src);
+        vk_present_image_copy(cb, up_view);
+        extern void menu_render(void *cmd, uint32_t target_w, uint32_t target_h);
+        menu_render((void *)cb, g_vk.sc_extent.width, g_vk.sc_extent.height);
+    }
+    uint64_t pb2 = plat_now_ns();
+    vk_frame_end(swcap_want() ? "@swcap" : NULL);
+    uint64_t pb3 = plat_now_ns();
+    up_seq = slot_seq[slot];
+    g_presbrk_begin_ns = pb1 - pb0;
+    g_presbrk_record_ns = pb2 - pb1;
+    g_presbrk_end_ns = pb3 - pb2;
+    __atomic_add_fetch(&total_frames, 1, __ATOMIC_RELAXED);
+#if defined(__ANDROID__) || defined(__OHOS__)
+    if (vk_async_on()) __atomic_add_fetch(&g_game_frames, 1, __ATOMIC_RELAXED);
     present_game_half();
 #endif
     return true;

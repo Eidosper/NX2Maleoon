@@ -242,6 +242,16 @@ static int subs_count(void) {
 }
 static void ss_forget(void);
 static uint64_t submit_seq;  // last submitted
+// b465: MLN command-cache hooks.  While an override CB is set, every vk_cmd() call records into it instead of the
+// current submission slot's main buffer; the cached CB is then submitted ahead of the live main buffer (which carries
+// compute replay, write-back copies and the window pass).  A transient hook lets the cache keep VB/IB/UBO snapshots
+// in a persistent per-entry buffer instead of the per-submission transient arena.
+VkCommandBuffer g_vk_cmd_override_cb;
+VkCommandBuffer g_vk_pre_cb;
+VkSpan (*g_vk_transient_hook)(uint64_t size, uint64_t align, const void *copy_src, int is_copy);
+extern void mlnCmdCacheInvalidateAll(const char *why);
+void vk_set_cmd_override(VkCommandBuffer cb) { g_vk_cmd_override_cb = cb; if (cb) ss_forget(); }
+void vk_set_pre_cb(VkCommandBuffer cb) { g_vk_pre_cb = cb; }
 static uint32_t ds_obj_epoch = 1;  // bumped when a transient chunk or heap buffer a descriptor may point at is destroyed
 extern uint32_t vk_view_gen;  // (textures.c: bumped whenever a cached image view may be destroyed)
 static int set_batch_mode_get(void);  // (defined with the descriptor set allocator)
@@ -1081,6 +1091,7 @@ static void upload_begin_barrier(VkCommandBuffer cb) {
     vk_full_barrier(cb);
 }
 VkCommandBuffer vk_cmd(void) {
+    if (g_vk_cmd_override_cb) return g_vk_cmd_override_cb;
     if (cpu_probe_on()) cp.vkcmd_calls++;
     // (C4) Fast path: sub() only changes when a submission is issued or the frame slot rotates. Reuse the slot pointer
     // while both are unchanged; the full checks still run on every boundary. LARECOMP_VKCMD_FAST=1 gates it.
@@ -1366,7 +1377,7 @@ static VkResult qsubmit_one(const VkSubmitInfo2 *si, VkFence fence) {
 #define SUBMIT_Q 32
 typedef struct {
     VkSubmitInfo2 si;
-    VkCommandBufferSubmitInfo cbs[2];
+    VkCommandBufferSubmitInfo cbs[16];
     VkSemaphoreSubmitInfo sig[2];
     VkSemaphoreSubmitInfo wt;
     VkFence fence;
@@ -1453,6 +1464,7 @@ static bool dchain;              // the last GPU work recorded was a dispatch; s
 static VkCommandBuffer dchain_cb;
 static bool dchain_after;        // that dispatch's barrier after it is still owed
 
+void vk_arena_flush_pending(void);
 void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra) {
     (void)extra;
     uint64_t st0 = prof ? plat_now_ns() : 0;
@@ -1465,6 +1477,7 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
 #if defined(__ANDROID__) || defined(__OHOS__)
     ga_flush_dirty();  // (the arena's CPU writes, before the GPU reads them)
 #endif
+    vk_arena_flush_pending();  // b460: flush host-cached transient arenas before submit
     if (s->upload_begun) {
         vk_full_barrier(s->upload);  // uploads complete before anything in the main buffer reads them
         VK_CHECK(vkEndCommandBuffer(s->upload));
@@ -1479,6 +1492,11 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
         dchain_after = false;
     }
     dchain = false;
+    if (g_vk_pre_cb) {  // b465: cached MLN game command buffer, before the live main buffer (compute/writeback/present)
+        cbs[n++] = (VkCommandBufferSubmitInfo){.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
+                                                .commandBuffer = g_vk_pre_cb};
+        g_vk_pre_cb = VK_NULL_HANDLE;
+    }
 #if defined(__ANDROID__) || defined(__OHOS__)
     if (vk_counter_mode() == 2 && cq[cur_sub].pool) {  // the submission's end (cq_resolve: the idle between submissions)
         vkCmdWriteTimestamp2(s->main, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, cq[cur_sub].pool, CQ_MAX + 1);
@@ -1971,6 +1989,7 @@ static int arena_enabled(void) {
     }
     return arena_env;
 }
+static int g_arena_cached_mode;  // b460: host-cached transient arena experiment
 static VkSpan arena_transient(uint64_t size, uint64_t align, uint64_t pending) {
     if (size > arena_max_alloc_bytes()) return (VkSpan){0};
     int a = cur_sub % arena_n();
@@ -1984,6 +2003,12 @@ static VkSpan arena_transient(uint64_t size, uint64_t align, uint64_t pending) {
         VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO,
                                       .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT};
         if (getenv("LARECOMP_VK_RING_SYSMEM")) ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+        // b460 experiment: host-cached (write-back) transient arenas need an explicit flush at submit; the CPU
+        // memcpy into them is much faster than write-combined, at the cost of one vmaFlushAllocation per submission.
+        static int arena_cached = -1;
+        if (arena_cached < 0) { const char *e = getenv("LARECOMP_VK_ARENA_CACHED"); arena_cached = e && *e && atoi(e) != 0; }
+        if (arena_cached) ai.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+        g_arena_cached_mode = arena_cached;
         VmaAllocationInfo info;
         VK_CHECK(vmaCreateBuffer(g_vk.vma, &bi, &ai, &A->buf, &A->mem, &info));
         A->ptr = info.pMappedData;
@@ -2004,7 +2029,16 @@ static VkSpan arena_transient(uint64_t size, uint64_t align, uint64_t pending) {
     return (VkSpan){A->buf, off, A->ptr + off};
 }
 
+void vk_arena_flush_pending(void) {
+    if (!g_arena_cached_mode || !arena_enabled()) return;
+    uint64_t pending = vk_pending_seq();
+    for (int i = 0; i < arena_n(); i++) {
+        TransArena *A = &tarenas[i];
+        if (A->init && A->seq == pending && A->used) vmaFlushAllocation(g_vk.vma, A->mem, 0, A->used);
+    }
+}
 VkSpan vk_transient(uint64_t size, uint64_t align) {
+    if (g_vk_transient_hook) return g_vk_transient_hook(size, align, NULL, 0);
     if (align < 16) align = 16;
     uint64_t pending = vk_pending_seq();
     if (arena_enabled()) {
@@ -2087,6 +2121,7 @@ void vk_readback_ready(uint64_t size) {
 }
 
 VkSpan vk_transient_copy(const void *data, uint64_t size, uint64_t align) {
+    if (g_vk_transient_hook) return g_vk_transient_hook(size ? size : 16, align, data, 1);
     VkSpan s = vk_transient(size ? size : 16, align);
     if (size) memcpy(s.ptr, data, size);
     return s;
@@ -6117,6 +6152,7 @@ static void pipe_evict(void) {
     if (!oom && live <= keep) { bench_elapsed(BP_EVICT_NS, evict_start); return; }
     uint64_t done = vk_completed_seq();
     int target = oom ? live * 3 / 4 : keep * 4 / 5, gone = 0;
+    if (live > target) mlnCmdCacheInvalidateAll("pipeline evict");
     // oldest first: two passes, the unused for 2 minutes, then for 30 s
     static const uint32_t ages[2] = {120, 30};  // (s)
     for (int pass = 0; pass < 2 && live > target; pass++) {
@@ -6147,7 +6183,9 @@ static Pipe *pw_pending;
 #endif
 
 // ---- freeing programs and their pipelines (render thread; nothing building with them, the GPU done with them)
+extern void mlnCmdCacheInvalidateAll(const char *why);
 static void pipe_free(Pipe *pp) {
+    mlnCmdCacheInvalidateAll("pipeline freed");
     if (pp == last_pipeline) last_pipeline = NULL;
 #if defined(__ANDROID__) || defined(__OHOS__)
     if (pp == pw_pending) pw_pending = NULL;
@@ -6163,6 +6201,7 @@ static void pipe_free(Pipe *pp) {
 
 // (a graphics program; compute ones: cs_free)
 static void prog_free(Prog *p) {
+    mlnCmdCacheInvalidateAll("program freed");
     if (p == last_prog) last_prog = NULL;
     long long mg0 = vk_mnow();
     if (p->vs) vkDestroyShaderModule(g_vk.dev, p->vs, NULL);

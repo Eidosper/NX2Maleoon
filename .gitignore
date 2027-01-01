@@ -28,8 +28,23 @@ doc/签名指南.md
 # 协作者交接包解压目录（RzdNX-handover-v231.tar.gz → /Cowork/，只读参考，不进 Git）
 /Cowork/
 
-# Release 安装器筹备目录（仅 release 使用：内置 HAP / 集成工具 / 签名材料 / 打包产物）
-/installation/
+# Release 安装器：本体（src / docs / design / 启动脚本）随仓库开源；
+# 以下为本机运行配置、提取缓存、构建/解包产物与随包二进制，不进 Git：
+/installation/config.json
+/installation/library.json
+/installation/icons/
+/installation/build/
+/installation/work/
+/installation/dist/
+/installation/hap/
+/installation/tools/
+/installation/_sketch_*/
+__MACOSX/
+.DS_Store
+Thumbs.db
+
+# 项目历程视频分镜素材（本地产物，不进 Git；见 videocut/README.md）
+/videocut/
 
 # 本机配置与签名/补丁产物
 nx2m.local.json
@@ -43,3 +58,13 @@ nx2m.local.json
 
 __pycache__/
 *.pyc
+
+# 手机前端（制作中，暂不进 Git）
+/frontend/
+
+# 本机临时文件 / 协作文档 / 大型参考项目，不进 Git
+/.workbuddy/
+/60
+/_scanlog.py
+/*.miora
+/马良架构参考项目/

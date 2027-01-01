@@ -16,6 +16,7 @@ uint32_t mlnVkMissingCount(void);
 struct MlnCmdBuffer;
 uint32_t mlnVkLower(struct MlnCmdBuffer *cb);
 void mlnVkSubmitFrame(void);                          // end the MLN frame (close dynamic rendering, count the frame)
+void mlnVkSubmitFrameCBs(struct MlnCmdBuffer **cbs, uint32_t n);  // b465: lower or replay a whole submit list
 void mlnVkPresent(uint64_t guest_tex_handle);         // present one MLN texture through the platform swapchain  // lower a finalized MLN command buffer through the Vulkan hooks
 
 #ifdef __cplusplus

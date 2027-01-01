@@ -262,11 +262,22 @@ MSHIM(nvnQueueSubmitCommands) {
         unlock_lower = (!e || !*e) ? 1 : atoi(e) != 0;
     }
     if (!unlock_lower || n > 256) {
+        if (n > 256) {
+            for (uint32_t i = 0; i < n; i++) {
+                MlnCmdBuffer *cb = mlnShimResolveCmd(h[i]);
+                if (cb) mlnVkLower(cb);
+            }
+            mlnVkSubmitFrame();
+            mlnShimCmdUnlock();
+            return;
+        }
+        MlnCmdBuffer *cbs[256];
+        uint32_t nc = 0;
         for (uint32_t i = 0; i < n; i++) {
             MlnCmdBuffer *cb = mlnShimResolveCmd(h[i]);
-            if (cb) mlnVkLower(cb);
+            if (cb) cbs[nc++] = cb;
         }
-        mlnVkSubmitFrame();
+        mlnVkSubmitFrameCBs(cbs, nc);
         mlnShimCmdUnlock();
         return;
     }
@@ -286,8 +297,7 @@ MSHIM(nvnQueueSubmitCommands) {
         mlnShimCmdUnlock();
         {
             mlnLowerLock();
-            for (uint32_t i = 0; i < nc; i++) mlnVkLower(cbs[i]);
-            mlnVkSubmitFrame();
+            mlnVkSubmitFrameCBs(cbs, nc);
             mlnLowerUnlock();
         }
         if (nc) {

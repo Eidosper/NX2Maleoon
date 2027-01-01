@@ -2,8 +2,8 @@
 #
 #   nx2m status [json]              shell status (pulled from filesDir/nx2m_status.json)
 #   nx2m launch                     aa start the shell (no game start)
-#   nx2m start -Backend nvn|mln [-EnvExtra "K=V ..."] [-TimeoutSec N]
-#   nx2m run   -Backend nvn|mln [-SavePoint <name>] [-EnvExtra "K=V ..."] [-MinFrames N] [-TimeoutSec N]
+#   nx2m start -Backend nvn|vulkan|mln [-EnvExtra "K=V ..."] [-TimeoutSec N]
+#   nx2m run   -Backend nvn|vulkan|mln [-SavePoint <name>] [-EnvExtra "K=V ..."] [-MinFrames N] [-TimeoutSec N]
 #                                   force-stop -> aa start -> (restore save point) -> start game -> wait frames >= MinFrames
 #   nx2m saves                      list local save snapshots (work\saves\<name>) and the device's current save / save-points
 #   nx2m snap <name>                snapshot files/save -> files/save-points/<name> (in the app) + mirror to work\saves\<name>

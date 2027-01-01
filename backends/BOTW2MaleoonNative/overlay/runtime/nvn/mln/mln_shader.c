@@ -7,6 +7,7 @@
 // the default when the game never calls nvnDeviceSetDepthMode: NVN clip z in [-1,1]), and attr_kind per attribute
 // (float / sint / uint inputs), which the vertex shader input declarations need.
 #include "mln_shader.h"
+#include "mln_maleoon.h"
 #include "../vulkan/vk.h"
 #include "../vulkan/shaders.h"
 #include "../maxwell/shader.h"
@@ -22,6 +23,8 @@
 
 // b83: without a prototype the call returns int and the pointer gets truncated to 32 bits (crash at first use)
 extern const char *rt_data_root(void);
+// b619: direct-backend switch (mln_maleoon.cpp); the vertex textureSize table rewrite is for the MLN direct renderer only
+int mlnDirectShadowEnabled(void);
 
 // b79: LARECOMP_MLN_SAVE_GLSL=1 dumps every translated MLN shader's GLSL into <rt_data_root()>/build/glsl/<code>_<vs|fs>.glsl
 // (same layout/name as legacy exec.c save_glsl, so the legacy dump tooling works)
@@ -227,6 +230,112 @@ static char *glsl_dbg_patch(const char *src, int stage, uint64_t code) {
                                 cur = glsl_dbg_chain(cur, "c0[2] = as_f(r2);", "c0[2] = as_f(as_u(v1[2]));");
                                 cur = glsl_dbg_chain(cur, "c0[3] = as_f(r3);", "c0[3] = 1.0;");
                                 cur = glsl_dbg_chain(cur, "if (ltint[0].w > 0.0f)", "if (false)");
+                            } else if (!strcmp(mode, "texprobe")) {
+                                // b489: right after the atlas sample -> R = sampled alpha, G = sampled red,
+                                // B = layer-count code (0.25 = 1 layer, 0.5 = 0 layers, 0.75 = other)
+                                cur = glsl_dbg_chain(cur ? cur : strdup(src), "r3 = as_u(t[3]);",
+                                                     "r3 = as_u(t[3]);\n      { ivec3 tsz_ = tsize0(0); c0 = vec4(t[3], t[0], (tsz_.z == 1) ? 0.25 : ((tsz_.z == 0) ? 0.5 : 0.75), 1.0); return; }");
+                            } else if (!strcmp(mode, "texlod")) {
+                                // b489: explicit textureLod(..., 0.0) at the interpolated uv, layer 0 (no implicit LOD)
+                                cur = glsl_dbg_chain(cur ? cur : strdup(src), "r2 = uint(clamp(roundEven(uintBitsToFloat(r6)), 0.0f, 65535.0f));",
+                                                     "r2 = uint(clamp(roundEven(uintBitsToFloat(r6)), 0.0f, 65535.0f));\n      { vec4 tl_ = textureLod(t0, vec3(uintBitsToFloat(r3), uintBitsToFloat(r0), 0.0), 0.0); c0 = vec4(tl_[3], tl_[0], 1.0, 1.0); return; }");
+                            } else if (!strcmp(mode, "m2")) {
+                                // b546: constant output, same SPIR-V structure/bindings as the original (no ltint rewrite -> layout unchanged).
+                                // Does the 480 MRT2 pipeline write AT ALL when the FS result no longer depends on the math?
+                                cur = glsl_dbg_chain(cur ? cur : strdup(src), "c0[0] = as_f(r0);", "c0[0] = 1.0;");
+                                cur = glsl_dbg_chain(cur, "c0[1] = as_f(r1);", "c0[1] = 0.0;");
+                                cur = glsl_dbg_chain(cur, "c0[2] = as_f(r2);", "c0[2] = 1.0;");
+                                cur = glsl_dbg_chain(cur, "c0[3] = as_f(r3);", "c0[3] = 1.0;");
+                            } else if (!strcmp(mode, "m3")) {
+                                // b546: cb3 read-back probe: write cb3[0][0] / cb3[1][3] / cb3[1][0] straight to c0 (bitcast identity,
+                                // 8-bit readback of the HDR buffer is approximate but "nonzero" vs "zero" is decisive).
+                                cur = glsl_dbg_chain(cur ? cur : strdup(src), "c0[0] = as_f(r0);", "c0[0] = uintBitsToFloat(cb3[0][0]);");
+                                cur = glsl_dbg_chain(cur, "c0[1] = as_f(r1);", "c0[1] = uintBitsToFloat(cb3[1][3]);");
+                                cur = glsl_dbg_chain(cur, "c0[2] = as_f(r2);", "c0[2] = uintBitsToFloat(cb3[1][0]);");
+                                cur = glsl_dbg_chain(cur, "c0[3] = as_f(r3);", "c0[3] = 1.0;");
+                            } else if (!strcmp(mode, "m4")) {
+                                // b547: dump the sampled texture (before the math) straight to c0
+                                cur = glsl_dbg_chain(cur ? cur : strdup(src), "r0 = as_u(t[0]);",
+                                                     "c0 = vec4(t[0], t[1], t[2], t[3]); return;\n      r0 = as_u(t[0]);");
+                            } else if (!strcmp(mode, "at05")) {
+                                // b623: override the foliage alpha-test threshold (cb7[38][1]) with a literal 0.5 (CB value probe)
+                                cur = glsl_dbg_chain(cur ? cur : strdup(src), "uintBitsToFloat(cb7[38][1])", "(0.5f)");
+                            } else if (!strcmp(mode, "at005")) {
+                                // b629: threshold sweep: 0.05 (how much of the card passes if the threshold is tiny?)
+                                cur = glsl_dbg_chain(cur ? cur : strdup(src), "uintBitsToFloat(cb7[38][1])", "(0.05f)");
+                            } else if (!strcmp(mode, "at025")) {
+                                // b629: threshold sweep: 0.25
+                                cur = glsl_dbg_chain(cur ? cur : strdup(src), "uintBitsToFloat(cb7[38][1])", "(0.25f)");
+                            } else if (!strcmp(mode, "atneg")) {
+                                // b630: threshold -1.0 => the alpha-test discard can never trigger (isolates discard vs shading)
+                                cur = glsl_dbg_chain(cur ? cur : strdup(src), "uintBitsToFloat(cb7[38][1])", "(-1.0f)");
+                            } else if (!strcmp(mode, "lod0")) {
+                                // b627: force the foliage alpha sample to explicit LOD 0 (diagnose implicit-LOD/mip averaging)
+                                cur = glsl_dbg_chain(cur ? cur : strdup(src),
+                                                     "vec4 t = texture(t0, vec2(uintBitsToFloat(r15), uintBitsToFloat(r17)));",
+                                                     "vec4 t = textureLod(t0, vec2(uintBitsToFloat(r15), uintBitsToFloat(r17)), 0.0);");
+                            } else if (!strcmp(mode, "uvs2")) {
+                                // b627: scale the foliage UVs x2 (diagnose UV scale / tiling mismatch)
+                                cur = glsl_dbg_chain(cur ? cur : strdup(src), "vec2(uintBitsToFloat(r15), uintBitsToFloat(r17))",
+                                                     "(vec2(uintBitsToFloat(r15), uintBitsToFloat(r17)) * 2.0)");
+                            } else if (!strcmp(mode, "aout")) {
+                                // b628: visualize the sampled t0 alpha (whole card, no discard): write alpha to all MRT outputs
+                                cur = glsl_dbg_chain(cur ? cur : strdup(src), "r0 = as_u(t[3]);",
+                                                     "r0 = as_u(t[3]);\n      { float av_ = uintBitsToFloat(r0); c0 = vec4(av_, av_, av_, 1.0); c1 = vec4(av_, av_, av_, 1.0); c3 = vec4(av_, av_, av_, 1.0); return; }");
+                            } else if (!strcmp(mode, "c1yneg")) {
+                                // b638: no-discard + paint c1 yellow => shows the full geometric coverage of the main pass
+                                cur = glsl_dbg_chain(cur ? cur : strdup(src), "uintBitsToFloat(cb7[38][1])", "(-1.0f)");
+                                cur = glsl_dbg_chain(cur, "c1[0] = as_f(r4);", "c1[0] = 1.0;");
+                                cur = glsl_dbg_chain(cur, "c1[1] = as_f(r5);", "c1[1] = 1.0;");
+                                cur = glsl_dbg_chain(cur, "c1[2] = as_f(r6);", "c1[2] = 0.0;");
+                            } else if (!strcmp(mode, "c1y")) {
+                                // b636: paint MRT c1 yellow (keep c0/c3) -> which G-buffer channel carries the foliage color?
+                                cur = glsl_dbg_chain(cur ? cur : strdup(src), "c1[0] = as_f(r4);", "c1[0] = 1.0;");
+                                cur = glsl_dbg_chain(cur, "c1[1] = as_f(r5);", "c1[1] = 1.0;");
+                                cur = glsl_dbg_chain(cur, "c1[2] = as_f(r6);", "c1[2] = 0.0;");
+                            } else if (!strcmp(mode, "c3m")) {
+                                // b636: paint MRT c3 magenta (keep c0/c1)
+                                cur = glsl_dbg_chain(cur ? cur : strdup(src), "c3[0] = as_f(r8);", "c3[0] = 1.0;");
+                                cur = glsl_dbg_chain(cur, "c3[1] = as_f(r9);", "c3[1] = 0.0;");
+                                cur = glsl_dbg_chain(cur, "c3[2] = as_f(r10);", "c3[2] = 1.0;");
+                            } else if (!strcmp(mode, "t1v")) {
+                                // b631: visualize sampled t1 (r2,r3 = t1.rg) to all MRT outputs
+                                cur = glsl_dbg_chain(cur ? cur : strdup(src), "r3 = as_u(t[1]);",
+                                                     "r3 = as_u(t[1]);\n      { vec3 q_ = clamp(vec3(uintBitsToFloat(r2), uintBitsToFloat(r3), 0.0), 0.0, 1.0); c0 = vec4(q_, 1.0); c1 = vec4(q_, 1.0); c3 = vec4(q_, 1.0); return; }");
+                            } else if (!strcmp(mode, "t2v")) {
+                                // b631: visualize sampled t2 (r0,r1,r8 = t2.rgb) to all MRT outputs
+                                cur = glsl_dbg_chain(cur ? cur : strdup(src), "r8 = as_u(t[2]);",
+                                                     "r8 = as_u(t[2]);\n      { vec3 q_ = clamp(vec3(uintBitsToFloat(r0), uintBitsToFloat(r1), uintBitsToFloat(r8)), 0.0, 1.0); c0 = vec4(q_, 1.0); c1 = vec4(q_, 1.0); c3 = vec4(q_, 1.0); return; }");
+                            } else if (!strcmp(mode, "t3v")) {
+                                // b631: visualize sampled t3 (r4,r5,r6 = t3.rgb, RGBA32F) compressed x/(1+|x|)
+                                cur = glsl_dbg_chain(cur ? cur : strdup(src), "r6 = as_u(t[2]);",
+                                                     "r6 = as_u(t[2]);\n      { vec3 q_ = vec3(uintBitsToFloat(r4), uintBitsToFloat(r5), uintBitsToFloat(r6)); q_ = q_ / (1.0 + abs(q_)); c0 = vec4(q_, 1.0); c1 = vec4(q_, 1.0); c3 = vec4(q_, 1.0); return; }");
+                            } else if (!strcmp(mode, "t1dbg") || !strcmp(mode, "t1lod0")) {
+                                // b588: dump the SECOND sampler (t1 = D207 bloom pyramid) to c0.  No early return
+                                // (early return inside the do{}while produced an all-zero frame on Maleoon): keep the
+                                // original flow and override the final outputs from a dbg_t1 temp.
+                                int lod0 = !strcmp(mode, "t1lod0");
+                                cur = glsl_dbg_chain(cur ? cur : strdup(src), "uint r0 = 0u;",
+                                                     "uint r0 = 0u; vec3 dbg_t1 = vec3(0.0);");
+                                if (lod0)
+                                    cur = glsl_dbg_chain(cur, "r2 = as_u(t[0]);",
+                                                         "{ vec4 tv_ = textureLod(t1, vec2(uintBitsToFloat(r4), uintBitsToFloat(r5)), 0.0); dbg_t1 = vec3(tv_[0], tv_[1], tv_[2]); }\n      r2 = as_u(t[0]);");
+                                else
+                                    cur = glsl_dbg_chain(cur, "r2 = as_u(t[0]);",
+                                                         "dbg_t1 = vec3(t[0], t[1], t[2]);\n      r2 = as_u(t[0]);");
+                                cur = glsl_dbg_chain(cur, "c0[0] = as_f(r0);\n  c0[1] = as_f(r1);\n  c0[2] = as_f(r2);\n  c0[3] = as_f(r3);",
+                                                     "c0[0] = clamp(dbg_t1.x, 0.0, 1e6) / (1.0 + clamp(dbg_t1.x, 0.0, 1e6));\n  c0[1] = clamp(dbg_t1.y, 0.0, 1e6) / (1.0 + clamp(dbg_t1.y, 0.0, 1e6));\n  c0[2] = clamp(dbg_t1.z, 0.0, 1e6) / (1.0 + clamp(dbg_t1.z, 0.0, 1e6));\n  c0[3] = 1.0f;");
+                                cur = glsl_dbg_chain(cur, "if (ltint[0].w > 0.0f)", "if (false)");
+                            } else if (!strcmp(mode, "m5")) {
+                                // b547: constant texture (100,100,100,0) -> run the real math on known input
+                                cur = glsl_dbg_chain(cur ? cur : strdup(src), "vec4 t = texture(t0, vec2(uintBitsToFloat(r2), uintBitsToFloat(r3)));",
+                                                     "vec4 t = vec4(100.0, 100.0, 100.0, 0.0);");
+                            } else if (!strcmp(mode, "m6")) {
+                                // b547: intermediates: R = luma r6, G = saturate factor r7, B = scale r10
+                                cur = glsl_dbg_chain(cur ? cur : strdup(src), "c0[0] = as_f(r0);", "c0[0] = uintBitsToFloat(r6);");
+                                cur = glsl_dbg_chain(cur, "c0[1] = as_f(r1);", "c0[1] = uintBitsToFloat(r7);");
+                                cur = glsl_dbg_chain(cur, "c0[2] = as_f(r2);", "c0[2] = uintBitsToFloat(r10);");
+                                cur = glsl_dbg_chain(cur, "c0[3] = as_f(r3);", "c0[3] = 1.0;");
                             }
                         } else {
                             if (!strcmp(mode, "fullscreen")) {
@@ -299,6 +408,28 @@ static char *glsl_dbg_patch(const char *src, int stage, uint64_t code) {
                                                      "float cx_ = float(gl_InstanceIndex % 16u) * 0.12 - 0.9; "
                                                      "float cy_ = 0.7 - float(gl_InstanceIndex / 16u) * 0.32; "
                                                      "gl_Position = vec4(cx_ + a0[0] * 0.07, cy_ + a0[1] * 0.12, 0.0, 1.0); }");
+                            } else if (!strcmp(mode, "state5")) {  // b486: direct GMap/GFast constant-index read probe. R: gmap[32].x==1(0.9)/0(0.3)/other(0.6); G: gmap[0].x>0x80000000(0.9)/0(0.3)/other(0.6); B: gfast_.w[1024] in (1,1000)(0.9)/0(0.3)/other(0.6)
+                                cur = glsl_dbg_chain(cur ? cur : strdup(src), "gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5f;",
+                                                     "{ uint c_ = gmap[32].x; uint lx_ = gmap[0].x; float fw_ = uintBitsToFloat(gfast_.w[1024u]); "
+                                                     "float r_ = (c_ == 1u) ? 0.9 : (c_ == 0u ? 0.3 : 0.6); "
+                                                     "float g_ = (lx_ > 0x80000000u) ? 0.9 : (lx_ == 0u ? 0.3 : 0.6); "
+                                                     "float b_ = (fw_ > 1.0f && fw_ < 1000.0f) ? 0.9 : (fw_ == 0.0f ? 0.3 : 0.6); "
+                                                     "v0 = vec4(r_, g_, b_, 1.0); "
+                                                     "float cx_ = float(gl_InstanceIndex % 16u) * 0.12 - 0.9; float cy_ = 0.7 - float(gl_InstanceIndex / 16u) * 0.32; "
+                                                     "gl_Position = vec4(cx_ + a0[0] * 0.07, cy_ + a0[1] * 0.12, 0.0, 1.0); }");
+                            } else if (!strcmp(mode, "state4")) {  // b485: font VS glyph-record leak: R=lookup state (0.5 hit / 0.9 miss / 0.1 range-bad), G=enc(w0/64), B=enc(w1/64)
+                                cur = glsl_dbg_chain(cur ? cur : strdup(src), "  gl_Position = vec4(0, 0, 0, 1);\n",
+                                                     "  gl_Position = vec4(0, 0, 0, 1);\n  vec4 grec_ = vec4(0.0, 0.0, 0.0, 3.0);\n");
+                                cur = glsl_dbg_chain(cur, "void main() {", "float encx_(float v){ return 0.5 + 0.5 * sign(v) * log(1.0 + abs(v)) / 11.5129; }\nvoid main() {");
+                                cur = glsl_dbg_chain(cur,
+                                    "      r7 = fw != 0xFFFFFFFFu ? gfast_.w[fw + 3u] : ok ? gmem_.w[uint(ga >> 2) + 3u] : 0u;\n",
+                                    "      r7 = fw != 0xFFFFFFFFu ? gfast_.w[fw + 3u] : ok ? gmem_.w[uint(ga >> 2) + 3u] : 0u;\n"
+                                    "      grec_ = vec4(uintBitsToFloat(r4), uintBitsToFloat(r5), uintBitsToFloat(r6), fw != 0xFFFFFFFFu ? 1.0 : (ok ? 2.0 : 0.0));\n");
+                                cur = glsl_dbg_chain(cur, "gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5f;",
+                                                     "{ float st_ = (grec_.w == 1.0) ? 0.5 : ((grec_.w == 2.0) ? 0.9 : 0.1); "
+                                                     "v0 = vec4(st_, encx_(grec_.x / 64.0), encx_(grec_.y / 64.0), 1.0); "
+                                                     "float cx_ = float(gl_InstanceIndex % 16u) * 0.12 - 0.9; float cy_ = 0.7 - float(gl_InstanceIndex / 16u) * 0.32; "
+                                                     "gl_Position = vec4(cx_ + a0[0] * 0.07, cy_ + a0[1] * 0.12, 0.0, 1.0); }");
                             } else if (!strcmp(mode, "state3")) {  // b241: odd instances encode ndc/w via v0; even instances encode raw a0.xyz (sanity: gradient within marker)
                                 cur = glsl_dbg_chain(cur ? cur : strdup(src), "  gl_Position = vec4(0, 0, 0, 1);\n",
                                                      "  gl_Position = vec4(0, 0, 0, 1);\n  float gpx_ = 0.0, gpy_ = 0.0, gpz_ = 0.0, gpw_ = 0.0;\n");
@@ -367,6 +498,28 @@ static char *glsl_dbg_patch(const char *src, int stage, uint64_t code) {
                                 cur = glsl_dbg_chain(cur ? cur : strdup(src),
                                                      "gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5f;",
                                                      "gl_Position = vec4(a0[0] * 2.0 - 1.0, a0[1] * 2.0 - 1.0, 0.0, 1.0);");
+                            } else if (!strcmp(mode, "xyreg")) {  // b479: UI-quad VS (9e7b3357): rebuild gl_Position from the clip regs (r12=x,r13=y,r11=w) at the anchor
+                                cur = glsl_dbg_chain(cur ? cur : strdup(src),
+                                                     "gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5f;",
+                                                     "gl_Position = vec4(uintBitsToFloat(r12) + uintBitsToFloat(r11) * uintBitsToFloat(cb13[0][0]), uintBitsToFloat(r13), 0.0, 1.0);");
+                            } else if (!strcmp(mode, "capv")) {  // b479: UI-quad VS: encode clip regs into v1 (use with fs:uv) over a fullscreen quad: v1=(x_ndc*.25+.5, y_ndc*.25+.5, w*.25, 1)
+                                cur = glsl_dbg_chain(cur ? cur : strdup(src),
+                                                     "gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5f;",
+                                                     "{ float xw_ = uintBitsToFloat(r12); float yw_ = uintBitsToFloat(r13); float ww_ = uintBitsToFloat(r11); "
+                                                     "float iw_ = (abs(ww_) > 1e-6 ? ww_ : 1.0); "
+                                                     "v1 = vec4(clamp(xw_ / iw_ * 0.25 + 0.5, 0.0, 1.0), clamp(yw_ / iw_ * 0.25 + 0.5, 0.0, 1.0), clamp(ww_ * 0.25, 0.0, 1.0), 1.0); "
+                                                     "gl_Position = vec4(a0[0] * 2.0 - 1.0, a0[1] * 2.0 - 1.0, 0.0, 1.0); }");
+                            } else if (!strcmp(mode, "capc")) {  // b479: UI-quad VS: save y_clip before r13 is clobbered; fullscreen quad carrying (x_clip, y_clip, x_final) via v1 (use with fs:uv)
+                                cur = glsl_dbg_chain(cur ? cur : strdup(src),
+                                                     "  gl_Position = vec4(0, 0, 0, 1);\n",
+                                                     "  gl_Position = vec4(0, 0, 0, 1);\n  float gy_ = 0.0f;\n");
+                                cur = glsl_dbg_chain(cur,
+                                                     "    gl_Position[3] = uintBitsToFloat(r11);",
+                                                     "    gl_Position[3] = uintBitsToFloat(r11);\n    gy_ = uintBitsToFloat(r13);");
+                                cur = glsl_dbg_chain(cur,
+                                                     "gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5f;",
+                                                     "{ v1 = vec4(clamp(uintBitsToFloat(r12) * 0.5 + 0.5, 0.0, 1.0), clamp(gy_ * 0.5 + 0.5, 0.0, 1.0), clamp(uintBitsToFloat(r11) * 0.5 + 0.5, 0.0, 1.0), 1.0); "
+                                                     "gl_Position = vec4(a0[0] * 2.0 - 1.0, a0[1] * 2.0 - 1.0, 0.0, 1.0); }");
                             } else if (!strcmp(mode, "pos")) {  // b134: raw a0 local pos (x ±0.19, y 0..0.66, z ±0.21) straight to clip: is the vertex stream/IB itself sane?
                                 cur = glsl_dbg_chain(cur ? cur : strdup(src),
                                                      "gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5f;",
@@ -562,6 +715,14 @@ static char *glsl_dbg_patch(const char *src, int stage, uint64_t code) {
                                          "uintBitsToFloat(cb3[10][0]) * vx_ + uintBitsToFloat(cb3[10][1]) * vy_ + uintBitsToFloat(cb3[10][2]) * vz_ + uintBitsToFloat(cb3[10][3])); }");
                                 cur = glsl_dbg_chain(cur ? cur : strdup(src),
                                                      "gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5f;", rep);
+                            } else if (!strcmp(mode, "zq255")) {  // b578: folded z -> round(z*255)*fl(1/255) = the mask-writer FS's gl_FragDepth grid
+                                cur = glsl_dbg_chain(cur ? cur : strdup(src),
+                                                     "gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5f;",
+                                                     "gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5f;\n  gl_Position.z = floor(gl_Position.z * 255.0f + 0.5f) * (1.0f / 255.0f);");
+                            } else if (!strcmp(mode, "zq255d")) {  // b578: same but *only* where fold line is the last thing (debug print value)
+                                cur = glsl_dbg_chain(cur ? cur : strdup(src),
+                                                     "gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5f;",
+                                                     "gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5f;\n  gl_Position.z = floor(gl_Position.z * 255.0f + 0.5f) / 255.0f;");
                             } else if (!strcmp(mode, "t3")) {  // cb3 alive? expect xcl 0.161+a0.x*.25, ycl 0.443+a0.y*.25
                                 cur = glsl_dbg_chain(cur ? cur : strdup(src),
                                                      "gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5f;",
@@ -640,10 +801,123 @@ static inline uint32_t shader_pair_hash(uint64_t vs_code, uint64_t fs_code, uint
 }
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 
+// b477: direct Maleoon backend needs the raw SPIR-V words too (vk_module consumes/frees them). Opt-in for now so
+// normal Vulkan runs keep the old memory footprint.
+static int direct_keep_spv(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("LARECOMP_MLN_DIRECT_VALIDATE");
+        const char *e2 = getenv("LARECOMP_MLN_DIRECT_SPV");
+        const char *e3 = getenv("LARECOMP_MLN_DIRECT_SHADOW");
+        const char *e4 = getenv("LARECOMP_MLN_IMPL");
+        v = ((e && *e && atoi(e) != 0) || (e2 && *e2 && atoi(e2) != 0) || (e3 && *e3 && atoi(e3) != 0) ||
+             (e4 && !strcmp(e4, "direct"))) ? 1 : 0;
+    }
+    return v;
+}
+
+// b619: Maleoon's vertex stage returns a placeholder (observed 1x1) for textureSize()/textureQueryLevels(), so the
+// screen-space VS that derive their uv scale from textureSize(t0)/rscale sample the source off by a constant
+// (-0.01,-0.01) -> the 800x450 depth-linearize pass reads the full-res depth 8 half-res pixels away (fog halo /
+// mask-vs-object lateral shift).  Rewrite the translate.c 2D helper
+//     ivec3 tsizeN(int l) { return ivec3(textureSize(tN, l), 1); }
+// into a lookup in a uniform table that the direct renderer fills with the bound texture's real size per draw
+// (binding 100, set 0: layout(std140) uniform DsTexSz { uvec4 texsz[16]; };).  Direct backend only (see caller).
+static char *ds_vs_texsz_rewrite(const char *src, int *out_hit) {
+    *out_hit = 0;
+    if (!src) return NULL;
+    char *cur = NULL;
+    for (int i = 0; i < 16; i++) {
+        char from[128], to[128];
+        snprintf(from, sizeof from, "ivec3 tsize%d(int l) { return ivec3(textureSize(t%d, l), 1); }", i, i);
+        if (!strstr(src, from)) continue;
+        snprintf(to, sizeof to, "ivec3 tsize%d(int l) { return ivec3(int(texsz[%d].x), int(texsz[%d].y), 1); }", i, i, i);
+        char *nx = glsl_dbg_replace(cur ? cur : src, from, to);
+        if (!nx) continue;
+        free(cur);
+        cur = nx;
+        *out_hit = 1;
+    }
+    if (!cur || !*out_hit) { free(cur); return NULL; }
+    // declare the table after the last #extension line (GLSL requires #extension before any other token)
+    static const char decl[] = "layout(std140, set = 0, binding = 100) uniform DsTexSz { uvec4 texsz[16]; };\n";
+    const char *ins = NULL;
+    for (const char *p = cur; (p = strstr(p, "#extension")) != NULL;) {
+        const char *q = strchr(p, '\n');
+        if (!q) break;
+        ins = q + 1;
+        p = q + 1;
+    }
+    if (!ins) {
+        const char *v = strstr(cur, "#version");
+        if (v) { const char *q = strchr(v, '\n'); if (q) ins = q + 1; }
+    }
+    if (!ins) { free(cur); *out_hit = 0; return NULL; }
+    size_t pre = (size_t)(ins - cur), dl = sizeof decl - 1, sl = strlen(cur);
+    char *out = (char *)malloc(sl + dl + 1);
+    if (!out) { free(cur); *out_hit = 0; return NULL; }
+    memcpy(out, cur, pre);
+    memcpy(out + pre, decl, dl);
+    memcpy(out + pre + dl, ins, sl - pre + 1);
+    free(cur);
+    return out;
+}
+
+// b663: fragment-stage textureSize() workaround (same Maleoon placeholder query as the vertex stage).  The
+// shadow-sampling defer-lighting FS clamp the shadow-array layer with
+//     float(min(layer, uint(tsize2(0).z) - 1u))
+// i.e. textureSize(sampler2DArrayShadow, 0).z, and other FS scale texel math with textureSize(t).xy.  If the fragment
+// stage also returns the 1x1 placeholder, .z = 1 -> layer clamps to 0 for every lookup: the whole scene compares
+// against shadow cascade 0 only (wrong cascade -> hard near-black cast shadows instead of the soft VK-grade shade).
+// Same DsTexSz table trick as the VS: FS binding 228 (NVN binding 100 mirrored into the +128 FS binding space).
+static char *ds_fs_texsz_rewrite(const char *src, int *out_hit) {
+    *out_hit = 0;
+    if (!src) return NULL;
+    char *cur = NULL;
+    for (int i = 0; i < 16; i++) {
+        char from[128], to[160];
+        snprintf(from, sizeof from, "ivec3 tsize%d(int l) { return ivec3(textureSize(t%d, l), 1); }", i, i);
+        snprintf(to, sizeof to, "ivec3 tsize%d(int l) { return ivec3(int(texsz[%d].x), int(texsz[%d].y), 1); }", i, i, i);
+        if (strstr(cur ? cur : src, from)) {
+            char *nx = glsl_dbg_replace(cur ? cur : src, from, to);
+            if (nx) { free(cur); cur = nx; *out_hit = 1; }
+        }
+        snprintf(from, sizeof from, "ivec3 tsize%d(int l) { return textureSize(t%d, l); }", i, i);
+        snprintf(to, sizeof to, "ivec3 tsize%d(int l) { return ivec3(int(texsz[%d].x), int(texsz[%d].y), int(texsz[%d].z)); }", i, i, i, i);
+        if (strstr(cur ? cur : src, from)) {
+            char *nx = glsl_dbg_replace(cur ? cur : src, from, to);
+            if (nx) { free(cur); cur = nx; *out_hit = 1; }
+        }
+    }
+    if (!cur || !*out_hit) { free(cur); *out_hit = 0; return NULL; }
+    static const char decl[] = "layout(std140, set = 0, binding = 228) uniform DsTexSzF { uvec4 texsz[16]; };\n";
+    const char *ins = NULL;
+    for (const char *p = cur; (p = strstr(p, "#extension")) != NULL;) {
+        const char *q = strchr(p, '\n');
+        if (!q) break;
+        ins = q + 1;
+        p = q + 1;
+    }
+    if (!ins) {
+        const char *v = strstr(cur, "#version");
+        if (v) { const char *q = strchr(v, '\n'); if (q) ins = q + 1; }
+    }
+    if (!ins) { free(cur); *out_hit = 0; return NULL; }
+    size_t pre = (size_t)(ins - cur), dl = sizeof decl - 1, sl = strlen(cur);
+    char *out = (char *)malloc(sl + dl + 1);
+    if (!out) { free(cur); *out_hit = 0; return NULL; }
+    memcpy(out, cur, pre);
+    memcpy(out + pre, decl, dl);
+    memcpy(out + pre + dl, ins, sl - pre + 1);
+    free(cur);
+    return out;
+}
+
 static int compile_stage(uint64_t code, uint32_t max_size, uint32_t csize, int stage, uint32_t vs_out_mask,
                          uint64_t flags, uint64_t *out_mod, uint32_t *out_outmask, uint32_t *out_attrmask,
                          uint32_t *out_cbufmask, uint32_t *out_cbuf_size, uint32_t *out_ntex, MlnShaderBind *binds,
-                         int *nbinds, MlnShaderTexSrc *texsrc, uint8_t *out_gmemf) {
+                         int *nbinds, MlnShaderTexSrc *texsrc, uint8_t *out_gmemf, uint32_t **out_spv,
+                         uint32_t *out_spv_n, int *out_texsz) {
     ShaderKey k;
     memset(&k, 0, sizeof k);
     k.glsl = 1;                                   // Vulkan GLSL (not MSL), the contract shaders.c compiles
@@ -707,8 +981,78 @@ static int compile_stage(uint64_t code, uint32_t max_size, uint32_t csize, int s
     const char *sfx = stage == STAGE_VERTEX ? "vs" : stage == STAGE_FRAGMENT ? "fs" : "cs";  // b174: compute dumps too
     mln_save_glsl(si->msl, code, sfx);
     char *dbg_src = glsl_dbg_patch(si->msl, stage, code);  // b99: LARECOMP_MLN_GLSLDBG
+    // b562: deferred-lighting fullscreen passes rely on depth EQUAL between a z written as gl_FragDepth by a
+    // depth-copy FS (exact L/255) and a layer VS whose z goes through the translator's (z+w)*0.5
+    // folding, which lands 1 ulp low.  Maleoon compares in float32 (a 24-bit unorm buffer would round both to
+    // the same integer), so EQUAL fails for every non-zero layer id.  Pre-quantise gl_Position.z to the 24-bit
+    // unorm grid (and variants) to see which rounding the hardware's compare agrees with.
+    if (stage == STAGE_VERTEX) {
+        static int zq = -1;
+        if (zq < 0) { const char *e = getenv("LARECOMP_MLN_DIRECT_ZQ"); zq = (e && *e) ? atoi(e) : 0; }
+        if (zq) {
+            const char *tail = "gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5f;";
+            char rep[512];
+            const char *qexpr;
+            switch (zq) {
+                case 2: qexpr = "floor(gl_Position.z * 16777215.0 + 0.5) * (1.0 / 16777215.0)"; break;
+                case 3: qexpr = "floor(gl_Position.z * 255.0 + 0.5) / 255.0"; break;
+                case 4: qexpr = "floor(gl_Position.z * 255.0 + 0.5) * (1.0 / 255.0)"; break;
+                case 5: qexpr = "(floor(gl_Position.z * 16777215.0 + 0.5) + 0.25) / 16777215.0"; break;
+                default: qexpr = "floor(gl_Position.z * 16777215.0 + 0.5) / 16777215.0"; break;
+            }
+            snprintf(rep, sizeof rep, "%s gl_Position.z = %s;", tail, qexpr);
+            char *nx = glsl_dbg_replace(dbg_src ? dbg_src : si->msl, tail, rep);
+            if (nx) { free(dbg_src); dbg_src = nx; }
+            LOG("[mln] zq stage=%d code=%llx mode=%d hit=%d\n", stage, (unsigned long long)code, zq, nx != NULL);
+        }
+    }
+    // b619: vertex-stage textureSize() workaround (Maleoon VS returns a 1x1 placeholder for the query).  Direct only.
+    // b663: same rewrite for the fragment stage (shadow-array layer clamp / texel sizing rely on textureSize).
+    int texsz_hit = 0;
+    if (stage == STAGE_VERTEX && out_texsz) {
+        static int tszfix = -1;
+        if (tszfix < 0) {
+            const char *e = getenv("LARECOMP_MLN_DIRECT_TSZFIX");
+            if (e && *e) tszfix = atoi(e) != 0;
+            else tszfix = mlnDirectShadowEnabled() ? 1 : 0;
+        }
+        if (tszfix) {
+            char *rw = ds_vs_texsz_rewrite(dbg_src ? dbg_src : si->msl, &texsz_hit);
+            if (rw) {
+                LOG("[mln] vs tszfix code=%llx hit=%d\n", (unsigned long long)code, texsz_hit);
+                free(dbg_src);
+                dbg_src = rw;
+            }
+        }
+    } else if (stage == STAGE_FRAGMENT && out_texsz) {
+        static int tszfix_fs = -1;
+        if (tszfix_fs < 0) {
+            const char *e = getenv("LARECOMP_MLN_DIRECT_TSZFIX_FS");
+            if (e && *e) tszfix_fs = atoi(e) != 0;
+            else tszfix_fs = mlnDirectShadowEnabled() ? 1 : 0;
+        }
+        if (tszfix_fs) {
+            char *rw = ds_fs_texsz_rewrite(dbg_src ? dbg_src : si->msl, &texsz_hit);
+            if (rw) {
+                LOG("[mln] fs tszfix code=%llx hit=%d\n", (unsigned long long)code, texsz_hit);
+                free(dbg_src);
+                dbg_src = rw;
+            } else {
+                texsz_hit = 0;
+            }
+        }
+    }
     uint32_t *spv = vk_glsl_to_spirv_ex(dbg_src ? dbg_src : si->msl, stage, sfx, &nwords, &hash);
+    if ((!spv || !nwords) && texsz_hit) {
+        LOG("[mln] %s tszfix spirv failed, retry unpatched code=%llx\n", stage == STAGE_FRAGMENT ? "fs" : "vs",
+            (unsigned long long)code);
+        texsz_hit = 0;
+        free(dbg_src);
+        dbg_src = NULL;
+        spv = vk_glsl_to_spirv_ex(si->msl, stage, sfx, &nwords, &hash);
+    }
     free(dbg_src);
+    if (out_texsz) *out_texsz = texsz_hit;
     if (!spv || !nwords) {
         LOG("[mln] shader glsl->spirv failed stage=%d code=%llx\n", stage, (unsigned long long)code);
         maxwell_free(si);
@@ -753,6 +1097,16 @@ static int compile_stage(uint64_t code, uint32_t max_size, uint32_t csize, int s
         if (nbindless && nblogs++ < 12)
             LOG("[mln] %s code=%llx: %d textures, %u bindless (handle read from a cbuf)\n", sfx, (unsigned long long)code, nt,
                 nbindless);
+    }
+    if (out_spv) *out_spv = NULL;
+    if (out_spv_n) *out_spv_n = 0;
+    if (out_spv && direct_keep_spv()) {
+        uint32_t *cp = (uint32_t *)malloc((size_t)nwords * sizeof(uint32_t));
+        if (cp) {
+            memcpy(cp, spv, (size_t)nwords * sizeof(uint32_t));
+            *out_spv = cp;
+            if (out_spv_n) *out_spv_n = nwords;
+        }
     }
     free(spv);
     maxwell_free(si);
@@ -802,12 +1156,17 @@ const MlnShaderPair *mlnShaderPair(uint64_t vs_code, uint32_t vs_max, uint32_t v
     p->vs_code = vs_code; p->fs_code = fs_code; p->flags = flags; p->vs_csize = vs_csize; p->fs_csize = fs_csize;
     p->vs_const_addr = vs_const_addr; p->vs_const_size = vs_const_size;
     p->fs_const_addr = fs_const_addr; p->fs_const_size = fs_const_size;
+    int vsz_fix = 0;
     int okv = compile_stage(vs_code, vs_max, vs_csize, STAGE_VERTEX, 0, flags, &p->vs_mod, &p->vs_out_mask, &p->vs_attr_mask,
-                            &p->vs_cbuf_mask, p->vs_cbuf_size, &p->vs_ntex, p->vs_binds, &p->vs_nbinds, p->vs_tex, &p->vs_gmemf);
+                            &p->vs_cbuf_mask, p->vs_cbuf_size, &p->vs_ntex, p->vs_binds, &p->vs_nbinds, p->vs_tex, &p->vs_gmemf,
+                            &p->vs_spv, &p->vs_spv_n, &vsz_fix);
+    p->vs_texsz_fix = (uint8_t)(vsz_fix ? 1 : 0);
     uint32_t fs_attr_mask = 0;
+    int fsz_fix = 0;
     int okf = okv && compile_stage(fs_code, fs_max, fs_csize, STAGE_FRAGMENT, p->vs_out_mask, flags, &p->fs_mod, &p->fs_out_mask,
                                    &fs_attr_mask, &p->fs_cbuf_mask, p->fs_cbuf_size, &p->fs_ntex, p->fs_binds, &p->fs_nbinds,
-                                   p->fs_tex, &p->fs_gmemf);
+                                   p->fs_tex, &p->fs_gmemf, &p->fs_spv, &p->fs_spv_n, &fsz_fix);
+    p->fs_texsz_fix = (uint8_t)(fsz_fix ? 1 : 0);
     {
         static uint32_t nlog;
         if (nlog++ < 24)
@@ -866,6 +1225,11 @@ const MlnShaderPair *mlnShaderPair(uint64_t vs_code, uint32_t vs_max, uint32_t v
         if (dlog++ < 8)
             LOG("[mln] dynubo limit=%u used=%u desc=%u (vs=%u fs=%u)\n", lim, used, p->desc_n, p->vs_nbinds, p->fs_nbinds);
     }
+    if (okv && okf && p->vs_spv && p->fs_spv) {
+        const char *e = getenv("LARECOMP_MLN_DIRECT_VALIDATE");
+        if (e && *e && atoi(e) != 0)
+            mlnDirectValidatePair(p, p->vs_spv, p->vs_spv_n, p->fs_spv, p->fs_spv_n);
+    }
     p->state = (okv && okf) ? 1 : 2;
     if (p->state != 1) g_nfail++;
     if (g_pair_ht && g_npairs < SHADER_PAIR_HT * 3 / 4) {
@@ -913,7 +1277,8 @@ const MlnShaderCompute *mlnShaderCompute(uint64_t code, uint32_t max_size, uint3
     uint32_t out_mask = 0, attr_mask = 0, cbuf_mask = 0;
     int nb = 0;
     int ok = compile_stage(code, max_size ? max_size : 0x10000u, csize, STAGE_COMPUTE, 0, 0, &p->mod, &out_mask,
-                           &attr_mask, &cbuf_mask, p->cbuf_size, &p->ntex, p->binds, &nb, p->tex, &p->gmemf);
+                           &attr_mask, &cbuf_mask, p->cbuf_size, &p->ntex, p->binds, &nb, p->tex, &p->gmemf,
+                           &p->spv, &p->spv_n, NULL);
     p->nbinds = nb;
     p->cbuf_mask = cbuf_mask;
     p->state = ok ? 1 : 2;

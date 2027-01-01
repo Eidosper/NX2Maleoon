@@ -36,6 +36,8 @@ typedef struct MlnShaderPair {
     uint32_t vs_csize, fs_csize;
     int state;                  // 0 empty, 1 translated+compiled, 2 failed
     uint64_t vs_mod, fs_mod;    // VkShaderModule handles (0 on failure)
+    uint32_t *vs_spv, *fs_spv;  // b477: retained SPIR-V words for the direct Maleoon backend (LARECOMP_MLN_DIRECT_SPV=1)
+    uint32_t vs_spv_n, fs_spv_n;
     uint32_t vs_out_mask, fs_out_mask, vs_attr_mask;
     uint32_t vs_cbuf_mask, fs_cbuf_mask;
     uint32_t vs_ntex, fs_ntex;
@@ -49,6 +51,11 @@ typedef struct MlnShaderPair {
     // b74: global memory usage per stage: bit0 uses the GMap/GFast path (maxwell_gmem_map_all: translated with the
     // map-all convention like legacy's gcopy_mode), bit1 stores (STG), bit2 uses global memory at all.
     uint8_t vs_gmemf, fs_gmemf;
+    // b619: the vertex SPIR-V was rewritten to read textureSize() from the DsTexSz table (binding 100) because the
+    // Maleoon vertex stage returns a placeholder (1x1) for the query.  The direct renderer binds/fills that table.
+    uint8_t vs_texsz_fix;
+    // b663: fragment SPIR-V rewritten the same way (reads the DsTexSzF table at FS binding 228 = 128+100)
+    uint8_t fs_texsz_fix;
     // b292: pre-merged per-set descriptor binding table (VS first, then FS; first binding wins), built once per pair.
     uint16_t desc_off[4], desc_cnt[4], desc_n;
     MlnShaderBind desc_b[MLN_SHADER_MAX_BINDS * 2];
@@ -77,6 +84,8 @@ typedef struct MlnShaderCompute {
     uint32_t idx;               // b176: 1-based creation order (LARECOMP_MLN_CS_KEEP bisection, logs)
     uint32_t _pad3;
     uint64_t mod;               // VkShaderModule handle (0 on failure)
+    uint32_t *spv;              // b477: retained SPIR-V words for direct Maleoon validation
+    uint32_t spv_n;
     uint32_t local[3];          // workgroup size (specialization constants 0..2)
     uint32_t cbuf_mask;
     int nbinds;

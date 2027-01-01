@@ -8,6 +8,100 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <stdint.h>
+#include <dlfcn.h>
+
+// b445 experiment: LARECOMP_MLN_DIRECT_PROBE=1 checks whether the app process can reach the native Maleoon API
+// (bypassing Vulkan) and which submission / WSI / external-memory entry points the device driver exposes.
+typedef void *MlnDeviceProbe;
+typedef void *MlnQueueProbe;
+typedef struct MlnQueueDescProbe {
+    uint32_t extensionCount; const void *extensions; uint32_t flags; uint32_t priority;
+} MlnQueueDescProbe;
+typedef struct MlnDeviceDescProbe {
+    uint32_t extensionCount; const void *extensions; uint32_t flags; const void *appDescriptor;
+    uint32_t queueDescriptorCount; const void *queueDescriptors; uint32_t layerCount; const char *const *layerNames;
+} MlnDeviceDescProbe;
+typedef MlnDeviceProbe (*PFN_MlnCreateDeviceProbe)(const MlnDeviceDescProbe *);
+typedef void *(*PFN_MlnGetDeviceProcAddrProbe)(MlnDeviceProbe, const char *);
+typedef int (*PFN_MlnGetGpuPropertiesProbe)(MlnDeviceProbe, void *);
+typedef void (*PFN_MlnDestroyDeviceProbe)(MlnDeviceProbe);
+typedef int (*PFN_MlnDeviceWaitIdleProbe)(MlnDeviceProbe);
+static void mln_direct_probe_once(void) {
+    static int done;
+    if (done) return;
+    const char *e = getenv("LARECOMP_MLN_DIRECT_PROBE");
+    if (!e || !*e || atoi(e) == 0) return;
+    done = 1;
+    void *lib = NULL;
+    const char *cands[] = {"libmaleoon.so", "libmaleoon_v300.so", "/system/lib64/libmaleoon.so",
+                           "/system/lib64/libmaleoon_v300.so", "/vendor/lib64/libmaleoon.so", NULL};
+    for (int i = 0; cands[i]; i++) {
+        lib = dlopen(cands[i], RTLD_NOW | RTLD_LOCAL);
+        if (lib) { LOG("[mln] direct-probe dlopen ok: %s\n", cands[i]); break; }
+        const char *de = dlerror();
+        LOG("[mln] direct-probe dlopen miss %s: %s\n", cands[i], de ? de : "?");
+    }
+    void *gpa = lib ? dlsym(lib, "MlnGetDeviceProcAddr") : dlsym(RTLD_DEFAULT, "MlnGetDeviceProcAddr");
+    if (!gpa) { LOG("[mln] direct-probe: MlnGetDeviceProcAddr unavailable (%s)\n", dlerror() ? dlerror() : "null"); return; }
+    LOG("[mln] direct-probe: MlnGetDeviceProcAddr=%p\n", gpa);
+    PFN_MlnGetDeviceProcAddrProbe gpaf = (PFN_MlnGetDeviceProcAddrProbe)gpa;
+    PFN_MlnCreateDeviceProbe create = (PFN_MlnCreateDeviceProbe)gpaf(NULL, "MlnCreateDevice");
+    LOG("[mln] direct-probe: MlnCreateDevice=%p\n", (void *)create);
+    if (!create) return;
+    MlnQueueDescProbe qd; memset(&qd, 0, sizeof qd); qd.priority = 256;
+    MlnDeviceDescProbe dd; memset(&dd, 0, sizeof dd);
+    dd.queueDescriptorCount = 1; dd.queueDescriptors = &qd;
+    MlnDeviceProbe dev = create(&dd);
+    LOG("[mln] direct-probe: MlnCreateDevice -> %p\n", dev);
+    if (!dev) return;
+    static const char *syms[] = {
+        "MlnGetGpuProperties", "MlnGetGpuFeatures", "MlnQueueSubmit", "MlnQueueWaitIdle",
+        "MlnCreateGraphicsObjectGroup", "MlnUpdateGraphicsObjectGroup", "MlnCreateComputeObjectGroup",
+        "MlnCreateGraphicsDataGraph", "MlnCreateSchedulingGraph", "MlnCreateBindingLayout", "MlnCreateBindingSet",
+        "MlnUpdateBindingSets", "MlnCreateGraphicsProgram", "MlnCreateProgramInterface", "MlnCreateProgramCache",
+        "MlnAllocateMemory", "MlnBindResourceMemory", "MlnCreateBufferResource", "MlnCreateImageResource",
+        "MlnCreateRenderTarget", "MlnCreateTimeline", "MlnCreateDisplaySurface", "MlnCreateSwapchain",
+        "MlnAcquireNextImage", "MlnQueuePresentSwapchain", "MlnGetNativeBufferProperties", "MlnGetMemoryNativeBuffer",
+        NULL};
+    int ok = 0, nul = 0;
+    for (int i = 0; syms[i]; i++) {
+        void *p = gpaf(dev, syms[i]);
+        if (p) ok++; else nul++;
+        LOG("[mln] direct-probe sym %s=%s\n", syms[i], p ? "ok" : "null");
+    }
+    LOG("[mln] direct-probe syms ok=%d null=%d\n", ok, nul);
+    PFN_MlnGetGpuPropertiesProbe gp = (PFN_MlnGetGpuPropertiesProbe)gpaf(dev, "MlnGetGpuProperties");
+    if (gp) {
+        unsigned char props[4096]; memset(props, 0, sizeof props);
+        int r = gp(dev, props);
+        uint32_t dv = 0; memcpy(&dv, props, 4);
+        LOG("[mln] direct-probe: GetGpuProperties status=%d driverVersion=%u (0x%08x)\n", r, dv, dv);
+    }
+    PFN_MlnDeviceWaitIdleProbe idle = (PFN_MlnDeviceWaitIdleProbe)gpaf(dev, "MlnDeviceWaitIdle");
+    if (idle) idle(dev);
+    PFN_MlnDestroyDeviceProbe destroy = (PFN_MlnDestroyDeviceProbe)gpaf(dev, "MlnDestroyDevice");
+    if (destroy) destroy(dev);
+    LOG("[mln] direct-probe: done\n");
+    if (atoi(e) == 2) {
+        extern int mln_direct_compute_probe(void);
+        LOG("[mln] direct-probe: launching compute microbench\n");
+        int rc = mln_direct_compute_probe();
+        LOG("[mln] direct-probe: compute microbench rc=%d\n", rc);
+    }
+    if (atoi(e) >= 3 && atoi(e) != 4) {
+        extern int mln_direct_graphics_probe(void);
+        LOG("[mln] direct-probe: launching graphics microbench\n");
+        int rc = mln_direct_graphics_probe();
+        LOG("[mln] direct-probe: graphics microbench rc=%d\n", rc);
+    }
+    if (atoi(e) == 4) {
+        extern int mlnDirectSmokeTest(void);
+        LOG("[mln] direct-probe: launching UBO+texture smoke test\n");
+        int rc = mlnDirectSmokeTest();
+        LOG("[mln] direct-probe: UBO+texture smoke test rc=%d\n", rc);
+    }
+}
 
 static int g_effective = -1;    // -1 unknown, 0 NVN (legacy), 1 MLN
 static int g_logged = -1;
@@ -31,6 +125,7 @@ static int env_backend(void) {
 }
 
 void mln_backend_init(void) {
+    mln_direct_probe_once();
     int want = env_backend();
     const char *st = getenv("LARECOMP_MLN_SELFTEST");
     if (!g_selftest_done && st && *st && strcmp(st, "0") != 0) {
@@ -63,3 +158,13 @@ int mln_backend_active(void) {
 }
 
 const char *mln_backend_name(void) { return mln_backend_active() ? "mln" : "nvn"; }
+
+const char *mln_lowering_name(void) {
+    if (!mln_backend_active()) return "NVN";
+    const char *impl = getenv("LARECOMP_MLN_IMPL");
+    if (impl && *impl && (strcmp(impl, "direct") == 0 || strcmp(impl, "maleoon") == 0 || strcmp(impl, "mln") == 0))
+        return "Mln";
+    const char *direct = getenv("LARECOMP_MLN_DIRECT");
+    if (direct && *direct && atoi(direct) != 0) return "Mln";
+    return "Vulkan";
+}

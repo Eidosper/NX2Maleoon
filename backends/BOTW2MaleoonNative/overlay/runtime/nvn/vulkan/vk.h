@@ -119,6 +119,9 @@ void vk_end_pass(void);
 void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra);  // submit + one more cb (present)
 // MLN present: compose one image (colour attachment layout on entry) into the swapchain image through the present shader
 bool vk_mln_present_image(VkImage img, VkImageView view, int old_layout, int src_w, int src_h);
+// b541: MLN direct present: host RGBA8 pixels (the MLN direct renderer's window image) uploaded into a reusable
+// Vulkan image, then composed into the swapchain image like vk_mln_present_image (aspect fit, menu, vk_frame_end)
+bool vk_mln_present_rgba(const uint8_t *rgba, uint32_t w, uint32_t h);
 
 // Transient GPU-visible memory that lives until the submission it was allocated for completes.
 typedef struct { VkBuffer buf; uint64_t off; void *ptr; } VkSpan;

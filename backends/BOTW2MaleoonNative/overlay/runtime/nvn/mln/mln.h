@@ -301,6 +301,7 @@ enum { MLN_BACKEND_NVN = 0, MLN_BACKEND_MLN = 1 };
 void mln_backend_init(void);
 int mln_backend_active(void);
 const char *mln_backend_name(void);
+const char *mln_lowering_name(void);  // perf overlay tag: NVN (legacy) / Vulkan (MLN->Vulkan) / Mln (direct Maleoon)
 
 // ---------------------------------------------------------------- ABI hook (mln_abi.c)
 
