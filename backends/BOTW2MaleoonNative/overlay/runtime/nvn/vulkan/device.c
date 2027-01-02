@@ -26,6 +26,8 @@
 #include "../../ohos_soc.h"
 #include "../../ohos_loadtest.h"
 #include "../../ohos_xeg.h"
+#include "../../ohos_xeg_upscale.h"
+#include "../../ohos_fg.h"
 #include "../../ohos_rt.h"
 #include "../../perf_trace.h"
 #include "vk.h"
@@ -3707,23 +3709,61 @@ bool vk_mln_present_image(VkImage img, VkImageView view, int old_layout, int src
 // Upload them into a reusable Vulkan image (host-visible staging buffer + vkCmdCopyBufferToImage recorded in this
 // frame's own command buffer, rendering suspended around the copy) and compose it into the swapchain image exactly
 // like vk_mln_present_image: aspect-fitted, centred viewport, present shader, runtime menu, vk_frame_end.
-bool vk_mln_present_rgba(const uint8_t *rgba, uint32_t w, uint32_t h) {
-    if (!g_vk.dev || !g_vk.swapchain || !rgba || !w || !h) return false;
-    static VkImage up_img;
-    static VmaAllocation up_mem;
-    static VkImageView up_view;
-    static uint32_t up_w, up_h;
-    static VkBuffer sbuf;
-    static VmaAllocation smem;
-    static uint8_t *sptr;
-    static VkDeviceSize scap;
-    static uint64_t up_seq;  // present submission that last sampled up_img (waited before rewriting it)
-    if (up_w != w || up_h != h) {
-        if (up_img) {
+#if defined(__ANDROID__) || defined(__OHOS__)
+// b716: MLN direct present spatial upscale (HarmonyOS XEngine Kit, extension XEG_spatial_upscale, proven present on the
+// MateBook Pro S by ohos_xeg_probe: spatial=1). The direct renderer's window image leaves the Maleoon context at the
+// game's own size (1280x720 handheld / 1920x1080 docked) and used to reach the window through present.frag's bilinear
+// filter. With XEG on, HMS_XEG_CmdRenderSpatialUpscale renders the window-fitted size (fitted rect rounded to whole
+// pixels, e.g. 1280x720 -> 2560x1440) and present.frag copies that 1:1 into the fitted box. The legacy Vulkan scene
+// upscaler's wrapper (ohos_xeg_upscale.c) caches the handle per size/format/sharpness and gives up after 3 creation
+// failures, so a driver that rejects a ratio costs a few log lines and falls back to the bilinear present.
+// Switch: LARECOMP_MLN_XEG_UPSCALE=0|1 (A/B), else on for any upscaler setting except "off" (UPSCALE_BILINEAR).
+static bool mln_xeg_upscale_on(void) {
+    const char *e = getenv("LARECOMP_MLN_XEG_UPSCALE");
+    if (e && *e) return atoi(e) != 0;
+    return g_settings.upscaler != UPSCALE_BILINEAR;
+}
+#endif
+// b726: fused MLN direct present staging.  vk_mln_present_stage() makes sure the upload image + the host-visible
+// staging buffer exist for w x h and that the previous present no longer reads them, then returns the mapped staging
+// pointer so the direct renderer's converter writes RGBA8 straight into it (no g_dp_out + memcpy round trip).
+// vk_mln_present_rgba_go() flushes the staging writes and runs the upload -> XEG -> present copy -> menu -> frame end.
+static VkImage mlnp_img;
+static VmaAllocation mlnp_img_mem;
+static VkImageView mlnp_view;
+static uint32_t mlnp_w, mlnp_h;
+static VkBuffer mlnp_sbuf;
+static VmaAllocation mlnp_sbuf_mem;
+static uint8_t *mlnp_sptr;
+static VkDeviceSize mlnp_sbuf_cap;
+static uint64_t mlnp_seq;  // present submission that last sampled mlnp_img (waited before rewriting it)
+// b749: the sizes of the last MLN direct present, for the performance overlay's resolution line: the presented image
+// (the game's own render size after the window crop: 1280x720 handheld / 1920x1080 docked) and the fitted output.
+static int g_mlpr_sw, g_mlpr_sh, g_mlpr_ow, g_mlpr_oh, g_mlpr_xeg;
+void vk_mln_present_res(int *sw, int *sh, int *ow, int *oh, int *xeg) {
+    if (sw) *sw = __atomic_load_n(&g_mlpr_sw, __ATOMIC_RELAXED);
+    if (sh) *sh = __atomic_load_n(&g_mlpr_sh, __ATOMIC_RELAXED);
+    if (ow) *ow = __atomic_load_n(&g_mlpr_ow, __ATOMIC_RELAXED);
+    if (oh) *oh = __atomic_load_n(&g_mlpr_oh, __ATOMIC_RELAXED);
+    if (xeg) *xeg = __atomic_load_n(&g_mlpr_xeg, __ATOMIC_RELAXED);
+}
+#if defined(__ANDROID__) || defined(__OHOS__)
+// b716: XEG spatial upscale output (the window-fitted size): GENERAL while XEG writes it, SHADER_READ_ONLY while
+// present.frag copies it. Recreated when the fitted size changes; xs_bad: this session cannot use XEG.
+static VkImage xs_img;
+static VmaAllocation xs_mem;
+static VkImageView xs_view;
+static uint32_t xs_w, xs_h;
+static bool xs_init, xs_bad;
+#endif
+static VkDeviceSize vk_mln_present_prepare(uint32_t w, uint32_t h) {
+    if (!g_vk.dev || !g_vk.swapchain || !w || !h) return 0;
+    if (mlnp_w != w || mlnp_h != h) {
+        if (mlnp_img) {
             vkDeviceWaitIdle(g_vk.dev);
-            vkDestroyImageView(g_vk.dev, up_view, NULL);
-            vmaDestroyImage(g_vk.vma, up_img, up_mem);
-            up_img = VK_NULL_HANDLE; up_view = VK_NULL_HANDLE; up_mem = VK_NULL_HANDLE;
+            vkDestroyImageView(g_vk.dev, mlnp_view, NULL);
+            vmaDestroyImage(g_vk.vma, mlnp_img, mlnp_img_mem);
+            mlnp_img = VK_NULL_HANDLE; mlnp_view = VK_NULL_HANDLE; mlnp_img_mem = VK_NULL_HANDLE;
         }
         VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
                                 .format = VK_FORMAT_R8G8B8A8_UNORM, .extent = {w, h, 1}, .mipLevels = 1, .arrayLayers = 1,
@@ -3731,64 +3771,209 @@ bool vk_mln_present_rgba(const uint8_t *rgba, uint32_t w, uint32_t h) {
                                 .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                                 .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
         VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO};
-        if (vmaCreateImage(g_vk.vma, &ci, &ai, &up_img, &up_mem, NULL) != VK_SUCCESS) return false;
-        VkImageViewCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = up_img,
+        if (vmaCreateImage(g_vk.vma, &ci, &ai, &mlnp_img, &mlnp_img_mem, NULL) != VK_SUCCESS) return 0;
+        VkImageViewCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = mlnp_img,
                                     .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = VK_FORMAT_R8G8B8A8_UNORM,
                                     .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
-        if (vkCreateImageView(g_vk.dev, &vi, NULL, &up_view) != VK_SUCCESS) return false;
-        up_w = w; up_h = h;
+        if (vkCreateImageView(g_vk.dev, &vi, NULL, &mlnp_view) != VK_SUCCESS) return 0;
+        mlnp_w = w; mlnp_h = h;
     }
     VkDeviceSize bytes = (VkDeviceSize)w * h * 4;
-    if (scap < bytes) {
-        if (sbuf) { vkDeviceWaitIdle(g_vk.dev); vmaDestroyBuffer(g_vk.vma, sbuf, smem); sbuf = VK_NULL_HANDLE; sptr = NULL; scap = 0; }
+    if (mlnp_sbuf_cap < bytes) {
+        if (mlnp_sbuf) { vkDeviceWaitIdle(g_vk.dev); vmaDestroyBuffer(g_vk.vma, mlnp_sbuf, mlnp_sbuf_mem); mlnp_sbuf = VK_NULL_HANDLE; mlnp_sptr = NULL; mlnp_sbuf_cap = 0; }
         VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = bytes,
                                  .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT};
         VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
                                       .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT};
         VmaAllocationInfo info;
-        if (vmaCreateBuffer(g_vk.vma, &bi, &ai, &sbuf, &smem, &info) != VK_SUCCESS) return false;
-        sptr = (uint8_t *)info.pMappedData; scap = bytes;
+        if (vmaCreateBuffer(g_vk.vma, &bi, &ai, &mlnp_sbuf, &mlnp_sbuf_mem, &info) != VK_SUCCESS) return 0;
+        mlnp_sptr = (uint8_t *)info.pMappedData; mlnp_sbuf_cap = bytes;
     }
-    if (up_seq) { vk_wait_seq(up_seq); up_seq = 0; }  // previous direct present finished sampling up_img / reading sbuf
-    memcpy(sptr, rgba, (size_t)bytes);
-    vmaFlushAllocation(g_vk.vma, smem, 0, bytes);
+    if (mlnp_seq) { vk_wait_seq(mlnp_seq); mlnp_seq = 0; }  // previous direct present finished sampling mlnp_img / reading mlnp_sbuf
+    return (mlnp_img && mlnp_view && mlnp_sptr) ? bytes : 0;
+}
+uint8_t *vk_mln_present_stage(uint32_t w, uint32_t h) {
+    return vk_mln_present_prepare(w, h) ? mlnp_sptr : NULL;
+}
+bool vk_mln_present_rgba_go(uint32_t w, uint32_t h) {
+    VkDeviceSize bytes = (VkDeviceSize)w * h * 4;
+    if (!mlnp_sbuf || mlnp_sbuf_cap < bytes || !mlnp_sptr) return false;
+    vmaFlushAllocation(g_vk.vma, mlnp_sbuf_mem, 0, bytes);
 #if defined(__ANDROID__) || defined(__OHOS__)
     present_asked = plat_now_ns();
 #endif
     static const float black[4] = {0, 0, 0, 1};
     uint64_t pb0 = plat_now_ns();
+    double ew = g_vk.sc_extent.width, eh = g_vk.sc_extent.height;
+    double fit = ew / (double)w < eh / (double)h ? ew / (double)w : eh / (double)h;
+    float vw = (float)(w * fit), vh = (float)(h * fit);
+    int prow = (int)lround((double)vw), proh = (int)lround((double)vh), prox = 0;  // (b749: the overlay's output size)
+#if defined(__ANDROID__) || defined(__OHOS__)
+    uint32_t ow = (uint32_t)lround((double)vw), oh = (uint32_t)lround((double)vh);
+    bool xeg = !xs_bad && mln_xeg_upscale_on() && ohos_xeg_has_spatial_upscale() && (ow >= w + 2 || oh >= h + 2);
+    if (xeg && xs_img && (xs_w != ow || xs_h != oh)) {
+        vkDeviceWaitIdle(g_vk.dev);
+        vkDestroyImageView(g_vk.dev, xs_view, NULL);
+        vmaDestroyImage(g_vk.vma, xs_img, xs_mem);
+        xs_img = VK_NULL_HANDLE; xs_view = VK_NULL_HANDLE; xs_mem = VK_NULL_HANDLE; xs_init = false;
+    }
+    if (xeg && !xs_img) {
+        VkFormatProperties fp;
+        vkGetPhysicalDeviceFormatProperties(g_vk.phys, VK_FORMAT_R8G8B8A8_UNORM, &fp);
+        if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) {
+            xs_bad = true; xeg = false;  // XEG writes its output through storage (exec.c post_image's note)
+        } else {
+            VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
+                                    .format = VK_FORMAT_R8G8B8A8_UNORM, .extent = {ow, oh, 1}, .mipLevels = 1, .arrayLayers = 1,
+                                    .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+                                    .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
+                                             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                                    .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
+            VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+            if (vmaCreateImage(g_vk.vma, &ci, &ai, &xs_img, &xs_mem, NULL) != VK_SUCCESS) {
+                xs_img = VK_NULL_HANDLE; xs_bad = true; xeg = false;
+            } else {
+                VkImageViewCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = xs_img,
+                                            .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = VK_FORMAT_R8G8B8A8_UNORM,
+                                            .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+                if (vkCreateImageView(g_vk.dev, &vi, NULL, &xs_view) != VK_SUCCESS) {
+                    vmaDestroyImage(g_vk.vma, xs_img, xs_mem);
+                    xs_img = VK_NULL_HANDLE; xs_mem = VK_NULL_HANDLE; xs_bad = true; xeg = false;
+                } else {
+                    xs_w = ow; xs_h = oh; xs_init = false;
+                }
+            }
+        }
+    }
+#endif
     if (!vk_frame_begin(black)) return false;
     uint64_t pb1 = plat_now_ns();
     vk_frame_suspend();
     VkCommandBuffer cb = vk_cmd();
-    image_barrier(cb, up_img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    image_barrier(cb, mlnp_img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     VkBufferImageCopy rg = {.bufferOffset = 0, .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {w, h, 1}};
-    vkCmdCopyBufferToImage(cb, sbuf, up_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &rg);
-    image_barrier(cb, up_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    vkCmdCopyBufferToImage(cb, mlnp_sbuf, mlnp_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &rg);
+    VkImageView src_view = mlnp_view;
+#if defined(__ANDROID__) || defined(__OHOS__)
+    if (xeg) {
+        // XEG reads and writes GENERAL (the layout exec.c's post images / scene upscaler live in); present.frag samples
+        // SHADER_READ_ONLY. The wrapper takes the sharpness setting (same value the legacy upscaler passes).
+        image_barrier(cb, mlnp_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
+        image_barrier(cb, xs_img, xs_init ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED,
+                      VK_IMAGE_LAYOUT_GENERAL);
+        xs_init = true;
+        if (ohos_xeg_spatial_upscale(g_vk.dev, (void *)cb, (void *)mlnp_view, (void *)xs_view, w, h, ow, oh,
+                                     (int)VK_FORMAT_R8G8B8A8_UNORM, g_settings.sharpness)) {
+            image_barrier(cb, xs_img, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            src_view = xs_view;
+            prow = (int)ow; proh = (int)oh; prox = 1;
+        } else {
+            xs_bad = true;  // this session: keep the bilinear present (the wrapper has already logged why)
+            image_barrier(cb, mlnp_img, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        }
+        static uint32_t lw, lh, low, loh;
+        static int lx;
+        int now = (src_view == xs_view);
+        if (w != lw || h != lh || ow != low || oh != loh || now != lx)
+            LOG("[mln] present: %ux%u -> %ux%u %s\n", w, h, ow, oh,
+                now ? "XEG spatial upscale" : xeg ? "XEG failed, bilinear" : "bilinear");
+        lw = w, lh = h, low = ow, loh = oh, lx = now;
+    } else
+#endif
+    image_barrier(cb, mlnp_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    __atomic_store_n(&g_mlpr_sw, (int)w, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_mlpr_sh, (int)h, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_mlpr_ow, prow, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_mlpr_oh, proh, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_mlpr_xeg, prox, __ATOMIC_RELAXED);
     vk_frame_resume();
     {
         cb = vk_cmd();
-        double ew = g_vk.sc_extent.width, eh = g_vk.sc_extent.height;
-        double fit = ew / (double)w < eh / (double)h ? ew / (double)w : eh / (double)h;
-        float vw = (float)(w * fit), vh = (float)(h * fit);
         VkViewport vp = {(float)((ew - vw) * 0.5), (float)((eh - vh) * 0.5), vw, vh, 0.0f, 1.0f};
         vkCmdSetViewport(cb, 0, 1, &vp);
         extern void vk_present_image_copy(VkCommandBuffer cb, VkImageView src);
-        vk_present_image_copy(cb, up_view);
+        vk_present_image_copy(cb, src_view);
         extern void menu_render(void *cmd, uint32_t target_w, uint32_t target_h);
         menu_render((void *)cb, g_vk.sc_extent.width, g_vk.sc_extent.height);
     }
     uint64_t pb2 = plat_now_ns();
     vk_frame_end(swcap_want() ? "@swcap" : NULL);
     uint64_t pb3 = plat_now_ns();
-    up_seq = slot_seq[slot];
+    mlnp_seq = slot_seq[slot];
     g_presbrk_begin_ns = pb1 - pb0;
     g_presbrk_record_ns = pb2 - pb1;
     g_presbrk_end_ns = pb3 - pb2;
+#if defined(__ANDROID__) || defined(__OHOS__)
+    // b716: frame generation (GraphicsAccelerateKit HMS_FG_*, ohos_fg.c) for the MLN direct present: the same contract
+    // as vk_present_now's FG v2 block. The real frame has just been presented; when FG is switched on (setting
+    // frame_generation / g_settings.lsfg, BOTW_FRAME_GEN / LARECOMP_OHOS_FG) and the gate sees GPU headroom (or
+    // LARECOMP_FG_FORCE=1), ohos_fg gets the presented RGBA8 image (mlnp_img) and its predicted frame is presented in the
+    // next display slot through the window pass. Never delays the real frame. The scene depth / camera VP that exec.c
+    // feeds to ohos_fg_scene_depth / ohos_fg_capture_vp are not captured in MLN mode: FG runs on its cleared dummy
+    // depth (colour-guided interpolation) with identity matrices until mln_maleoon.cpp exports them.
+    if (vk_fg_enabled()) {
+        static uint64_t fg_last_asked;
+        static double fg_dt_ema;
+        static TexBackend up_tb;
+        static uint32_t up_tb_w, up_tb_h;
+        uint64_t fg_asked = present_asked;
+        if (fg_asked && fg_last_asked && fg_asked > fg_last_asked) {
+            uint64_t d = fg_asked - fg_last_asked;
+            if (d > 1000000ull && d < 500000000ull)
+                fg_dt_ema = fg_dt_ema > 0 ? fg_dt_ema * 0.9 + (double)d * 0.1 : (double)d;
+        }
+        fg_last_asked = fg_asked;
+        if (up_tb_w != w || up_tb_h != h) {
+            memset(&up_tb, 0, sizeof up_tb);
+            up_tb.image = mlnp_img;
+            up_tb.format = VK_FORMAT_R8G8B8A8_UNORM;
+            up_tb.base_type = VK_IMAGE_VIEW_TYPE_2D;
+            up_tb.width = w; up_tb.height = h; up_tb.depth = 1; up_tb.layers = 1; up_tb.levels = 1; up_tb.samples = 1;
+            up_tb.aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+            up_tb.gpu_owned = true; up_tb.uploaded = true;
+            up_tb_w = w; up_tb_h = h;
+        }
+        extern int vk_fg_frame(TexBackend *game, TexBackend **gen, uint64_t game_dt_ns, double gpu_ms,
+                               uint64_t vsync_ns, int display_timing);
+        extern double vk_frame_gpu_ms(void);
+        // ohos_fg's copy from game->image declares GENERAL on both sides (its barriers are GENERAL -> GENERAL): move
+        // mlnp_img out of the present's SHADER_READ_ONLY first, in the next submission's command buffer.
+        VkCommandBuffer fcb = vk_cmd();
+        image_barrier(fcb, mlnp_img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
+        TexBackend *gen = NULL;
+        double gpu_ms = vk_frame_gpu_ms();
+        uint64_t vsync = __atomic_load_n(&vs_period, __ATOMIC_RELAXED);
+        if (vk_fg_frame(&up_tb, &gen, (uint64_t)fg_dt_ema, gpu_ms, vsync, display_timing ? 1 : 0) && gen) {
+            uint64_t base = plat_now_ns();
+            if (vk_frame_begin(black)) {
+                VkCommandBuffer gcb = vk_cmd();
+                float pv[8] = {0, 0, 0, 0, 0, 0, 1, 1};  // (the MLN direct present's geometry: no widescreen crop)
+                vk_present_draw(gcb, gen, (float)((ew - vw) * 0.5), (float)((eh - vh) * 0.5), vw, vh, pv);
+                g_drawing_generated = true;
+                menu_render((void *)gcb, g_vk.sc_extent.width, g_vk.sc_extent.height);
+                g_drawing_generated = false;
+                g_present_at = display_timing ? base + (vsync ? vsync : 16666667ull) : 0;
+                vk_frame_end(NULL);
+                mlnp_seq = slot_seq[slot];  // the predicted frame's submission copied mlnp_img: next present waits for it
+                perf_trace_note_present(0, 1);
+            } else {
+                renderer_submit();  // flush the recorded FG dispatch if no predicted window image is available
+            }
+        }
+    }
+#endif
     __atomic_add_fetch(&total_frames, 1, __ATOMIC_RELAXED);
 #if defined(__ANDROID__) || defined(__OHOS__)
     if (vk_async_on()) __atomic_add_fetch(&g_game_frames, 1, __ATOMIC_RELAXED);
     present_game_half();
 #endif
     return true;
+}
+
+bool vk_mln_present_rgba(const uint8_t *rgba, uint32_t w, uint32_t h) {
+    if (!rgba) return false;
+    uint8_t *dst = vk_mln_present_stage(w, h);
+    if (!dst) return false;
+    memcpy(dst, rgba, (size_t)((VkDeviceSize)w * h * 4));
+    return vk_mln_present_rgba_go(w, h);
 }

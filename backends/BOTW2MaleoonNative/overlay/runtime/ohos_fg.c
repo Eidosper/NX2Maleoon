@@ -432,6 +432,9 @@ static int mat4_inv(const float in[16], float out[16]) {
     return 1;
 }
 
+// b716: the MLN direct present (device.c vk_mln_present_rgba) asks before recording its FG plumbing.
+int vk_fg_enabled(void) { return fg_wanted(); }
+
 int vk_fg_status(const char **why) {
     int on = fg_wanted();
     if (why) *why = FG.failed ? FG.reason : !on ? "off" : FG.generating ? "generating" :
@@ -640,6 +643,7 @@ int vk_fg_frame(TexBackend *game, TexBackend **gen, uint64_t game_dt_ns, double 
     return 1;
 }
 #else
+int vk_fg_enabled(void) { return 0; }
 int vk_fg_status(const char **why) { if (why) *why = "not OHOS"; return -1; }
 int vk_fg_frame(void *game, void **gen, uint64_t game_dt_ns, double gpu_ms, uint64_t vsync_ns, int display_timing) {
     (void)game, (void)gen, (void)game_dt_ns, (void)gpu_ms, (void)vsync_ns, (void)display_timing;

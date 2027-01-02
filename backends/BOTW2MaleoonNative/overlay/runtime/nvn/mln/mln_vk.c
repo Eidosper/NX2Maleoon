@@ -8668,17 +8668,12 @@ static const MlnLowerHooks g_hooks = {
     .barrier = vk_barrier,
 };
 
-// b640: LARECOMP_MLN_DIRECT_ONLY=<mode>
-//   1 = the direct (Maleoon) frame is the only displayed output; skip the Vulkan lowering pass entirely.
-//       (NOTE: breaks the Vulkan compute chain that feeds the direct renderer, e.g. grass -> for A/B measurement only.)
-//   2 = direct from the bridge + Vulkan lowering only for COMPUTE (dispatch/report/update/barrier); graphics lowering
-//       hooks are no-ops.  Keeps the compute->guest-heap stores alive while dropping the 3.8k-draw Vulkan lowering.
-// The Vulkan device/swapchain/present bridge (vk_mln_present_rgba) always stays: it still puts the direct RGBA8 on screen.
-static int mlnDirectOnlyMode(void) {
-    static int v = -1;
-    if (v < 0) { const char *e = getenv("LARECOMP_MLN_DIRECT_ONLY"); v = (e && *e) ? atoi(e) : 0; }
-    return (v > 0 && mlnDirectShadowEnabled()) ? v : 0;
-}
+// b680: mln mode's Vulkan lowering runs as a debug shadow frame next to the direct Maleoon renderer, and can be
+// switched off/limited from the outside: mln_vk_shadow_level() (LARECOMP_MLN_VK_SHADOW, see mln.h / mln_backend.c).
+//   1 = full Vulkan lowering (default)      0 = off (direct only)      2 = compute only (graphics hooks are no-ops)
+// Only mln mode has a shadow frame; in the vulkan backend this is always 1 (its Vulkan lowering is the real renderer).
+// Legacy alias kept in mln_vk_shadow_level(): LARECOMP_MLN_DIRECT_ONLY=1 -> off, =2 -> compute only.
+static int mlnDirectOnlyMode(void) { return mln_vk_shadow_level(); }
 static void cs_begin_render(void *u, const MlnRenderTargets *rt, uint32_t id) { (void)u; (void)rt; (void)id; }
 static void cs_end_render(void *u, uint32_t id) { (void)u; (void)id; }
 static void cs_clear_color(void *u, uint32_t index, const float color[4], uint32_t mask, int32_t sx, int32_t sy, int32_t sw, int32_t sh) {
@@ -8749,7 +8744,7 @@ uint32_t mlnVkLower(MlnCmdBuffer *cb) {
         LOG("[mln] lower: bad cb %p ops=%p n=%u cap=%u\n", (void *)cb, (void *)cb->ops, cb->op_count, cb->op_cap);
         return 0;
     }
-    if (mlnDirectOnlyMode() == 1) {  // b640 DIRECT_ONLY=1: only the direct bridge consumes the command buffer
+    if (mlnDirectOnlyMode() == 0) {  // b680: vk shadow off (LARECOMP_MLN_VK_SHADOW=0): only the direct bridge consumes the command buffer
         if (mlnDirectShadowEnabled()) mlnDirectShadowRun(g_frames, cb);
         if (ctt0) ct_lower_ns += pf_now() - ctt0;
         return 0;
@@ -8763,7 +8758,7 @@ uint32_t mlnVkLower(MlnCmdBuffer *cb) {
     if (pfo) { pf_wb_ns += pf_now() - pft; pft = pf_now(); }
     la_submit_begin();     // b120: LARECOMP_MLN_DLOGALL per-submission draw log
     MlnLowerer *low_use = &g_low;
-    if (mlnDirectOnlyMode() == 2) {  // b640: Vulkan lowering for compute only (graphics hooks are no-ops)
+    if (mlnDirectOnlyMode() == 2) {  // b680: vk shadow compute-only (LARECOMP_MLN_VK_SHADOW=compute)
         if (!g_low_cs_init) { mlnLowererInit(&g_low_cs, &g_hooks_cs); g_low_cs_init = 1; }
         low_use = &g_low_cs;
     }
@@ -8790,8 +8785,10 @@ uint32_t mlnVkLower(MlnCmdBuffer *cb) {
 static uint32_t g_presents, g_presfail;  // g_frames is declared above (shared with draw_dump_state)
 void mlnVkSubmitFrame(void) {
     if (!vk_on() || !have_device()) return;
-    if (mlnDirectOnlyMode() == 1) {  // b640: no Vulkan lowering ran this frame -> only direct frame-end + frame bookkeeping
+    if (mlnDirectOnlyMode() == 0) {  // b680: vk shadow off -> no Vulkan lowering ran this frame -> only direct frame-end + frame bookkeeping
+        uint64_t cd0 = ct_on() ? pf_now() : 0;  // b750: count the direct frame submit (SG/QueueSubmit) as submit, not other
         if (mlnDirectShadowEnabled()) mlnDirectShadowFrameEnd();
+        if (cd0) ct_sub_ns += pf_now() - cd0;
         g_frames++;
         g_prev_frame_scopes = g_frame_scopes;
         g_frame_scopes = 0;
@@ -9222,7 +9219,7 @@ static int cc_frame_replay(CmdCacheEntry *e) {
 
 // Entry point from nvnQueueSubmitCommands (replaces the per-CB lowering loop + mlnVkSubmitFrame).
 void mlnVkSubmitFrameCBs(MlnCmdBuffer **cbs, uint32_t n) {
-    if (mlnDirectOnlyMode() == 1) {  // b640: skip the Vulkan lowering + cmdcache; walk each cb through the direct bridge only
+    if (mlnDirectOnlyMode() == 0) {  // b680: vk shadow off -> skip the Vulkan lowering + cmdcache; walk each cb through the direct bridge only
         for (uint32_t i = 0; i < n; i++) mlnVkLower(cbs[i]);
         mlnVkSubmitFrame();
         return;
@@ -9477,7 +9474,43 @@ void mlnVkPresent(uint64_t guest_tex_handle) {
     const unsigned char *dpx = NULL;
     uint32_t dpw = 0, dph = 0;
     uint64_t ctq0 = (ctt0) ? pf_now() : 0;
-    int dpres = dp_on && mt && mlnDirectPresentTexture((void *)mt, &dpx, &dpw, &dph);
+    // b748: the rectangle of the presented window texture to show (nvnWindowSetCrop): full texture unless the game
+    // crops it (BOTW handheld renders 1280x720 in the top-left of a 1920x1080 window texture and crops to 1280x720).
+    extern int g_mln_win_crop[4];
+    uint32_t dpsx = 0, dpsy = 0, dpsw = 0, dpsh = 0;
+    // b726: fused present: direct readback (maleoon) -> convert straight into the Vulkan staging buffer -> upload/XEG/present.
+    uint8_t *dpdst = NULL;
+    int dpkind = 0;
+    {
+        extern int mlnDirectPresentReadback(void *mln_texture, const unsigned char **raw, uint32_t *w, uint32_t *h, int *kind);
+        extern int mlnDirectPresentPipelined(void *mln_texture, const unsigned char **raw, uint32_t *w, uint32_t *h, int *kind);
+        extern void mlnDirectPresentNoteTex(void *mln_texture);
+        extern uint8_t *vk_mln_present_stage(uint32_t w, uint32_t h);
+        if (dp_on && mt) {
+            // b736 test knobs: PIPE_TEST_SLEEP=ms idles between this frame's submit and the poll wait (does the GPU
+            // progress while the CPU sleeps?); PIPE_SKIP_PRESENT=1 keeps the poll wait but skips the Vulkan present.
+            { static int t_sl = -1;
+              if (t_sl < 0) { const char *e = getenv("LARECOMP_MLN_PIPE_TEST_SLEEP"); t_sl = e ? atoi(e) : 0; }
+              if (t_sl > 0) usleep((useconds_t)t_sl * 1000); }
+            // b731: pipeline ON -> show the PREVIOUS frame (its readback copy already ran in its own scheduling graph);
+            // empty queue / key mismatch falls back to the synchronous readback of the current frame.
+            if (mlnDirectPresentPipelined((void *)mt, &dpx, &dpw, &dph, &dpkind) ||
+                mlnDirectPresentReadback((void *)mt, &dpx, &dpw, &dph, &dpkind)) {
+                dpsx = 0; dpsy = 0; dpsw = dpw; dpsh = dph;
+                int cx = g_mln_win_crop[0], cy = g_mln_win_crop[1], cw = g_mln_win_crop[2], ch = g_mln_win_crop[3];
+                if (cw > 0 && ch > 0 && cx >= 0 && cy >= 0 && (uint32_t)cx + (uint32_t)cw <= dpw && (uint32_t)cy + (uint32_t)ch <= dph &&
+                    ((uint32_t)cw != dpw || (uint32_t)ch != dph)) {
+                    dpsx = (uint32_t)cx; dpsy = (uint32_t)cy; dpsw = (uint32_t)cw; dpsh = (uint32_t)ch;
+                }
+                dpdst = vk_mln_present_stage(dpsw, dpsh);
+            }
+            mlnDirectPresentNoteTex((void *)mt);
+        }
+    }
+    int dpres = dpdst != NULL;
+    static int t_skippres = -1;
+    if (t_skippres < 0) { const char *e = getenv("LARECOMP_MLN_PIPE_SKIP_PRESENT"); t_skippres = e && *e && strcmp(e, "0") != 0; }
+    if (dpres && t_skippres) dpres = 2;  // timed only: poll wait done, no convert/upload/Vulkan present
     uint64_t ctq1 = (ctt0) ? pf_now() : 0;
     if (ctq0) ct_p_dp_ns += ctq1 - ctq0;
     if (!vt && !dpres) {
@@ -9491,11 +9524,37 @@ void mlnVkPresent(uint64_t guest_tex_handle) {
     // all MLN images live in GENERAL; device.c's vk_mln_present_image barriers GENERAL -> SHADER_READ_ONLY and blits
     uint64_t pfvt = pfo ? pf_now() : 0;
     int pfpres = 0;
-    if (dpres) {
-        extern bool vk_mln_present_rgba(const uint8_t *rgba, uint32_t w, uint32_t h);
-        pfpres = vk_mln_present_rgba(dpx, dpw, dph) ? 1 : 0;
+    if (dpres == 1) {
+        extern void mlnDirectPresentConvert(int kind, const unsigned char *src, unsigned char *dst, uint32_t src_w,
+                                            uint32_t sx, uint32_t sy, uint32_t w, uint32_t h);
+        extern bool vk_mln_present_rgba_go(uint32_t w, uint32_t h);
+        mlnDirectPresentConvert(dpkind, dpx, dpdst, dpw, dpsx, dpsy, dpsw, dpsh);
+        {   static uint32_t lw, lh; static int lastc = -1; int crop = (dpsw != dpw || dpsh != dph);
+            if (crop != lastc || dpsw != lw || dpsh != lh) {
+                LOG("[mln] present: source %ux%u at (%u,%u) of %ux%u%s\n", dpsw, dpsh, dpsx, dpsy, dpw, dph,
+                    crop ? " (window crop)" : "");
+                lastc = crop; lw = dpsw; lh = dpsh;
+            }
+        }
+        {   // b739 debug: LARECOMP_MLN_PIPE_SIG=<start frame> logs a 24x14 luminance signature of the presented image for 1200 frames
+            static long sig_from = -2;
+            if (sig_from == -2) { const char *e = getenv("LARECOMP_MLN_PIPE_SIG"); sig_from = (e && *e) ? atol(e) : -1; }
+            if (sig_from >= 0 && (long)g_frames >= sig_from && (long)g_frames < sig_from + 4000) {
+                char hx[24 * 14 * 2 + 2];
+                int hp = 0;
+                for (int gy = 0; gy < 14; gy++)
+                    for (int gx = 0; gx < 24; gx++) {
+                        uint32_t x = (uint32_t)((gx + 0.5) * dpsw / 24), y = (uint32_t)((gy + 0.5) * dpsh / 14);
+                        const unsigned char *p = dpdst + ((size_t)y * dpsw + x) * 4;
+                        unsigned lum = (p[0] * 54 + p[1] * 183 + p[2] * 19) >> 8;
+                        hp += snprintf(hx + hp, sizeof hx - (size_t)hp, "%02x", lum > 255 ? 255 : lum);
+                    }
+                LOG("[mln] sig %u kind=%d %s\n", g_frames, dpkind, hx);
+            }
+        }
+        pfpres = vk_mln_present_rgba_go(dpsw, dpsh) ? 1 : 0;
     }
-    if (!pfpres && vt)
+    if (!pfpres && vt && dpres != 2)
         pfpres = vk_mln_present_image(vt->img, vt->view, (int)VK_IMAGE_LAYOUT_GENERAL, (int)vt->w, (int)vt->h);
     if (pfo) pf_presentvulkan_ns += pf_now() - pfvt;
     if (ctq0) {
@@ -9775,6 +9834,17 @@ void mlnVkPresent(uint64_t guest_tex_handle) {
             ct_lower_ns = ct_sub_ns = ct_pres_ns = 0;
             ct_p_pre_ns = ct_p_dp_ns = ct_p_rgba_ns = ct_p_post_ns = 0;
             ct_frame_acc_ns = 0; ct_n = 0;
+            {   // b725/b731: breakdown of direct present (dp), submit_objects and the async frame pipeline for the CPUTIME line above
+                extern void mlnDirectPresentBrk(double *out);
+                extern int mlnDirectPipeOn(void);
+                double b[20];
+                mlnDirectPresentBrk(b);
+                LOG("[mln] dpbrk#%u dp{og=%.2f oop=%.2f conv=%.2f n=%.0f} so{create=%.2f qs=%.2f wt=%.2f des=%.2f n=%.0f}"
+                    " pip{on=%d q=%.0f pres=%.0f drop=%.0f pw=%.2fms(%.0f) rw=%.2fms(%.0f) to=%.0f poll=%.2f inv=%.2f n=%.0f}\n",
+                    ct_print_n, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8],
+                    mlnDirectPipeOn(), b[14], b[10], b[11], b[9], b[10], b[12], b[15], b[13],
+                    b[16], b[17], b[18]);
+            }
         }
     }
 }

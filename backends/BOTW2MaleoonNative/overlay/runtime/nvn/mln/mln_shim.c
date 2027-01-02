@@ -440,9 +440,20 @@ MSHIM(nvnWindowSetPresentInterval) {
     MlnWindowObj *w = (MlnWindowObj *)SH_HOST(SH_A(0));
     if (w) w->interval = (int)SH_A(1);
 }
+// b748: the window crop (nvnWindowSetCrop, window-texture pixels, top-left origin) the game asks the display to show.
+// BOTW 1.9.0 in handheld mode keeps its window texture 1920x1080 and renders the 1280x720 layout into its top-left
+// corner, then crops the window to (0,0,1280,720): the presenter shows only that rectangle (mln_vk.c mlnVkPresent).
+int g_mln_win_crop[4];  // {x, y, w, h}; w/h 0 = whole window texture
 MSHIM(nvnWindowSetCrop) {
     MlnWindowObj *w = (MlnWindowObj *)SH_HOST(SH_A(0));
-    if (w) { w->crop[0] = (int)SH_A(1); w->crop[1] = (int)SH_A(2); w->crop[2] = (int)SH_A(3); w->crop[3] = (int)SH_A(4); }
+    int cr[4] = {(int)SH_A(1), (int)SH_A(2), (int)SH_A(3), (int)SH_A(4)};
+    if (w) memcpy(w->crop, cr, sizeof cr);
+    static int lc[4] = {-99999, 0, 0, 0};
+    if (memcmp(lc, cr, sizeof cr) != 0) {
+        memcpy(lc, cr, sizeof cr);
+        memcpy(g_mln_win_crop, cr, sizeof cr);
+        LOG("[mln] window crop %d %d %d %d\n", cr[0], cr[1], cr[2], cr[3]);
+    }
 }
 MSHIM(nvnWindowAcquireTexture) {
     MlnWindowObj *w = (MlnWindowObj *)SH_HOST(SH_A(0));

@@ -49,6 +49,7 @@ bool vk_present_generated(void);        // vulkan/device.c: a generated frame's 
 unsigned vk_background_count(void);     // vulkan/device.c: the times the app went to the background
 unsigned rt_reboot_count(void);         // main.c: the game's restarts and returns to the start screen
 void ohos_output_scale_last(int *out_w, int *out_h, int *scene_w, int *scene_h);  // nvn/output_scale.c: current sizes
+void vk_mln_present_res(int *sw, int *sh, int *ow, int *oh, int *xeg);  // nvn/vulkan/device.c: last MLN direct present sizes
 const char *mln_lowering_name(void);  // nvn/mln/mln_backend.c: NVN / Vulkan / Mln perf overlay tag
 }
 #include "low1.h"
@@ -392,9 +393,14 @@ void perf_overlay_draw(ImVec2 display, float scale, bool menu_open) {
     // current sizes: 3D scene render resolution (follows the dynamic resolution steps) > output resolution
     int out_w = 0, out_h = 0, scene_w = 0, scene_h = 0;
     ohos_output_scale_last(&out_w, &out_h, &scene_w, &scene_h);
+    // MLN direct present does not go through output_scale: report the image the game presented (its own render size,
+    // e.g. 1280x720 handheld / 1920x1080 docked) and what the window got (the fitted box, XEG-upscaled when active).
+    int mw = 0, mh = 0, mow = 0, moh = 0, mxeg = 0;
+    vk_mln_present_res(&mw, &mh, &mow, &moh, &mxeg);
+    if (mw > 0 && mh > 0 && mow > 0 && moh > 0) { scene_w = mw; scene_h = mh; out_w = mow; out_h = moh; }
     char res[48];
     if (scene_w > 0 && scene_h > 0 && out_w > 0 && out_h > 0)
-        snprintf(res, sizeof res, "%dx%d>%dx%d", scene_w, scene_h, out_w, out_h);
+        snprintf(res, sizeof res, "%dx%d>%dx%d%s", scene_w, scene_h, out_w, out_h, mxeg ? " XEG" : "");
     else strcpy(res, "--");
 
     bool rt_on = ohos_rt_effective() != 0;

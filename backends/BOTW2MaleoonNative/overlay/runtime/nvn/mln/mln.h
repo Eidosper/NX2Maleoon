@@ -303,6 +303,27 @@ int mln_backend_active(void);
 const char *mln_backend_name(void);
 const char *mln_lowering_name(void);  // perf overlay tag: NVN (legacy) / Vulkan (MLN->Vulkan) / Mln (direct Maleoon)
 
+// b680: the three graphics modes one HAP carries, kept independent of each other:
+//   MLN_MODE_NVN    LARECOMP_BACKEND=nvn (default)       legacy NVN HLE -> exec.c -> Vulkan
+//   MLN_MODE_VULKAN LARECOMP_BACKEND=mln                 MLN front end -> mln_vk.c Vulkan lowering ONLY.
+//                                                        No Maleoon / direct code runs: mln_gfx_mode_direct()==0,
+//                                                        mlnDirectShadowEnabled()==0, mlnDirectPresentEnabled()==0,
+//                                                        LARECOMP_MLN_DIRECT_* knobs are not consulted, libmaleoon is not loaded.
+//   MLN_MODE_MLN    + LARECOMP_MLN_IMPL=direct            MLN front end -> mln_maleoon.cpp direct Maleoon lowering;
+//                                                        that is the presented image (mlnDirectPresentEnabled()).
+//                                                        The Vulkan lowering MAY run alongside as a debug shadow frame,
+//                                                        selected by mln_vk_shadow_level() (LARECOMP_MLN_VK_SHADOW).
+enum { MLN_MODE_NVN = 0, MLN_MODE_VULKAN = 1, MLN_MODE_MLN = 2 };
+int mln_gfx_mode(void);
+int mln_gfx_mode_direct(void);  // 1 only in MLN_MODE_MLN
+// mln mode only - how much of the Vulkan lowering (mln_vk.c) runs as the debug shadow frame next to the direct renderer:
+//   1 = full Vulkan lowering (graphics + compute), the default; LARECOMP_MLN_VK_SHADOW=1/on
+//   0 = off, direct only (the Vulkan device/swapchain/present bridge stays); LARECOMP_MLN_VK_SHADOW=0/off
+//   2 = Vulkan compute only (graphics lowering hooks are no-ops); LARECOMP_MLN_VK_SHADOW=compute/2
+// Legacy alias: LARECOMP_MLN_DIRECT_ONLY=1 -> 0 (off), =2 -> 2 (compute).  vulkan/nvn modes always return 1
+// (their Vulkan lowering is the main renderer, not a shadow).
+int mln_vk_shadow_level(void);
+
 // ---------------------------------------------------------------- ABI hook (mln_abi.c)
 
 int mln_abi_available(void);

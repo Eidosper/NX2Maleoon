@@ -11,8 +11,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <unistd.h>
+#include <sched.h>
 #include <time.h>
 #include <math.h>
+#if defined(__aarch64__) || defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 // Resolve the full Mln entry-point table the same way the b448-b455 probes did: libmaleoon only exports
 // MlnGetDeviceProcAddr; device-level symbols come from GPA(device).
@@ -97,6 +101,30 @@ static int create_ctx(D *d) {
     g_api.GetGpuMemoryProperties(d->dev, &d->memprops);
     dlog("ctx device=%p queue=%p driver=0x%08x memTypes=%u", (void *)d->dev, (void *)d->queue,
          d->props.driverVersion, d->memprops.memoryTypeCount);
+    for (uint32_t mi = 0; mi < d->memprops.memoryTypeCount; mi++)  // b728: memory type table (vis=2 coh=4 cached=8 devlocal=1)
+        dlog("memtype[%u] flags=0x%x heap=%u", mi, d->memprops.memoryTypes[mi].propertyFlags, (unsigned)d->memprops.memoryTypes[mi].heapIndex);
+    // b717: native ray tracing capability probe (for the reflective-material RT plan; log-only, no behavior change).
+    {
+        MlnGpuFeatures feat{};
+        if (g_api.GetGpuFeatures && g_api.GetGpuFeatures(d->dev, &feat) == MLN_STATUS_SUCCESS)
+            dlog("rt feat: accelerationStructure=%d rayQuery=%d callable(raygen/compute/frag)=%d/%d/%d",
+                 (int)feat.accelerationStructure, (int)feat.rayQuery, (int)feat.callableInRaygen,
+                 (int)feat.callableInCompute, (int)feat.callableInFragment);
+        else dlog("rt feat: MlnGetGpuFeatures unavailable");
+        MlnRayTracingCapabilities caps{};
+        if (g_api.GetRayTracingCapabilities && g_api.GetRayTracingCapabilities(d->dev, &caps) == MLN_STATUS_SUCCESS)
+            dlog("rt caps: geo=%llu inst=%llu prim=%llu asPerStage=%u asPerSet=%u scratchAlign=%u callables=%u rtWG=%ux%ux%u",
+                 (unsigned long long)caps.maxGeometriesPerStructure, (unsigned long long)caps.maxInstancesPerStructure,
+                 (unsigned long long)caps.maxPrimitivesPerGeometry, caps.maxAccelerationStructuresPerStage,
+                 caps.maxAccelerationStructuresPerBindingSet, caps.minScratchOffsetAlignment, caps.maxCallablesPerProgram,
+                 caps.maxComputeRaytracingWorkGroupsX, caps.maxComputeRaytracingWorkGroupsY,
+                 caps.maxComputeRaytracingWorkGroupsZ);
+        else dlog("rt caps: MlnGetRayTracingCapabilities unavailable");
+        dlog("rt syms: asOG=%d asDG=%d buildSizes=%d createAS=%d asAddr=%d checkCompat=%d", g_api.CreateAccelerationStructureObjectGroup != nullptr,
+             g_api.CreateAccelerationStructureDataGraph != nullptr, g_api.GetAccelerationStructureBuildSizes != nullptr,
+             g_api.CreateAccelerationStructure != nullptr, g_api.GetAccelerationStructureDeviceAddress != nullptr,
+             g_api.CheckAccelerationStructureCompatibility != nullptr);
+    }
     return 1;
 }
 
@@ -136,6 +164,38 @@ static MlnDeviceMemory alloc_resource_mem(const D *d, MlnResource res, bool host
     mad.allocationSize = mr.size;
     mad.memoryTypeIndex = mt;
     mad.dedicatedResource = res;
+    MlnDeviceMemory mem = g_api.AllocateMemory(d->dev, &mad);
+    if (!mem) return nullptr;
+    MlnBindResourceMemoryDescriptor bmd{};
+    bmd.resource = res;
+    bmd.memory = mem;
+    bmd.offset = 0;
+    g_api.BindResourceMemory(d->dev, &bmd);
+    return mem;
+}
+
+// b726: readback buffers are read by the CPU right after the GPU wrote them, so prefer HOST_CACHED memory (type 0xb =
+// DEVICE_LOCAL|HOST_VISIBLE|HOST_CACHED on this GPU) instead of the uncached coherent type pick_mem_type() returns:
+// uncached CPU reads measured ~1.1 GB/s (7.5 ms for one 1080p frame).  Non-coherent: callers invalidate before reading.
+static MlnDeviceMemory alloc_resource_mem_cached(const D *d, MlnResource res, MlnDeviceSize *out_size) {
+    MlnResourceMemoryRequirementsDescriptor rrd{};
+    MlnMemoryRequirements mr{};
+    rrd.resource = res;
+    g_api.GetResourceMemoryRequirements(d->dev, &rrd, &mr);
+    if (out_size) *out_size = mr.size;
+    uint32_t mt = 0xffffffffu;
+    for (uint32_t i = 0; i < d->memprops.memoryTypeCount; i++) {
+        uint32_t f = d->memprops.memoryTypes[i].propertyFlags;
+        if (!(mr.memoryTypeBits & (1u << i))) continue;
+        if ((f & (MLN_MEMORY_PROPERTY_HOST_VISIBLE_BIT | MLN_MEMORY_PROPERTY_HOST_CACHED_BIT)) ==
+            (MLN_MEMORY_PROPERTY_HOST_VISIBLE_BIT | MLN_MEMORY_PROPERTY_HOST_CACHED_BIT)) { mt = i; break; }
+    }
+    if (mt == 0xffffffffu) return alloc_resource_mem(d, res, true, out_size);
+    static int logged;
+    if (!logged) { logged = 1; fprintf(stderr, "[mln] direct: readback mem: cached type %u\n", mt); fflush(stderr); }
+    MlnMemoryAllocateDescriptor mad{};
+    mad.allocationSize = mr.size;
+    mad.memoryTypeIndex = mt;
     MlnDeviceMemory mem = g_api.AllocateMemory(d->dev, &mad);
     if (!mem) return nullptr;
     MlnBindResourceMemoryDescriptor bmd{};
@@ -225,7 +285,15 @@ static MlnObjectGroup make_barrier_og(const D *d, MlnResource img, MlnImageLayou
     return g_api.CreateBarrierObjectGroup(d->dev, &bogd);
 }
 
+static void ds_tex_flush(void);  // b715: drain deferred texture uploads (defined with the upload staging code)
+static uint64_t ds_now_ns(void);  // b725: forward decl (defined below) for the submit/present breakdown timers
+
+// b725: submit_objects breakdown (ms accumulators + call count), printed from the CPUTIME line for present/dp analysis
+static uint64_t g_so_t_create, g_so_t_qs, g_so_t_wt, g_so_t_des, g_so_n;
+
 static int submit_objects(const D *d, MlnObjectGroup *ogs, uint32_t n, bool transfer, uint64_t pass_id) {
+    uint64_t sT0 = ds_now_ns();
+    ds_tex_flush();  // b715: pixels of textures created since the last scope boundary must be on the GPU before this submit
     MlnDataGraph dg = nullptr;
     if (transfer) {
         MlnTransferDataGraphDescriptor tgd{};
@@ -244,6 +312,7 @@ static int submit_objects(const D *d, MlnObjectGroup *ogs, uint32_t n, bool tran
         g_api.DestroyDataGraph(d->dev, dg);
         return 0;
     }
+    uint64_t sT1 = ds_now_ns();
     MlnDataGraphSubmitDescriptor dgs{};
     dgs.dataGraph = dg;
     dgs.passId = pass_id;
@@ -255,9 +324,13 @@ static int submit_objects(const D *d, MlnObjectGroup *ogs, uint32_t n, bool tran
     sd.schedulingGraphCount = 1;
     sd.schedulingGraphs = &sgs;
     MlnStatus st = g_api.QueueSubmit(d->queue, &sd);
+    uint64_t sT2 = ds_now_ns();
     MlnStatus wt = g_api.QueueWaitIdle(d->queue);
+    uint64_t sT3 = ds_now_ns();
     g_api.DestroySchedulingGraph(d->dev, sg);
     g_api.DestroyDataGraph(d->dev, dg);
+    uint64_t sT4 = ds_now_ns();
+    g_so_t_create += sT1 - sT0; g_so_t_qs += sT2 - sT1; g_so_t_wt += sT3 - sT2; g_so_t_des += sT4 - sT3; g_so_n++;
     if (st != MLN_STATUS_SUCCESS || wt != MLN_STATUS_SUCCESS) {
         dlog("submit(pass=%llu transfer=%d) st=%d wait=%d", (unsigned long long)pass_id, transfer ? 1 : 0, (int)st,
              (int)wt);
@@ -972,6 +1045,7 @@ struct DImg {
     MlnResourceView view_arr;  // b481: 2D_ARRAY view for a sampler2DArray (created on demand)
     MlnResourceView view_mips;  // b587: 2D view covering every mip level, used when sampling a mip-chain RT (D207 bloom pyramid)
     MlnResourceView view_cube;  // b607: CUBE view (all 6 faces + all mips) for a samplerCube over a 6-layer RT / sky cubemap
+    MlnResourceView view_cubearr;  // b712: CUBE_ARRAY view (all faces + all mips) for a samplerCubeArray binding
     uint8_t cube_ok;            // b607: image was created CUBE_COMPATIBLE (6-layer cubemap)
     uint32_t w, h;
     MlnFormat fmt;
@@ -997,6 +1071,7 @@ struct DImg {
     MlnResourceView view_alt;
     uint32_t view_alt_fmt, view_alt_lv, view_alt_ly;
     uint8_t srgb_rt;            // b655: written through an sRGB view -> the stored bytes are already gamma-encoded
+    uint32_t wr_frame;          // b741: guest frame id (g_ds.cur_frame) of the last scope that rendered into this RT
 };
 
 // uploaded static game texture (b478): keyed by MLN texture object pointer
@@ -1053,6 +1128,10 @@ struct DScope {
     uint8_t has_draw;
     MlnObjectGroup ogs[DD_SCOPE_OGS];
     uint32_t nogs;
+    // b711: cubemap-target scope bookkeeping (CUBELOG): which image / level / layer the scope draws into
+    int8_t cube_flag;
+    int16_t cube_d;
+    uint16_t cube_lv, cube_ly;
 };
 
 // persistent per-draw command/resource descriptors (kept alive until frame end so driver-side references stay valid)
@@ -1177,15 +1256,25 @@ static int ds_probetex_mode(void) {
 // IB descriptors carry the slice offset.  Chunks are reset at the end of each submitted frame (after the wait).
 #define DS_ARENA_ALIGN 256u
 #define DS_ARENA_CHUNK_MAX 16
+#define DS_PIP_SLOTS 2  // b731: frame-pipeline depth (frames in flight on the GPU: one arena / keep-list / readback buffer per slot)
 struct DArenaChunk {
     MlnResource res;
     MlnDeviceMemory mem;
     uint8_t *map;
     uint32_t cap, used;
 };
-static DArenaChunk g_arena[DS_ARENA_CHUNK_MAX];
-static uint32_t g_arena_n, g_arena_cur;
-static uint64_t g_arena_total_cap;
+struct DArena {
+    DArenaChunk ch[DS_ARENA_CHUNK_MAX];
+    uint32_t n;
+    uint32_t cur;
+    uint64_t total_cap;
+};
+// b731: the arena used to be reset right after the frame wait.  With the async frame pipeline the GPU still reads
+// frame f's snapshots while frame f+1 is lowered, so each pipeline slot owns its own arena (reset when the slot is
+// retired, two frames later).
+static DArena g_arena[DS_PIP_SLOTS];
+static int g_arena_slot;
+static inline DArena *ar_cur(void) { return &g_arena[g_arena_slot & (DS_PIP_SLOTS - 1)]; }
 
 static uint64_t ds_now_ns(void) {
     struct timespec ts;
@@ -1194,7 +1283,8 @@ static uint64_t ds_now_ns(void) {
 }
 
 static MlnResource ds_arena_new_chunk(uint32_t min_size) {
-    if (g_arena_n >= DS_ARENA_CHUNK_MAX) return nullptr;
+    DArena *ar = ar_cur();
+    if (ar->n >= DS_ARENA_CHUNK_MAX) return nullptr;
     uint32_t cap = 16u << 20;
     while (cap < min_size) cap <<= 1;
     D *d = &g_ds.ctx;
@@ -1212,11 +1302,11 @@ static MlnResource ds_arena_new_chunk(uint32_t min_size) {
     mm.memory = mem; mm.offset = 0; mm.size = cap;
     g_api.MapMemory(d->dev, &mm, &map);
     if (!map) { g_api.FreeMemory(d->dev, mem); g_api.DestroyResource(d->dev, res); return nullptr; }
-    DArenaChunk *c = &g_arena[g_arena_n++];
+    DArenaChunk *c = &ar->ch[ar->n++];
     c->res = res; c->mem = mem; c->map = (uint8_t *)map; c->cap = cap; c->used = 0;
-    g_arena_total_cap += cap;
-    dlog("shadow: arena chunk#%u cap=%uMB res=%p total=%lluMB", g_arena_n, cap >> 20, (void *)res,
-         (unsigned long long)(g_arena_total_cap >> 20));
+    ar->total_cap += cap;
+    dlog("shadow: arena chunk#%u cap=%uMB res=%p total=%lluMB", ar->n, cap >> 20, (void *)res,
+         (unsigned long long)(ar->total_cap >> 20));
     return res;
 }
 
@@ -1225,10 +1315,11 @@ static uint64_t ds_arena_alloc(uint32_t size, MlnResource *out_res) {
     if (!size) size = 16;
     if (size > (1u << 30)) return UINT64_MAX;
     size = (size + DS_ARENA_ALIGN - 1) & ~(DS_ARENA_ALIGN - 1);
-    for (uint32_t i = g_arena_cur; i < g_arena_n; i++) {
-        DArenaChunk *c = &g_arena[i];
+    DArena *ar = ar_cur();
+    for (uint32_t i = ar->cur; i < ar->n; i++) {
+        DArenaChunk *c = &ar->ch[i];
         if (c->cap - c->used >= size) {
-            g_arena_cur = i;
+            ar->cur = i;
             uint64_t off = c->used;
             c->used += size;
             *out_res = c->res;
@@ -1237,8 +1328,8 @@ static uint64_t ds_arena_alloc(uint32_t size, MlnResource *out_res) {
     }
     MlnResource r = ds_arena_new_chunk(size);
     if (!r) return UINT64_MAX;
-    g_arena_cur = g_arena_n - 1;
-    DArenaChunk *c = &g_arena[g_arena_n - 1];
+    ar->cur = ar->n - 1;
+    DArenaChunk *c = &ar->ch[ar->n - 1];
     uint64_t off = c->used;
     c->used += size;
     *out_res = r;
@@ -1246,23 +1337,28 @@ static uint64_t ds_arena_alloc(uint32_t size, MlnResource *out_res) {
 }
 
 static uint8_t *ds_arena_ptr(MlnResource res, uint64_t off) {
-    for (uint32_t i = 0; i < g_arena_n; i++)
-        if (g_arena[i].res == res && off < g_arena[i].cap) return g_arena[i].map + off;
+    for (int s = 0; s < DS_PIP_SLOTS; s++) {
+        DArena *ar = &g_arena[s];
+        for (uint32_t i = 0; i < ar->n; i++)
+            if (ar->ch[i].res == res && off < ar->ch[i].cap) return ar->ch[i].map + off;
+    }
     return nullptr;
 }
 
 static void ds_arena_reset(void) {
-    for (uint32_t i = 0; i < g_arena_n; i++) g_arena[i].used = 0;
-    g_arena_cur = 0;
+    DArena *ar = ar_cur();
+    for (uint32_t i = 0; i < ar->n; i++) ar->ch[i].used = 0;
+    ar->cur = 0;
 }
 
 static void ds_arena_flush(void) {
     D *d = &g_ds.ctx;
-    for (uint32_t i = 0; i < g_arena_n; i++) {
-        if (!g_arena[i].used) continue;
-        uint64_t sz = ((uint64_t)g_arena[i].used + 255u) & ~255ull;
-        if (sz > g_arena[i].cap) sz = g_arena[i].cap;
-        flush_mem(d, g_arena[i].mem, 0, sz);
+    DArena *ar = ar_cur();
+    for (uint32_t i = 0; i < ar->n; i++) {
+        if (!ar->ch[i].used) continue;
+        uint64_t sz = ((uint64_t)ar->ch[i].used + 255u) & ~255ull;
+        if (sz > ar->ch[i].cap) sz = ar->ch[i].cap;
+        flush_mem(d, ar->ch[i].mem, 0, sz);
     }
 }
 
@@ -1292,8 +1388,11 @@ static uint64_t g_ds_t_bscrt_ns;  // b642: old-path CreateBindingSet time (split
 static uint64_t g_ds_t_dsog_ns, g_ds_t_dsbs_ns, g_ds_t_dsdg_ns;  // b642: split of the frame-end destroy time (og / binding sets / data graphs)
 static uint64_t g_ds_t_sg_ns, g_ds_t_qs_ns, g_ds_t_wt_ns, g_ds_t_ds_ns;
 static uint64_t g_ds_t_snap_ns, g_ds_t_keep_ns, g_ds_t_og_ns, g_ds_t_upd_ns, g_ds_snap_bytes;
+static uint64_t g_ds_t_texup_ns;  // b715: deferred texture-upload flush time (batched transfer graph submit+wait)
+static uint32_t g_ds_texflush_n, g_ds_texflushed_n;
 static uint32_t g_ds_snap_n, g_ds_og_n;
 static uint32_t g_ds_frames_sub;
+static uint32_t g_ds_frames_ps;  // b720: frame count for the per-scope submit path (g_ds_frames_sub only counts batched frames)
 static uint64_t g_ds_dynchk_bytes, g_ds_t_dynchk_ns;
 static uint32_t g_ds_dynchk_n;
 
@@ -1311,26 +1410,27 @@ static DCmdKeep *ds_new_keep(void) {
 
 static MlnShaderPair g_dummy_pair;
 
+// b680: mode gate from mln_backend.c (mln.h defines MLN_MODE_*; not included here because the vendor maleoon.h owns
+// the Mln* typedefs).
+extern "C" int mln_gfx_mode_direct(void);
+
 static int d_shadow_env_on(void) {
-    const char *e = getenv("LARECOMP_MLN_DIRECT_SHADOW");
-    if (e && *e && atoi(e)) return 1;
-    const char *im = getenv("LARECOMP_MLN_IMPL");
-    if (im && !strcmp(im, "direct")) return 1;
-    return 0;
+    // b680: the direct Maleoon renderer exists only in mln mode (LARECOMP_MLN_IMPL=direct).  The vulkan backend runs no
+    // Maleoon/direct code at all: LARECOMP_MLN_DIRECT_SHADOW no longer turns it on there.
+    return mln_gfx_mode_direct();
 }
 
-// b541: direct present: in mln mode (LARECOMP_MLN_IMPL=direct) the screen shows the MLN direct renderer's image of
-// the presented window texture; Vulkan lowering stays on as the shadow frame.  LARECOMP_MLN_DIRECT_PRESENT=0 turns
-// it off (back to: Vulkan lowering on screen, MLN direct only as the shadow / capture).  Other backends never
-// default it on.
+// b541: direct present: in mln mode the screen shows the MLN direct renderer's image of the presented window texture;
+// the Vulkan lowering (if not disabled by LARECOMP_MLN_VK_SHADOW) is the shadow frame.  LARECOMP_MLN_DIRECT_PRESENT=0
+// turns the direct image off (back to: Vulkan lowering on screen).  Other modes never present the direct renderer.
+// b680: mln mode only.
 static int ds_present_env(void) {
     static int v = -1;
     if (v < 0) {
-        const char *e = getenv("LARECOMP_MLN_DIRECT_PRESENT");
-        if (e && *e) v = atoi(e) != 0;
+        if (!mln_gfx_mode_direct()) v = 0;
         else {
-            const char *im = getenv("LARECOMP_MLN_IMPL");
-            v = (im && !strcmp(im, "direct")) ? 1 : 0;
+            const char *e = getenv("LARECOMP_MLN_DIRECT_PRESENT");
+            v = (e && *e) ? (atoi(e) != 0) : 1;
         }
     }
     return v;
@@ -1957,12 +2057,13 @@ static DImg *ds_get_rt_img(void *t, uint32_t raw_fmt, uint32_t tw, uint32_t th, 
     slot->key = t; slot->img = img; slot->mem = mem; slot->view = view; slot->w = w; slot->h = h; slot->fmt = fmt;
     slot->view_arr = nullptr;  // b522: was left uninitialised -> ds_img_array_view handed the driver a garbage view ptr
     slot->view_mips = nullptr;
-    slot->view_cube = nullptr; slot->cube_ok = (cflags && layers >= 6) ? 1 : 0;
+    slot->view_cube = nullptr; slot->view_cubearr = nullptr; slot->cube_ok = (cflags && layers >= 6) ? 1 : 0;
     slot->is_depth = depth; slot->is_rt = 1; slot->dumped = 0; slot->data_addr = 0; slot->data_size = 0;
     slot->rt_noted = 0; slot->barrier_og = nullptr;
     slot->levels = levels; slot->aspect = aspect; slot->layers = layers;
     slot->is3d = (uint8_t)(d3 > 1); slot->d3 = d3;
     slot->view_alt = nullptr; slot->view_alt_fmt = 0; slot->view_alt_lv = 0; slot->view_alt_ly = 0; slot->srgb_rt = 0;
+    slot->wr_frame = 0;
     memset(slot->view_lv, 0, sizeof slot->view_lv);
     memset(slot->view_slice, 0, sizeof slot->view_slice);
     g_ds.stat_img_new++;
@@ -2019,6 +2120,11 @@ static MlnResourceView ds_img_slice_view(DImg *im, uint32_t lv, uint32_t ly) {
     MlnImageViewDescriptor ivd{};
     ivd.imageResource = im->img;
     ivd.viewType = MLN_IMAGE_VIEW_TYPE_2D;
+    {   // b708: bisect toggle — build cube-image slice views as single-layer 2D_ARRAY views (same subresource range)
+        static int va = -1;
+        if (va < 0) { const char *e = getenv("LARECOMP_MLN_DIRECT_CUBESLICE_VA"); va = (e && *e && atoi(e)) ? 1 : 0; }
+        if (va && im->cube_ok) ivd.viewType = MLN_IMAGE_VIEW_TYPE_2D_ARRAY;
+    }
     ivd.format = im->fmt;
     ivd.subresourceRange.aspectMask = im->aspect ? im->aspect : MLN_IMAGE_ASPECT_COLOR_BIT;
     ivd.subresourceRange.baseMipLevel = lv;
@@ -2355,6 +2461,312 @@ static MlnResourceView ds_make_tex_view_mips(MlnResource img, MlnFormat fmt, uin
     return g_api.CreateImageResourceView(d->dev, &ivd);
 }
 
+// ---- b715: deferred, batched guest-texture uploads ------------------------------------------------
+// Every new guest texture used to pay two synchronous QueueSubmit+QueueWaitIdle round-trips right inside the draw
+// loop (pre-barrier + copy, then post-barrier), each with its own staging buffer create/map/destroy.  While the
+// camera rotates dozens of new textures appear within a few frames: b644 rot720 frames 1860..1940 created 310
+// textures (91 in the first 10 frames) and bsfill went 35 -> 70 ms/frame (fps 4.7 -> 2.99).  Now the decoded
+// levels are memcpy'd into one persistent mapped staging buffer and a single transfer graph (pre-barriers, all
+// copies, post-barriers) is submitted by ds_tex_flush() before the scope (or any other) submit needs the pixels.
+struct DTxCopy {
+    MlnResource img;
+    uint32_t nlv;
+    MlnBufferImageCopyRegion regs[DS_IMG_MAX_LEVELS];
+    MlnCopyBufferToImageDescriptor cbi;
+    MlnTransferCommandDescriptor tc;
+    // b718: level-0 CPU reference for TXVERIFY (post-flush GPU readback comparison)
+    uint64_t vbytes;
+    uint32_t vw, vh, vrb, cpu_hash, cpu_first4;
+};
+#define DS_TXQ_MAX 64
+static DTxCopy g_txq[DS_TXQ_MAX];
+static uint32_t g_txq_n;
+static MlnResource g_txstg;
+static MlnDeviceMemory g_txstg_mem;
+static void *g_txstg_map;
+static MlnDeviceSize g_txstg_size;
+static uint32_t g_txstg_used;
+static int g_txflush_busy;
+static uint32_t g_txflush_fail;
+static uint32_t ds_fnv32(const uint8_t *p, size_t n) {
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < n; i++) h = (h ^ p[i]) * 16777619u;
+    return h;
+}
+
+static int ds_txstg_ensure(uint64_t need) {
+    if (g_txstg && g_txstg_map && g_txstg_size >= need) return 1;
+    D *d = &g_ds.ctx;
+    if (g_txstg) {
+        g_api.DestroyResource(d->dev, g_txstg);
+        if (g_txstg_mem) g_api.FreeMemory(d->dev, g_txstg_mem);
+        g_txstg = nullptr; g_txstg_mem = nullptr; g_txstg_map = nullptr; g_txstg_size = 0; g_txstg_used = 0;
+    }
+    uint64_t sz = need * 2;
+    if (sz < (16ull << 20)) sz = 16ull << 20;
+    if (sz > (256ull << 20)) sz = 256ull << 20;
+    if (sz < need) sz = need;
+    MlnDeviceSize alloc = 0;
+    g_txstg = make_buffer(d, (MlnDeviceSize)sz, MLN_BUFFER_USAGE_TRANSFER_SRC_BIT, true, &g_txstg_mem, &g_txstg_map, &alloc);
+    if (!g_txstg || !g_txstg_map) {
+        if (g_txstg) { g_api.DestroyResource(d->dev, g_txstg); g_txstg = nullptr; }
+        if (g_txstg_mem) { g_api.FreeMemory(d->dev, g_txstg_mem); g_txstg_mem = nullptr; }
+        g_txstg_map = nullptr; g_txstg_size = 0;
+        dlog("shadow: txstg alloc FAIL need=%llu", (unsigned long long)need);
+        return 0;
+    }
+    g_txstg_size = (MlnDeviceSize)sz;
+    dlog("shadow: txstg %.0fMB buf=%p", (double)sz / 1048576.0, (void *)g_txstg);
+    return 1;
+}
+
+// b718: alignment of every MlnBufferImageCopyRegion.bufferOrigin inside the shared staging buffer.  b715 packed
+// the mip levels of all queued textures back to back: a chain ending in 1x1/2x2 levels leaves a 4-mod-16 running
+// offset, so the NEXT texture staged into the same flush got a bufferOrigin that was not even 16-byte aligned and
+// its GPU copy came out partially corrupted (TXVERIFY: 512x512 lv=10 at origin 5460 -> FNV mismatch, first pixels
+// right, later rows wrong; the first texture of each batch at origin 0 always verified OK).  The old per-texture
+// path always started at 0 so every level >= 16 B was naturally aligned.  Pad every level to 512 B.
+#define DS_TX_ALIGN 512u
+static uint64_t ds_tx_align(uint64_t n) { return (n + (uint64_t)(DS_TX_ALIGN - 1)) & ~(uint64_t)(DS_TX_ALIGN - 1); }
+// Queue one decoded texture (level 0..nlv-1) for upload.  The data is copied into the staging buffer now (the
+// caller frees its decode buffers right after); the GPU copy happens in ds_tex_flush().
+static int ds_tex_stage(MlnResource img, uint32_t nlv, uint8_t *const *data, const uint32_t *ws, const uint32_t *hs,
+                        const uint32_t *rbs) {
+    if (!img || !nlv || nlv > DS_IMG_MAX_LEVELS) return 0;
+    uint64_t total = 0;
+    for (uint32_t lv = 0; lv < nlv; lv++) total += ds_tx_align((uint64_t)rbs[lv] * hs[lv]);  // b718: padded origins
+    if (!total || total > (96ull << 20)) return 0;
+    if (g_txq_n >= DS_TXQ_MAX) ds_tex_flush();
+    if (g_txstg && g_txstg_size < total) ds_tex_flush();  // pending copies point into the old staging buffer
+    if (!ds_txstg_ensure(total)) return 0;
+    if ((uint64_t)g_txstg_used + total > g_txstg_size) ds_tex_flush();
+    if ((uint64_t)g_txstg_used + total > g_txstg_size) return 0;
+    DTxCopy *c = &g_txq[g_txq_n];
+    memset(c, 0, sizeof *c);
+    c->img = img; c->nlv = nlv;
+    uint64_t off = g_txstg_used;
+    uint8_t *dst = (uint8_t *)g_txstg_map + off;
+    for (uint32_t lv = 0; lv < nlv; lv++) {
+        uint64_t nb = (uint64_t)rbs[lv] * hs[lv];
+        memcpy(dst, data[lv], (size_t)nb);
+        MlnBufferImageCopyRegion *r = &c->regs[lv];
+        r->bufferOrigin = off;  // b718: off is now DS_TX_ALIGN-aligned
+        r->bufferRowLength = ws[lv];
+        r->bufferImageHeight = hs[lv];
+        r->imageSubresource.aspectMask = MLN_IMAGE_ASPECT_COLOR_BIT;
+        r->imageSubresource.mipLevel = lv;
+        r->imageSubresource.baseArrayLayer = 0;
+        r->imageSubresource.layerCount = 1;
+        r->imageSize.width = ws[lv]; r->imageSize.height = hs[lv]; r->imageSize.depth = 1;
+        uint64_t step = ds_tx_align(nb);
+        dst += step; off += step;
+    }
+    {
+        uint64_t nb0 = (uint64_t)rbs[0] * hs[0];
+        c->vbytes = nb0; c->vw = ws[0]; c->vh = hs[0]; c->vrb = rbs[0];
+        c->cpu_hash = ds_fnv32(data[0], (size_t)nb0);
+        c->cpu_first4 = 0;
+        memcpy(&c->cpu_first4, data[0], nb0 >= 4 ? 4 : (size_t)nb0);
+    }
+    c->cbi.dstImageResource = img;
+    c->cbi.regionCount = nlv;
+    c->cbi.regions = c->regs;
+    c->tc.type = MLN_TRANSFER_COMMAND_TYPE_COPY_BUFFER_TO_IMAGE;
+    c->tc.data.copyBufferToImageDesc = &c->cbi;
+    g_txstg_used = (uint32_t)off;
+    g_txq_n++;
+    return 1;
+}
+
+static int ds_tx_submit_graph(D *d, MlnObjectGroup *ogs, uint32_t n) {
+    MlnTransferDataGraphDescriptor tgd{};
+    tgd.objectGroupCount = n; tgd.objectGroups = ogs;
+    MlnDataGraph dg = g_api.CreateTransferDataGraph(d->dev, &tgd);
+    if (!dg) return 0;
+    g_ds.pass_id++;
+    MlnPassNodeDescriptor pn{};
+    pn.passId = g_ds.pass_id;
+    MlnSchedulingGraphDescriptor sgd{};
+    sgd.passNodeCount = 1; sgd.passNodes = &pn;
+    MlnSchedulingGraph sg = g_api.CreateSchedulingGraph(d->dev, &sgd);
+    int ok = 0;
+    if (sg) {
+        MlnDataGraphSubmitDescriptor dgs{};
+        dgs.dataGraph = dg; dgs.passId = g_ds.pass_id;
+        MlnSchedulingGraphSubmitDescriptor sgs{};
+        sgs.schedulingGraph = sg; sgs.dataGraphCount = 1; sgs.dataGraphs = &dgs;
+        MlnSubmitDescriptor sd{};
+        sd.schedulingGraphCount = 1; sd.schedulingGraphs = &sgs;
+        MlnStatus st = g_api.QueueSubmit(d->queue, &sd);
+        MlnStatus wt = g_api.QueueWaitIdle(d->queue);
+        ok = (st == MLN_STATUS_SUCCESS && wt == MLN_STATUS_SUCCESS) ? 1 : 0;
+        g_api.DestroySchedulingGraph(d->dev, sg);
+    }
+    g_api.DestroyDataGraph(d->dev, dg);
+    return ok;
+}
+
+// b718: LARECOMP_MLN_DIRECT_TXVERIFY=1 -> after the flush copy finished, read level 0 of the first 120 staged
+// textures back from the GPU and compare FNV-1a + first word against the CPU bytes staged in ds_tex_stage().
+// Turned the "b715 deferred uploads corrupt some textures (green Link / green foliage cards)" report into a
+// per-texture PASS/FAIL line: `shadow: txverify idx=%u #%u ok=%d cpu=%08x gpu=%08x ...`.
+static int g_txverify = -1;
+static uint32_t g_txverify_n, g_txverify_bad;
+static void ds_tx_verify_one(DTxCopy *c, uint32_t idx) {
+    D *d = &g_ds.ctx;
+    if (!c->vbytes || c->vbytes < 16 || c->vbytes > (64ull << 20)) return;
+    if (g_txverify_n >= 120) return;
+    g_txverify_n++;
+    MlnBufferDescriptor bd{};
+    bd.size = c->vbytes; bd.usage = MLN_BUFFER_USAGE_TRANSFER_DST_BIT;
+    MlnResource rb = g_api.CreateBufferResource(d->dev, &bd);
+    if (!rb) return;
+    MlnDeviceMemory rbm = alloc_resource_mem(d, rb, true, nullptr);
+    void *rbmap = nullptr;
+    if (!rbm) { g_api.DestroyResource(d->dev, rb); return; }
+    MlnMemoryMapDescriptor mm{}; mm.memory = rbm; mm.offset = 0; mm.size = c->vbytes;
+    if (g_api.MapMemory(d->dev, &mm, &rbmap) != MLN_STATUS_SUCCESS || !rbmap) {
+        g_api.DestroyResource(d->dev, rb); g_api.FreeMemory(d->dev, rbm); return;
+    }
+    memset(rbmap, 0xA5, (size_t)c->vbytes);
+    MlnImageMemoryBarrier b1{};
+    b1.srcStageMask = MLN_PROGRAM_STAGE_ALL_COMMANDS_BIT; b1.dstStageMask = MLN_PROGRAM_STAGE_ALL_COMMANDS_BIT;
+    b1.srcAccessMask = MLN_ACCESS_SHADER_READ_BIT; b1.dstAccessMask = MLN_ACCESS_TRANSFER_READ_BIT;
+    b1.oldLayout = MLN_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL; b1.newLayout = MLN_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    b1.imageResource = c->img;
+    b1.subresourceRange.aspectMask = MLN_IMAGE_ASPECT_COLOR_BIT;
+    b1.subresourceRange.levelCount = c->nlv; b1.subresourceRange.layerCount = 1;
+    MlnBarrierObjectGroupDescriptor b1d{}; b1d.imageMemoryBarrierCount = 1; b1d.imageMemoryBarriers = &b1;
+    MlnObjectGroup bog1 = g_api.CreateBarrierObjectGroup(d->dev, &b1d);
+    MlnBufferImageCopyRegion reg{};
+    reg.bufferRowLength = c->vw; reg.bufferImageHeight = c->vh;
+    reg.imageSubresource.aspectMask = MLN_IMAGE_ASPECT_COLOR_BIT;
+    reg.imageSubresource.mipLevel = 0; reg.imageSubresource.baseArrayLayer = 0; reg.imageSubresource.layerCount = 1;
+    reg.imageSize.width = c->vw; reg.imageSize.height = c->vh; reg.imageSize.depth = 1;
+    MlnCopyImageToBufferDescriptor cib{};
+    cib.srcImageResource = c->img; cib.dstBufferResource = rb; cib.regionCount = 1; cib.regions = &reg;
+    MlnTransferCommandDescriptor tc{};
+    tc.type = MLN_TRANSFER_COMMAND_TYPE_COPY_IMAGE_TO_BUFFER; tc.data.copyImageToBufferDesc = &cib;
+    MlnTransferObjectGroupDescriptor tod{}; tod.commandCount = 1; tod.commands = &tc;
+    MlnObjectGroup tog = g_api.CreateTransferObjectGroup(d->dev, &tod);
+    if (bog1 && tog) { MlnObjectGroup ogs[2] = {bog1, tog}; g_ds.pass_id++; submit_objects(d, ogs, 2, true, g_ds.pass_id); }
+    if (tog) g_api.DestroyObjectGroup(d->dev, tog);
+    if (bog1) g_api.DestroyObjectGroup(d->dev, bog1);
+    // put the image back into the layout the flush's post barrier left it in
+    MlnImageMemoryBarrier b2 = b1;
+    b2.oldLayout = MLN_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL; b2.newLayout = MLN_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    b2.srcAccessMask = MLN_ACCESS_TRANSFER_READ_BIT; b2.dstAccessMask = MLN_ACCESS_SHADER_READ_BIT;
+    MlnBarrierObjectGroupDescriptor b2d{}; b2d.imageMemoryBarrierCount = 1; b2d.imageMemoryBarriers = &b2;
+    MlnObjectGroup bog2 = g_api.CreateBarrierObjectGroup(d->dev, &b2d);
+    if (bog2) { MlnObjectGroup o[1] = {bog2}; g_ds.pass_id++; submit_objects(d, o, 1, true, g_ds.pass_id); g_api.DestroyObjectGroup(d->dev, bog2); }
+    const uint8_t *px = (const uint8_t *)rbmap;
+    uint32_t gh = ds_fnv32(px, (size_t)c->vbytes);
+    uint32_t g4 = 0; memcpy(&g4, px, 4);
+    int okv = (gh == c->cpu_hash);
+    if (!okv) g_txverify_bad++;
+    dlog("shadow: txverify idx=%u #%u ok=%d cpu=%08x gpu=%08x cpu4=%08x gpu4=%08x %ux%u rb=%u lv=%u bytes=%llu", idx, g_txverify_n, okv, c->cpu_hash, gh,
+         c->cpu_first4, g4, c->vw, c->vh, c->vrb, c->nlv, (unsigned long long)c->vbytes);
+    if (g_api.UnmapMemory) { MlnMemoryUnmapDescriptor um{}; um.memory = rbm; g_api.UnmapMemory(d->dev, &um); }
+    g_api.DestroyResource(d->dev, rb);
+    g_api.FreeMemory(d->dev, rbm);
+}
+
+// b718: LARECOMP_MLN_DIRECT_TXMODE bisects the flush submission shape for the b715 corruption:
+//   0 (default) one transfer data graph {pre-barriers, copies, post-barriers}  (b715 shape)
+//   1 two graphs {pre, copies} then {post}
+//   2 per texture: {pre_i, copy_i} graph then {post_i} graph (old b620 submission shape, shared staging buffer)
+//   3 three separate submits: {pre}, {copies}, {post}
+static int ds_tx_mode(void) {
+    static int m = -1;
+    if (m < 0) { const char *e = getenv("LARECOMP_MLN_DIRECT_TXMODE"); m = (e && *e) ? atoi(e) : 0; }
+    return m;
+}
+static MlnObjectGroup ds_tx_barrier_og(MlnImageMemoryBarrier *b, uint32_t n) {
+    MlnBarrierObjectGroupDescriptor bd{};
+    bd.imageMemoryBarrierCount = n; bd.imageMemoryBarriers = b;
+    return g_api.CreateBarrierObjectGroup(g_ds.ctx.dev, &bd);
+}
+static MlnObjectGroup ds_tx_transfer_og(MlnTransferCommandDescriptor *c, uint32_t n) {
+    MlnTransferObjectGroupDescriptor td{};
+    td.commandCount = n; td.commands = c;
+    return g_api.CreateTransferObjectGroup(g_ds.ctx.dev, &td);
+}
+
+static void ds_tex_flush(void) {
+    if (!g_txq_n || g_txflush_busy) return;
+    D *d = &g_ds.ctx;
+    uint32_t n = g_txq_n;
+    if (!d->dev || !d->queue || !g_txstg || !g_txstg_map) { g_txq_n = 0; g_txstg_used = 0; return; }
+    g_txflush_busy = 1;
+    uint64_t t0 = ds_now_ns();
+    if (g_txstg_used) flush_mem(d, g_txstg_mem, 0, g_txstg_used);
+    static MlnImageMemoryBarrier pre[DS_TXQ_MAX], post[DS_TXQ_MAX];
+    static MlnTransferCommandDescriptor cmds[DS_TXQ_MAX];
+    for (uint32_t i = 0; i < n; i++) {
+        memset(&pre[i], 0, sizeof pre[i]);
+        memset(&post[i], 0, sizeof post[i]);
+        pre[i].srcStageMask = MLN_PROGRAM_STAGE_ALL_COMMANDS_BIT; pre[i].dstStageMask = MLN_PROGRAM_STAGE_ALL_COMMANDS_BIT;
+        pre[i].srcAccessMask = MLN_ACCESS_MEMORY_WRITE_BIT; pre[i].dstAccessMask = MLN_ACCESS_TRANSFER_WRITE_BIT;
+        pre[i].oldLayout = MLN_IMAGE_LAYOUT_UNDEFINED; pre[i].newLayout = MLN_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        pre[i].imageResource = g_txq[i].img;
+        pre[i].subresourceRange.aspectMask = MLN_IMAGE_ASPECT_COLOR_BIT;
+        pre[i].subresourceRange.levelCount = g_txq[i].nlv;
+        pre[i].subresourceRange.layerCount = 1;
+        post[i].srcStageMask = MLN_PROGRAM_STAGE_ALL_COMMANDS_BIT; post[i].dstStageMask = MLN_PROGRAM_STAGE_ALL_COMMANDS_BIT;
+        post[i].srcAccessMask = MLN_ACCESS_TRANSFER_WRITE_BIT; post[i].dstAccessMask = MLN_ACCESS_SHADER_READ_BIT;
+        post[i].oldLayout = MLN_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; post[i].newLayout = MLN_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        post[i].imageResource = g_txq[i].img;
+        post[i].subresourceRange = pre[i].subresourceRange;
+        g_txq[i].cbi.srcBufferResource = g_txstg;
+        cmds[i] = g_txq[i].tc;
+    }
+    int mode = ds_tx_mode();
+    int ok = 0;
+    if (mode == 2) {
+        ok = 1;
+        for (uint32_t i = 0; i < n && ok; i++) {
+            MlnObjectGroup a = ds_tx_barrier_og(&pre[i], 1), b = ds_tx_transfer_og(&cmds[i], 1);
+            if (a && b) { MlnObjectGroup ogs[2] = {a, b}; ok = ds_tx_submit_graph(d, ogs, 2); }
+            else ok = 0;
+            if (a) g_api.DestroyObjectGroup(d->dev, a);
+            if (b) g_api.DestroyObjectGroup(d->dev, b);
+            if (ok) {
+                MlnObjectGroup c2 = ds_tx_barrier_og(&post[i], 1);
+                if (c2) { MlnObjectGroup o[1] = {c2}; ok = ds_tx_submit_graph(d, o, 1); g_api.DestroyObjectGroup(d->dev, c2); }
+                else ok = 0;
+            }
+        }
+    } else {
+        MlnObjectGroup og_pre = ds_tx_barrier_og(pre, n);
+        MlnObjectGroup og_tr = og_pre ? ds_tx_transfer_og(cmds, n) : nullptr;
+        MlnObjectGroup og_post = og_tr ? ds_tx_barrier_og(post, n) : nullptr;
+        if (mode == 1) {
+            if (og_pre && og_tr && og_post) { MlnObjectGroup a[2] = {og_pre, og_tr}; ok = ds_tx_submit_graph(d, a, 2) && ds_tx_submit_graph(d, &og_post, 1); }
+        } else if (mode == 3) {
+            if (og_pre) ok = ds_tx_submit_graph(d, &og_pre, 1);
+            if (ok && og_tr) ok = ds_tx_submit_graph(d, &og_tr, 1);
+            if (ok && og_post) ok = ds_tx_submit_graph(d, &og_post, 1);
+        } else {
+            if (og_pre && og_tr && og_post) { MlnObjectGroup ogs[3] = {og_pre, og_tr, og_post}; ok = ds_tx_submit_graph(d, ogs, 3); if (!ok) ok = ds_tx_submit_graph(d, ogs, 2) && ds_tx_submit_graph(d, &ogs[2], 1); }
+        }
+        if (og_pre) g_api.DestroyObjectGroup(d->dev, og_pre);
+        if (og_tr) g_api.DestroyObjectGroup(d->dev, og_tr);
+        if (og_post) g_api.DestroyObjectGroup(d->dev, og_post);
+    }
+    g_ds_t_texup_ns += ds_now_ns() - t0;
+    g_ds_texflush_n++; g_ds_texflushed_n += n;
+    if (!ok) {
+        g_txflush_fail++;
+        if (g_txflush_fail <= 4) dlog("shadow: texflush FAIL n=%u bytes=%u mode=%d", n, g_txstg_used, mode);
+    } else {
+        if (g_ds_texflush_n <= 4) dlog("shadow: texflush#%u n=%u bytes=%u ok mode=%d", g_ds_texflush_n, n, g_txstg_used, mode);
+        if (g_txverify < 0) { const char *e = getenv("LARECOMP_MLN_DIRECT_TXVERIFY"); g_txverify = (e && *e && atoi(e)) ? 1 : 0; }
+        if (g_txverify) for (uint32_t i = 0; i < n; i++) ds_tx_verify_one(&g_txq[i], i);
+    }
+    g_txq_n = 0; g_txstg_used = 0;
+    g_txflush_busy = 0;
+}
+
 typedef struct DSmpKey {
     uint8_t mag, minf, mip, ws, wt, wr, cmp, multi;
     float bias, lmin, lmax;
@@ -2363,6 +2775,26 @@ typedef struct DSmpKey {
 typedef struct DSmpEntry { DSmpKey k; MlnSampler s; } DSmpEntry;
 static DSmpEntry g_ds_smps[512];
 static uint32_t g_ds_nsmps;
+// b714: hash index over g_ds_smps (the lookup was a linear memcmp scan over up to 512 entries on every
+// non-default texture binding).  Open addressing, entry index + 1 (0 = empty); rebuilt when the ring overwrites.
+static uint16_t g_ds_smp_ht[2048];
+static uint32_t ds_smp_hash(const DSmpKey *k) {
+    const uint8_t *p = (const uint8_t *)k;
+    uint32_t h = 2166136261u;
+    for (uint32_t i = 0; i < (uint32_t)sizeof(DSmpKey); i++) { h ^= p[i]; h *= 16777619u; }
+    return h;
+}
+static void ds_smp_ht_insert(uint32_t idx) {
+    uint32_t h = ds_smp_hash(&g_ds_smps[idx].k) & 2047u;
+    for (uint32_t z = 0; z < 64; z++) {
+        uint32_t i = (h + z) & 2047u;
+        if (!g_ds_smp_ht[i] || g_ds_smp_ht[i] == idx + 1u) { g_ds_smp_ht[i] = (uint16_t)(idx + 1u); return; }
+    }
+}
+static void ds_smp_ht_rebuild(void) {
+    memset(g_ds_smp_ht, 0, sizeof g_ds_smp_ht);
+    for (uint32_t i = 0; i < g_ds_nsmps && i < 512; i++) ds_smp_ht_insert(i);
+}
 static MlnSamplerAddressMode ds_wrap_mode(uint32_t w) {
     switch (w) {
         case 0: case 7: return MLN_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
@@ -2403,8 +2835,14 @@ static MlnSampler ds_sampler_for(const DShadowTex *tb) {
     k.cmp = (uint8_t)tb->smp_compare; k.multi = tb->levels > 1 ? 1 : 0;
     k.bias = tb->smp_lod_bias; k.lmin = tb->smp_lod_min; k.lmax = tb->smp_lod_max;
     for (int bi = 0; bi < 4; bi++) k.border[bi] = tb->smp_border[bi];
-    for (uint32_t i = 0; i < g_ds_nsmps; i++)
-        if (memcmp(&g_ds_smps[i].k, &k, sizeof k) == 0) return g_ds_smps[i].s;
+    {   // b714: hash lookup (was: linear memcmp over g_ds_smps[0..g_ds_nsmps))
+        uint32_t h = ds_smp_hash(&k) & 2047u;
+        for (uint32_t z = 0; z < 64; z++) {
+            uint16_t e = g_ds_smp_ht[(h + z) & 2047u];
+            if (!e) break;
+            if (memcmp(&g_ds_smps[e - 1u].k, &k, sizeof k) == 0) return g_ds_smps[e - 1u].s;
+        }
+    }
     MlnSamplerDescriptor sd{};
     sd.magFilter = tb->smp_mag_filter == 1 ? MLN_FILTER_LINEAR : MLN_FILTER_NEAREST;
     uint32_t mf = tb->smp_min_filter;
@@ -2487,13 +2925,16 @@ static MlnSampler ds_sampler_for(const DShadowTex *tb) {
     // b662: the 32-entry sampler cache filled up during gameplay and every later miss created a brand-new MlnSampler
     // (the shadow compare sampler alone was created ~16000 times in 150 s).  Cache up to 512, ring-overwrite past that.
     if (g_ds_nsmps < 512) {
-        g_ds_smps[g_ds_nsmps].k = k; g_ds_smps[g_ds_nsmps].s = s; g_ds_nsmps++;
+        g_ds_smps[g_ds_nsmps].k = k; g_ds_smps[g_ds_nsmps].s = s;
+        ds_smp_ht_insert(g_ds_nsmps);  // b714
+        g_ds_nsmps++;
         if (g_ds_nsmps <= 32)
             dlog("shadow: smp#%u mag=%u min=%u mip=%u wrap=%u/%u/%u lod=%g..%g bias=%g cmp=%u v=%p",
                  g_ds_nsmps, k.mag, k.minf, k.mip, k.ws, k.wt, k.wr, sd.minLod, sd.maxLod, sd.mipLodBias, k.cmp, (void *)s);
     } else {
         static uint32_t wr;
         g_ds_smps[wr].k = k; g_ds_smps[wr].s = s; wr = (wr + 1) % 512;
+        ds_smp_ht_rebuild();  // b714: the overwritten slot's old key must leave the hash
     }
     return s;
 }
@@ -2822,6 +3263,7 @@ static void ds_refresh_tex(const DShadowTex *tb, DTex *e) {
 
 static DTex *ds_get_tex(const DShadowTex *tb) {
     if (!tb || !tb->valid || !tb->ptr) return nullptr;
+    uint64_t tu0 = ds_now_ns();
     {   // b644: LUT fast path (see ds_lut_slot)
         uint32_t h = ds_lut_slot(tb->ptr);
         if (g_tex_lut[h].key == tb->ptr) {
@@ -2910,10 +3352,17 @@ static DTex *ds_get_tex(const DShadowTex *tb) {
             MlnResourceView vf = ds_make_tex_view_mips(img, fmt, nlv);
             if (vf) view = vf;  // full-mip view for sampling (level-0 view from ds_make_image stays unused)
         }
-        ok = ds_upload_image_mips(d, img, nlv, lvd, lvw, lvh, lvrb);
+        // b715: deferred + batched in ds_tex_flush(); LARECOMP_MLN_DIRECT_TXSYNC=1 falls back to the old synchronous
+        // per-texture upload (two submit+wait each) for A/B on device.
+        static int txsync = -1;
+        if (txsync < 0) { const char *e = getenv("LARECOMP_MLN_DIRECT_TXSYNC"); txsync = (e && *e && atoi(e)) ? 1 : 0; }
+        ok = txsync ? ds_upload_image_mips(d, img, nlv, lvd, lvw, lvh, lvrb) : ds_tex_stage(img, nlv, lvd, lvw, lvh, lvrb);
     }
     for (uint32_t lv = 1; lv < nlv; lv++) free(lvd[lv]);
-    uint64_t thash = ok ? ds_fnv64(tight, (uint64_t)rowbytes * h) : 0;
+    // b715: the content hash is only ever read back by ds_refresh_tex() for CPU-written (dyn) textures; for the
+    // ~1300 static game textures the FNV-64 pass over the full level 0 (up to 4 MB each) was pure waste.
+    int isdyn = ((tb->flags & 0x10) != 0 && tb->depth <= 1) ? 1 : 0;
+    uint64_t thash = (ok && isdyn) ? ds_fnv64(tight, (uint64_t)rowbytes * h) : 0;
     free(tight);
     if (!ok || !img || !view) {
         dlog("shadow: texup FAIL ptr=%p fmt=%x %ux%u ok=%d", tb->ptr, tb->tformat, w, h, ok);
@@ -2932,7 +3381,7 @@ static DTex *ds_get_tex(const DShadowTex *tb) {
     e->key = tb->ptr; e->img = img; e->mem = mem; e->view = view; e->w = w; e->h = h; e->fmt = fmt;
     e->levels = nlv;
     e->tformat = tb->tformat; e->nswzv = 0; e->swzbaked = (mode == -2) ? 1 : 0;
-    e->hash = thash; e->dyn = ((tb->flags & 0x10) != 0 && tb->depth <= 1) ? 1 : 0;
+    e->hash = thash; e->dyn = (uint8_t)isdyn;
     if (e->dyn) {  // b512: arm page-write tracking on the guest storage of this CPU-written texture
         const TFormatInfo *fi2 = nvn_format_info(tb->tformat);
         uint32_t bpb2 = (fi2 && fi2->bpb) ? fi2->bpb : 1;
@@ -2948,8 +3397,8 @@ static DTex *ds_get_tex(const DShadowTex *tb) {
              (unsigned long long)e->track_len, e->wgen, q);
     }
     g_ds.stat_tex_up++;
-    dlog("shadow: texup#%u ptr=%p fmt=%x->%d mode=%d %ux%u ok hash=%016llx dyn=%u lv=%u", g_ds.stat_tex_up, tb->ptr, tb->tformat, (int)fmt, mode, w, h,
-         (unsigned long long)thash, (unsigned)e->dyn, nlv);
+    dlog("shadow: texup#%u ptr=%p fmt=%x->%d mode=%d %ux%u ok hash=%016llx dyn=%u lv=%u ms=%.2f", g_ds.stat_tex_up, tb->ptr, tb->tformat, (int)fmt, mode, w, h,
+         (unsigned long long)thash, (unsigned)e->dyn, nlv, (double)(ds_now_ns() - tu0) / 1e6);
     return e;
 }
 
@@ -3047,6 +3496,40 @@ static MlnResourceView ds_img_cube_view(DImg *im) {
     return v;
 }
 
+// b712: CUBE_ARRAY view (all cube faces + all mips) for a samplerCubeArray binding (TEXTYPE_CUBE_ARRAY=5).
+// The bind path used to give samplerCubeArray the 2D_ARRAY view (txarr covered both 4 and 5) — on Maleoon a cube
+// sampler read through a 2D_ARRAY view returns 0: the sky/env cubemap prefilter chain (fs 992cbb1b -> D77, then the
+// cube blur fs 47dedcdc -> D76/D86 mip levels) produced nothing, so every cubemap mip level above 0 stayed 0 and the
+// ambient LUT (12x1, fs 2781f18f, textureLod(cube, dir, 3.0)) sampled black -> the shadow term went pitch black.
+static MlnResourceView ds_img_cubearr_view(DImg *im) {
+    if (!im || !im->img) return im ? im->view : nullptr;
+    if (im->view_cubearr) return im->view_cubearr;
+    if (!im->cube_ok || im->layers < 6) return im->view_cube ? im->view_cube : (im->view_mips ? im->view_mips : im->view);
+    // b713: VK parity — mln_vk.c samples a samplerCubeArray binding over a target-8 texture through the CUBE view
+    // (vt->view / vk_tex_swz_view, viewType CUBE); a 6-layer (single cube) image is exactly that case.  The
+    // CUBE_ARRAY view type (b712) is only used for real cube arrays (layers > 6): creating it on this driver and
+    // sampling through it hung the device in the b712 run.
+    if (im->layers == 6) { im->view_cubearr = ds_img_cube_view(im); return im->view_cubearr; }
+    D *d = &g_ds.ctx;
+    MlnImageViewDescriptor ivd{};
+    ivd.imageResource = im->img;
+    ivd.viewType = MLN_IMAGE_VIEW_TYPE_CUBE_ARRAY;
+    ivd.format = im->fmt;
+    ivd.subresourceRange.aspectMask = im->aspect ? im->aspect : MLN_IMAGE_ASPECT_COLOR_BIT;
+    ivd.subresourceRange.baseMipLevel = 0;
+    ivd.subresourceRange.levelCount = im->levels ? im->levels : 1;
+    ivd.subresourceRange.baseArrayLayer = 0;
+    ivd.subresourceRange.layerCount = im->layers ? im->layers : 6;
+    MlnResourceView v = g_api.CreateImageResourceView(d->dev, &ivd);
+    if (!v) {
+        dlog("shadow: cubearr view create failed D%d %ux%u fmt=%d lv=%u ly=%u -> cube view", (int)(im - g_ds.imgs), im->w, im->h, (int)im->fmt, im->levels, im->layers);
+        return im->view_cube ? im->view_cube : (im->view_mips ? im->view_mips : im->view);
+    }
+    im->view_cubearr = v;
+    dlog("shadow: cubearrview D%d %ux%u fmt=%d lv=%u ly=%u v=%p", (int)(im - g_ds.imgs), im->w, im->h, (int)im->fmt, im->levels, im->layers, (void *)v);
+    return v;
+}
+
 // b658: fine bisect for the RT sampling swizzle.  LARECOMP_MLN_DIRECT_RTSWZSKIP="0,41" never swizzles those D images,
 // LARECOMP_MLN_DIRECT_RTSWZONLY="0,41" swizzles only those (both comma separated D indexes from the rtimg log).
 struct DsIdxList { int init, n; int v[64]; };
@@ -3074,7 +3557,11 @@ static MlnResourceView ds_rt_swz_view(DImg *im, const DShadowTex *tb, MlnResourc
     // 0x3d snapshot (2-bit alpha) was sampled RGBA with alpha~0.66 while the guest view is (R,G,B,ONE) -> the
     // blurred-backdrop blend (SRC_ALPHA) stayed only 2/3 opaque and the old menu text bled through.
     if (!im || !im->img || !tb) return base;
-    { const char *e = getenv("LARECOMP_MLN_DIRECT_RTSWZOFF"); if (e && *e && atoi(e)) return base; }  // b657 bisect toggle: pre-b648 RT sampling (no view swizzle)
+    {   // b714: cached env probe (this used to call getenv() on every RT-sampled texture binding)
+        static int off = -1;
+        if (off < 0) { const char *e = getenv("LARECOMP_MLN_DIRECT_RTSWZOFF"); off = (e && *e && atoi(e)) ? 1 : 0; }
+        if (off) return base;  // b657 bisect toggle: pre-b648 RT sampling (no view swizzle)
+    }
     // b658: mln_vk.c vk_tex_swz_view() returns the base view for anything but colour aspect (depth/stencil images
     // cannot take a component mapping).  D61 is a X8_D24 depth RT sampled by a shader with swz (2,0,0,1).
     if (im->aspect != MLN_IMAGE_ASPECT_COLOR_BIT) return base;
@@ -3100,12 +3587,12 @@ static MlnResourceView ds_rt_swz_view(DImg *im, const DShadowTex *tb, MlnResourc
     ivd.imageResource = im->img;
     {   // b658 probe: the swz view always covers level0..levels / layer 0..N, dropping a bound mip/layer slice view
         static int slicelog;
-        if (base != im->view && base != im->view_mips && base != im->view_arr && base != im->view_cube && slicelog < 16) {
+        if (base != im->view && base != im->view_mips && base != im->view_arr && base != im->view_cube && base != im->view_cubearr && slicelog < 16) {
             slicelog++;
             dlog("shadow: rtswz-over-slice D%d %ux%ux%u fmt=%d swz=(%u,%u,%u,%u)", (int)(im - g_ds.imgs), im->w, im->h, im->d3, (int)im->fmt, c[0], c[1], c[2], c[3]);
         }
     }
-    ivd.viewType = vtype == 1 ? MLN_IMAGE_VIEW_TYPE_2D_ARRAY : vtype == 2 ? MLN_IMAGE_VIEW_TYPE_CUBE : (im->is3d ? MLN_IMAGE_VIEW_TYPE_3D : MLN_IMAGE_VIEW_TYPE_2D);  // b654/b660
+    ivd.viewType = vtype == 1 ? MLN_IMAGE_VIEW_TYPE_2D_ARRAY : vtype == 2 ? MLN_IMAGE_VIEW_TYPE_CUBE : vtype == 3 ? MLN_IMAGE_VIEW_TYPE_CUBE_ARRAY : (im->is3d ? MLN_IMAGE_VIEW_TYPE_3D : MLN_IMAGE_VIEW_TYPE_2D);  // b654/b660/b712
     ivd.format = im->fmt;
     ivd.components.r = (MlnComponentSwizzle)(c[0] + 1);
     ivd.components.g = (MlnComponentSwizzle)(c[1] + 1);
@@ -3113,7 +3600,7 @@ static MlnResourceView ds_rt_swz_view(DImg *im, const DShadowTex *tb, MlnResourc
     ivd.components.a = (MlnComponentSwizzle)(c[3] + 1);
     ivd.subresourceRange.aspectMask = im->aspect ? im->aspect : MLN_IMAGE_ASPECT_COLOR_BIT;
     ivd.subresourceRange.levelCount = im->levels ? im->levels : 1;
-    ivd.subresourceRange.layerCount = vtype == 1 ? (im->layers ? im->layers : 1) : (vtype == 2 ? 6 : 1);
+    ivd.subresourceRange.layerCount = vtype == 1 ? (im->layers ? im->layers : 1) : (vtype == 3 ? (im->layers ? im->layers : 6) : (vtype == 2 ? 6 : 1));
     MlnResourceView v = g_api.CreateImageResourceView(g_ds.ctx.dev, &ivd);
     if (!v) { dlog("shadow: rtswz view create failed D%d is3d=%d fmt=%d", (int)(im - g_ds.imgs), (int)im->is3d, (int)im->fmt); return base; }
     if (n < 1024) { cache[n].img = (void *)im->img; cache[n].sig = sig; cache[n].v = v; n++; wr = n % 1024; }
@@ -3680,6 +4167,30 @@ static MlnRenderTarget ds_scope_make_rt(void) {
     return rt;
 }
 
+// b714: "log once per pointer" set.  ds_fill_binding_set used to do `static void *seen[N]; for (z<n) if (seen[z]==ptr)`
+// on every texture binding (the 400-entry tex# list alone is up to 400 compares per binding); same log-once semantics,
+// O(1) probe on a fixed 1024-slot pointer hash.  cap = maximum number of entries ever logged (0 slots left = no more logs).
+struct DsSeenSet { uintptr_t *ht; int n; int cap; };
+static int ds_seen_new(struct DsSeenSet *s, const void *p) {
+    if (!s->ht || s->n >= s->cap) return 0;
+    uint32_t h = (uint32_t)(((uintptr_t)p >> 4) * 2654435761u) >> 22;  // 10 bits
+    for (int z = 0; z < 64; z++) {
+        uint32_t i = (h + (uint32_t)z) & 1023u;
+        if (s->ht[i] == (uintptr_t)p) return 0;
+        if (!s->ht[i]) { s->ht[i] = (uintptr_t)p; s->n++; return 1; }
+    }
+    s->n = s->cap;  // table jammed (load <= 40% by construction): stop logging
+    return 0;
+}
+// b714: per-entry MlnWriteBindingSet init (replaces the `writes[64] = {}` 64-entry zero-init on every call)
+static void ds_bs_write_init(MlnWriteBindingSet *w, MlnBindingSet bs, uint32_t rb, MlnBindingType ty) {
+    w->extensionCount = 0; w->extensions = nullptr;
+    w->dstSet = bs; w->dstBinding = rb; w->dstArrayElement = 0;
+    w->bindingCount = 1; w->bindingType = ty;
+    w->imageDescriptor = nullptr; w->bufferDescriptor = nullptr; w->texelBufferResourceView = nullptr;
+    w->inlineUniformDescriptor = nullptr; w->accelerationStructure = nullptr;
+}
+
 // b509: split into fill (writes all descriptors into an existing set) + create, so the plan cache can reuse a
 // persistent binding set and refresh its contents every frame (MlnUpdateBindingSets only).
 static void ds_fill_binding_set(MlnBindingSet bs, DPipe *p, uint32_t seti, const DShadowState *st, uint32_t *errs) {
@@ -3689,7 +4200,7 @@ static void ds_fill_binding_set(MlnBindingSet bs, DPipe *p, uint32_t seti, const
     if (cnt > 64) cnt = 64;
     static MlnBindingBufferDescriptor bufs[64];
     static MlnBindingImageDescriptor imgs[64];
-    MlnWriteBindingSet writes[64] = {};  // b488: zero-init! dstArrayElement (and the union of pointers) used to be stack garbage
+    static MlnWriteBindingSet writes[64];  // b714: init each entry via ds_bs_write_init (was `= {}` -> 64-entry zero-init per call); single-threaded caller like the bufs/imgs scratch above
     uint32_t nw = 0;
     for (uint32_t i = 0; i < cnt; i++) {
         const MlnShaderBind *b = &p->sp->desc_b[p->sp->desc_off[seti] + i];
@@ -3850,10 +4361,7 @@ static void ds_fill_binding_set(MlnBindingSet bs, DPipe *p, uint32_t seti, const
             bufs[i].bufferResource = r;
             bufs[i].offset = boff;
             bufs[i].range = range;
-            writes[nw].dstSet = bs;
-            writes[nw].dstBinding = rb;
-            writes[nw].bindingCount = 1;
-            writes[nw].bindingType = (MlnBindingType)ty;
+            ds_bs_write_init(&writes[nw], bs, rb, (MlnBindingType)ty);  // b714
             writes[nw].bufferDescriptor = &bufs[i];
             nw++;
             kind = 1;
@@ -3866,14 +4374,16 @@ static void ds_fill_binding_set(MlnBindingSet bs, DPipe *p, uint32_t seti, const
             const MlnShaderTexSrc *tx = nullptr;
             const DShadowTex *tbx = nullptr;
             const char *tsrc = "white";
-            int txarr = 0;  // b481: shader samples this binding through an array sampler (TEXTYPE_2D_ARRAY=4, CUBE_ARRAY=5)
+            int txarr = 0;  // b481: shader samples this binding through an array sampler (TEXTYPE_2D_ARRAY=4)
             int txcube = 0;  // b607: samplerCube binding (TEXTYPE_CUBE=3) -> needs a real CUBE view on Maleoon
+            int txcubearr = 0;  // b712: samplerCubeArray binding (TEXTYPE_CUBE_ARRAY=5) -> needs a CUBE_ARRAY view on Maleoon
             if (sb >= 32 && ti < MLN_SHADER_MAX_TEX) {
                 tx = stg ? p->sp->fs_tex : p->sp->vs_tex;
                 uint32_t ntx = stg ? p->sp->fs_ntex : p->sp->vs_ntex;
                 if (ti < ntx) {
                     if (tx[ti].slot != 0xffff) tslot = tx[ti].slot;
-                    if (tx[ti].type == 4 || tx[ti].type == 5) txarr = 1;
+                    if (tx[ti].type == 4) txarr = 1;
+                    if (tx[ti].type == 5) txcubearr = 1;
                     if (tx[ti].type == 3) txcube = 1;
                     if (tx[ti].bindless) { g_ds.stat_miss_tex++; tslot = 0xffff; }
                 }
@@ -3884,13 +4394,11 @@ static void ds_fill_binding_set(MlnBindingSet bs, DPipe *p, uint32_t seti, const
                 if (tb->valid && tb->ptr) {
                     tbx = tb;
                     smp = ds_sampler_for(tb);
-                    static void *seen_t[400]; static int nseen_t;
-                    int isnew = 1;
-                    for (int z = 0; z < nseen_t; z++) if (seen_t[z] == tb->ptr) { isnew = 0; break; }
-                    if (isnew && nseen_t < 400) {
-                        seen_t[nseen_t++] = tb->ptr;
+                    static uintptr_t seen_t_ht[1024]; static struct DsSeenSet seen_t = { nullptr, 0, 400 };
+                    if (!seen_t.ht) seen_t.ht = seen_t_ht;
+                    if (ds_seen_new(&seen_t, tb->ptr)) {  // b714: was a linear scan over up to 400 pointers per binding
                         dlog("shadow: tex#%d ptr=%p fmt=%x %dx%dx%d lv=%u ly=%u stride=%u flags=%x target=%u data=%llx sz=%llu swz=%u,%u,%u,%u vm=%x vfmt=%x smp=%u/%u/%u wrap=%u/%u/%u lod=%g..%g",
-                             nseen_t, tb->ptr, tb->tformat, tb->width, tb->height, tb->depth, tb->levels, tb->layers,
+                             seen_t.n, tb->ptr, tb->tformat, tb->width, tb->height, tb->depth, tb->levels, tb->layers,
                              tb->stride, tb->flags, tb->target, (unsigned long long)tb->data_addr, (unsigned long long)tb->data_size,
                              tb->swz[0], tb->swz[1], tb->swz[2], tb->swz[3], tb->view_mask, tb->view_format,
                              tb->smp_mag_filter, tb->smp_min_filter, tb->smp_mip_filter, tb->smp_wrap_s, tb->smp_wrap_t, tb->smp_wrap_r,
@@ -3901,23 +4409,23 @@ static void ds_fill_binding_set(MlnBindingSet bs, DPipe *p, uint32_t seti, const
                     if (im && im->view) {
                         tsrc = "rt";
                         /*DP*/
-                        static void *seen_rt[24]; static int nseen_rt;
-                        int isnewr = 1;
-                        for (int z = 0; z < nseen_rt; z++) if (seen_rt[z] == tb->ptr) { isnewr = 0; break; }
-                        if (isnewr && nseen_rt < 24) { seen_rt[nseen_rt++] = tb->ptr; dlog("shadow: rtbind ptr=%p rt=%p data=%llx %dx%d", tb->ptr, im->key, (unsigned long long)im->data_addr, im->w, im->h); }
+                        static uintptr_t seen_rt_ht[1024]; static struct DsSeenSet seen_rt = { nullptr, 0, 24 };
+                        if (!seen_rt.ht) seen_rt.ht = seen_rt_ht;
+                        if (ds_seen_new(&seen_rt, tb->ptr)) dlog("shadow: rtbind ptr=%p rt=%p data=%llx %dx%d", tb->ptr, im->key, (unsigned long long)im->data_addr, im->w, im->h);  // b714
                         uint32_t vlv = 0;  // b548: sample the bound mip view of an RT image, not always level 0
                         if ((tb->view_mask & 1) && tb->view_level_min > 0) vlv = (uint32_t)tb->view_level_min;
                         if (im->is3d) {  // b654: 3D RT (8x8x8 colour LUT) -> its 3D view for a sampler3D binding
                             v = im->view;
                             static int n3d;
                             if (n3d < 8) { n3d++; dlog("shadow: rt3d sample D%d %ux%ux%u fmt=%d txtype=%d v=%p (base 3D view)", (int)(im - g_ds.imgs), im->w, im->h, im->d3, (int)im->fmt, tx ? (int)tx[ti].type : -1, (void *)v); }
-                        } else if (txcube) v = ds_img_cube_view(im);  // b607: samplerCube over a 6-layer sky/env cubemap
+                        } else if (txcubearr) v = ds_img_cubearr_view(im);  // b712: samplerCubeArray over a cubemap RT
+                        else if (txcube) v = ds_img_cube_view(im);  // b607: samplerCube over a 6-layer sky/env cubemap
                         else if (txarr) v = ds_img_array_view(im);  // b576: full 2D_ARRAY view (all layers + mips)
                         else {
                             uint32_t vly = (tb->view_mask & 2) ? (uint32_t)(tb->view_layer_min > 0 ? tb->view_layer_min : 0) : 0;
                             v = (vly || vlv) ? ds_img_slice_view(im, vlv, vly) : ds_img_mips_view(im);  // b587: full-mip view
                         }
-                        v = ds_rt_swz_view(im, tbx, v, txarr ? 1 : (txcube ? 2 : 0));  // b647/b660: guest view components, same view type as the bind
+                        v = ds_rt_swz_view(im, tbx, v, txcubearr ? (im->layers > 6 ? 3 : 2) : (txarr ? 1 : (txcube ? 2 : 0)));  // b647/b660/b712/b713: guest view components, same view type as the bind
                         if (g_trace_tex)  // b576: full texture + RT-image description for the rt-sampled binding
                             dlog("shadow: logktex ptr=%p tfmt=%x vfmt=%x %dx%dx%d tlv=%u tlay=%u tgt=%u str=%u flg=%x vm=%x vly=%d..%d vlv=%d..%d | D%d %ux%u fmt=%d ilv=%u ilay=%u asp=%x data=%llx sz=%llu v=%p arr=%d use_vlv=%u",
                                  tbx->ptr, tbx->tformat, tbx->view_format, tbx->width, tbx->height, tbx->depth, tbx->levels, tbx->layers,
@@ -3951,13 +4459,13 @@ static void ds_fill_binding_set(MlnBindingSet bs, DPipe *p, uint32_t seti, const
                         }
                         if (alias && alias->view) {
                             tsrc = "alias";
-                            static void *seen_al[24]; static int nseen_al;
-                            int isnewa = 1;
-                            for (int z = 0; z < nseen_al; z++) if (seen_al[z] == tb->ptr) { isnewa = 0; break; }
-                            if (isnewa && nseen_al < 24) { seen_al[nseen_al++] = tb->ptr; dlog("shadow: rtalias ptr=%p rt=%p data=%llx %dx%d fmt=%x", tb->ptr, alias->key, (unsigned long long)alias->data_addr, alias->w, alias->h, tb->tformat); }
+                            static uintptr_t seen_al_ht[1024]; static struct DsSeenSet seen_al = { nullptr, 0, 24 };
+                            if (!seen_al.ht) seen_al.ht = seen_al_ht;
+                            if (ds_seen_new(&seen_al, tb->ptr)) dlog("shadow: rtalias ptr=%p rt=%p data=%llx %dx%d fmt=%x", tb->ptr, alias->key, (unsigned long long)alias->data_addr, alias->w, alias->h, tb->tformat);  // b714
                             uint32_t vlv = 0;
                             if ((tb->view_mask & 1) && tb->view_level_min > 0) vlv = (uint32_t)tb->view_level_min;
-                            if (txcube) v = ds_img_cube_view(alias);
+                            if (txcubearr) v = ds_img_cubearr_view(alias);
+                            else if (txcube) v = ds_img_cube_view(alias);
                             else if (txarr) v = ds_img_array_view(alias);
                             else {
                                 uint32_t vly = (tb->view_mask & 2) ? (uint32_t)(tb->view_layer_min > 0 ? tb->view_layer_min : 0) : 0;
@@ -3967,18 +4475,16 @@ static void ds_fill_binding_set(MlnBindingSet bs, DPipe *p, uint32_t seti, const
                             for (uint32_t k = 0; k < g_ds.nimgs; k++) {
                                 DImg *c = &g_ds.imgs[k];
                                 if (c->is_rt && c->data_addr == tb->data_addr && (c->w != tb->width || c->h != tb->height)) {
-                                    static void *seen_dm[16]; static int nseen_dm;
-                                    int isnewd = 1;
-                                    for (int z = 0; z < nseen_dm; z++) if (seen_dm[z] == tb->ptr) { isnewd = 0; break; }
-                                    if (isnewd && nseen_dm < 16) { seen_dm[nseen_dm++] = tb->ptr; dlog("shadow: rtalias-dim ptr=%p rt=%p data=%llx rt=%dx%d tex=%ux%u fmt=%x", tb->ptr, c->key, (unsigned long long)c->data_addr, c->w, c->h, tb->width, tb->height, tb->tformat); }
+                                    static uintptr_t seen_dm_ht[1024]; static struct DsSeenSet seen_dm = { nullptr, 0, 16 };
+                                    if (!seen_dm.ht) seen_dm.ht = seen_dm_ht;
+                                    if (ds_seen_new(&seen_dm, tb->ptr)) dlog("shadow: rtalias-dim ptr=%p rt=%p data=%llx rt=%dx%d tex=%ux%u fmt=%x", tb->ptr, c->key, (unsigned long long)c->data_addr, c->w, c->h, tb->width, tb->height, tb->tformat);  // b714
                                     break;
                                 }
                             }
                             {
-                                static void *seen_g[24]; static int nseen_g;
-                                int isnewg = 1;
-                                for (int z = 0; z < nseen_g; z++) if (seen_g[z] == tb->ptr) { isnewg = 0; break; }
-                                if (isnewg && nseen_g < 24) { seen_g[nseen_g++] = tb->ptr; dlog("shadow: texguest ptr=%p fmt=%x %dx%d data=%llx sz=%llu", tb->ptr, tb->tformat, tb->width, tb->height, (unsigned long long)tb->data_addr, (unsigned long long)tb->data_size); }
+                                static uintptr_t seen_g_ht[1024]; static struct DsSeenSet seen_g = { nullptr, 0, 24 };
+                                if (!seen_g.ht) seen_g.ht = seen_g_ht;
+                                if (ds_seen_new(&seen_g, tb->ptr)) dlog("shadow: texguest ptr=%p fmt=%x %dx%d data=%llx sz=%llu", tb->ptr, tb->tformat, tb->width, tb->height, (unsigned long long)tb->data_addr, (unsigned long long)tb->data_size);  // b714
                             }
                             if ((utx = ds_get_tex(tb)) != nullptr) { v = ds_tex_view_swz(utx, tb, txarr); tsrc = "guest"; }
                             else { g_ds.stat_miss_tex++; tsrc = "guestfail"; }
@@ -4003,9 +4509,10 @@ static void ds_fill_binding_set(MlnBindingSet bs, DPipe *p, uint32_t seti, const
                 // depth RT or a multi-layer/896 image, with the NVN tex/sampler state, the resolved view and the compare op
                 static int shtr = -1;
                 if (shtr < 0) { const char *e = getenv("LARECOMP_MLN_DIRECT_SHTRACE"); shtr = (e && *e) ? atoi(e) : 0; }
-                DImg *sim = tbx ? ds_find_img(tbx->ptr) : nullptr;
-                if (shtr && tbx && ((sim && (sim->is_depth || sim->w == 896 || sim->h == 896 || sim->layers > 1)) ||
-                                    tbx->layers > 1 || tbx->height == 896 || tbx->width == 896)) {
+                if (shtr && tbx) {  // b714: ds_find_img() only when the trace is on (was an unconditional lookup per binding)
+                    DImg *sim = ds_find_img(tbx->ptr);
+                    if ((sim && (sim->is_depth || sim->w == 896 || sim->h == 896 || sim->layers > 1)) ||
+                        tbx->layers > 1 || tbx->height == 896 || tbx->width == 896) {
                     static uint64_t shseen[128]; static int shn;
                     uint32_t fk8 = ds_code_key8(p->sp->fs_code);
                     uint64_t kk = ((uint64_t)fk8 << 32) ^ ((uint64_t)(sb & 127) << 24) ^ ((uint64_t)(txarr ? 1 : 0) << 20) ^
@@ -4029,6 +4536,7 @@ static void ds_fill_binding_set(MlnBindingSet bs, DPipe *p, uint32_t seti, const
                              sim ? (int)sim->is_depth : -1, sim ? sim->layers : 0, sim ? sim->levels : 0,
                              sim ? (unsigned)sim->aspect : 0u, sim ? sim->d3 : 0);
                     }
+                    }
                 }
             }
             {   // b664: SHTRACE>=2 dumps EVERY binding of the four shadow-lighting FS keys (inputs inventory)
@@ -4040,7 +4548,11 @@ static void ds_fill_binding_set(MlnBindingSet bs, DPipe *p, uint32_t seti, const
                     // the far-shadow (2000x1600) and the cubemap probes.
                     if (fk8b == 0x8c42c9bcu || fk8b == 0x6e5c0c0eu || fk8b == 0x2a77d31au || fk8b == 0x74206931u ||
                         fk8b == 0xaaed7dc1u || fk8b == 0xff81794du || fk8b == 0x3e0b11fbu || fk8b == 0x0f2db3c5u ||
-                        fk8b == 0xd78314e0u || fk8b == 0x96e5acd9u) {
+                        fk8b == 0xd78314e0u || fk8b == 0x96e5acd9u ||
+                        fk8b == 0xb481157au || fk8b == 0x0d9a9bacu || fk8b == 0x0f68c27du || fk8b == 0x5b0d2fccu ||
+                        fk8b == 0xf607b5abu || fk8b == 0x83398146u || fk8b == 0xa8fbe986u || fk8b == 0xec9c39a5u ||
+                        fk8b == 0x88504546u || fk8b == 0x966dae9au || fk8b == 0x513a7bc2u || fk8b == 0xe1079104u ||
+                        fk8b == 0x93be9efeu || fk8b == 0x003bf0cbu) {
                         static uint32_t fsinseen[256]; static int fsinn;
                         uint32_t kk2 = (fk8b << 6) ^ (uint32_t)(sb & 63) ^ (uint32_t)((tsrc[0] == 'g' ? 1 : tsrc[0] == 'r' ? 2 : 3) << 12);
                         int fnd2 = 0;
@@ -4073,11 +4585,8 @@ static void ds_fill_binding_set(MlnBindingSet bs, DPipe *p, uint32_t seti, const
             imgs[i].imageResourceView = v;
             /*DP*/
             imgs[i].imageLayout = MLN_IMAGE_LAYOUT_GENERAL;
-            writes[nw].dstSet = bs;
-            writes[nw].dstBinding = rb;
-            writes[nw].bindingCount = 1;
-            writes[nw].bindingType = (ty == 1) ? MLN_BINDING_TYPE_COMBINED_IMAGE_SAMPLER
-                                               : (ty == 2 ? MLN_BINDING_TYPE_SAMPLED_IMAGE : MLN_BINDING_TYPE_SAMPLER);
+            ds_bs_write_init(&writes[nw], bs, rb, (ty == 1) ? MLN_BINDING_TYPE_COMBINED_IMAGE_SAMPLER
+                                                            : (ty == 2 ? MLN_BINDING_TYPE_SAMPLED_IMAGE : MLN_BINDING_TYPE_SAMPLER));  // b714
             writes[nw].imageDescriptor = &imgs[i];
             nw++;
             kind = 2;
@@ -4093,20 +4602,27 @@ static void ds_fill_binding_set(MlnBindingSet bs, DPipe *p, uint32_t seti, const
         if (logme) bslog++;
     }
     if (nw) {
-        char db[440]; int o = 0;
-        o += snprintf(db + o, sizeof db - (size_t)o, "fill.UBS set=%u nw=%u", seti, nw);
-        for (uint32_t z = 0; z < nw && o < 360; z++) {
-            if (writes[z].bufferDescriptor)
-                o += snprintf(db + o, sizeof db - (size_t)o, " | b%u t%d buf=%p+%llu/%llu", writes[z].dstBinding,
-                              (int)writes[z].bindingType, (void *)writes[z].bufferDescriptor->bufferResource,
-                              (unsigned long long)writes[z].bufferDescriptor->offset,
-                              (unsigned long long)writes[z].bufferDescriptor->range);
-            else if (writes[z].imageDescriptor)
-                o += snprintf(db + o, sizeof db - (size_t)o, " | b%u t%d img=%p smp=%p", writes[z].dstBinding,
-                              (int)writes[z].bindingType, (void *)writes[z].imageDescriptor->imageResourceView,
-                              (void *)writes[z].imageDescriptor->sampler);
+        // b714: the crash-trace string ("fill.UBS ...", up to 440 bytes via one snprintf per binding + one more in
+        // mlnVkSetLastDbg) used to be built on EVERY binding set of EVERY draw.  It only matters when a driver crash
+        // inside UpdateBindingSets has to be located -> opt-in via LARECOMP_MLN_DIRECT_BSDBG=1.
+        static int bsdbg = -1;
+        if (bsdbg < 0) { const char *e = getenv("LARECOMP_MLN_DIRECT_BSDBG"); bsdbg = (e && *e && atoi(e)) ? 1 : 0; }
+        if (bsdbg) {
+            char db[440]; int o = 0;
+            o += snprintf(db + o, sizeof db - (size_t)o, "fill.UBS set=%u nw=%u", seti, nw);
+            for (uint32_t z = 0; z < nw && o < 360; z++) {
+                if (writes[z].bufferDescriptor)
+                    o += snprintf(db + o, sizeof db - (size_t)o, " | b%u t%d buf=%p+%llu/%llu", writes[z].dstBinding,
+                                  (int)writes[z].bindingType, (void *)writes[z].bufferDescriptor->bufferResource,
+                                  (unsigned long long)writes[z].bufferDescriptor->offset,
+                                  (unsigned long long)writes[z].bufferDescriptor->range);
+                else if (writes[z].imageDescriptor)
+                    o += snprintf(db + o, sizeof db - (size_t)o, " | b%u t%d img=%p smp=%p", writes[z].dstBinding,
+                                  (int)writes[z].bindingType, (void *)writes[z].imageDescriptor->imageResourceView,
+                                  (void *)writes[z].imageDescriptor->sampler);
+            }
+            mlnVkSetLastDbg(db);
         }
-        mlnVkSetLastDbg(db);
         uint64_t ubs0 = ds_now_ns();
         g_api.UpdateBindingSets(d->dev, nw, writes, 0, nullptr);
         g_ds_t_bsupd_ns += ds_now_ns() - ubs0;
@@ -4185,6 +4701,7 @@ static MlnBindingSet ds_make_binding_set(DPipe *p, uint32_t seti, const DShadowS
 }
 
 static void ds_peekscope_maybe(void);
+static int ds_pip_trace_on(uint64_t seq);
 static void ds_frame_submit(void);
 static int ds_plan_og_cached(MlnObjectGroup og);
 
@@ -4240,7 +4757,7 @@ static int ds_clear_only_submit(DScope *s) {
         if (cl_log < 8) { cl_log++; dlog("shadow: clronly dg fail %ux%u", s->w, s->h); }
         return 0;
     }
-    if (cl_log < 12) {
+    if (cl_log < 12 || ds_pip_trace_on((uint64_t)g_ds.cur_frame)) {
         cl_log++;
         dlog("shadow: clronly sub %ux%u ncol=%u cf0=%d natt=%u clr0=%d c0=(%.2f,%.2f,%.2f,%.2f) dclr=%d rt=%p",
              s->w, s->h, s->ncolor, (int)s->cf[0], n, (int)s->color_clear[0], s->clear_color[0][0], s->clear_color[0][1],
@@ -4295,6 +4812,7 @@ static void ds_scope_submit(void) {
     DScope *s = &g_ds.sc;
     D *d = &g_ds.ctx;
     if (!g_ds.sc_open) return;
+    ds_tex_flush();  // b715: upload the textures this scope's draws staged, before its data graph is submitted
     g_ds.stat_scopes++;
     if (!s->has_draw) {
         if (s->depth_clear || s->color_clear[0]) {
@@ -4307,7 +4825,7 @@ static void ds_scope_submit(void) {
     }
     if (!g_ds_batch_init) {
         const char *e = getenv("LARECOMP_MLN_DIRECT_BATCH");
-        g_ds_batch = (e && *e && atoi(e) != 0) ? 1 : 0;  /* b646: default per-scope submit (batch=1 in one SG gave wrong RT reads: sharp key art / missing blur on the save-list + title frames) */
+        g_ds_batch = (e && *e && atoi(e) == 0) ? 0 : 1;  /* b723: default one SG per frame (batch); re-verified 2027-01-02 on b722: gameplay 5.3fps@1080p, title/savelist correct (31.5/35.8fps). LARECOMP_MLN_DIRECT_BATCH=0 = per-scope submit */
         g_ds_batch_init = 1;
     }
     uint64_t ts0 = ds_now_ns();
@@ -4338,7 +4856,19 @@ static void ds_scope_submit(void) {
                  (void *)rt, g_scope_fsk_n, fb);
         }
     }
-    if (g_ds.stat_scopes <= 16 || (g_ds.stat_scopes % 20) == 0 || (ds_fix_mask() & 1024) || ((int)s->cf[0] == 64 && s->w < 1920))
+    if (s->cube_flag) {  // b711: cubemap-target scope summary (CUBELOG) — fs keys / draw count / clear for the cube-scope chains
+        static int csum = -1, csum_n;
+        if (csum < 0) { const char *e = getenv("LARECOMP_MLN_DIRECT_CUBELOG"); csum = (e && *e && atoi(e)) ? 1 : 0; }
+        if (csum && csum_n < 1500) {
+            csum_n++;
+            char fb[200]; int fp = 0; fb[0] = 0;
+            for (uint32_t j = 0; j < g_scope_fsk_n && j < 16 && fp < (int)sizeof fb - 16; j++) fp += snprintf(fb + fp, sizeof fb - fp, "%08x,", g_scope_fsk[j]);
+            dlog("shadow: cubesum sco=%u D%d lv=%u ly=%u %ux%u nd=%u nogs=%u clr=%u fs=%s", g_ds.stat_scopes, (int)s->cube_d,
+                 s->cube_lv, s->cube_ly, s->w, s->h, g_scope_ndraws, s->nogs, (unsigned)s->color_clear[0], fb);
+        }
+    }
+    if (g_ds.stat_scopes <= 16 || (g_ds.stat_scopes % 20) == 0 || (ds_fix_mask() & 1024) || ((int)s->cf[0] == 64 && s->w < 1920) ||
+        ds_pip_trace_on((uint64_t)g_ds.cur_frame))  // b745: full per-scope trace in the PIPE_TRACE window
         dlog("shadow: scope#%u %ux%u ncol=%u clear0=%d c0=(%.2f,%.2f,%.2f,%.2f) depth=%p dclear=%d dval=%.5g dlv=%u dly=%u nogs=%u cf0=%d df=%d rt=%p",
              g_ds.stat_scopes, s->w, s->h, s->ncolor, (int)s->color_clear[0], s->clear_color[0][0], s->clear_color[0][1],
              s->clear_color[0][2], s->clear_color[0][3], s->depth, (int)s->depth_clear, (double)s->clear_depth, s->depth_lv, s->depth_ly,
@@ -4346,13 +4876,6 @@ static void ds_scope_submit(void) {
     if (!rt) { g_ds.stat_bad_rt++; goto cleanup; }
     if (s->nogs == 0) { g_ds.stat_bad_rt++; if (s->depth_clear || s->color_clear[0]) { g_ds.stat_nodraw_clear++; ds_clear_only_submit(s); } goto cleanup; }  // b552: all draws dropped by skipfs -> still honour the scope's clear
     {
-        MlnGraphicsDataGraphDescriptor ggd{};
-        ggd.objectGroupCount = s->nogs;
-        ggd.objectGroups = s->ogs;
-        ggd.renderTarget = rt;
-        MlnDataGraph dg = g_api.CreateGraphicsDataGraph(d->dev, &ggd);
-        if (!dg) { g_ds.stat_sub_fail++; goto cleanup; }
-        if (s->w == 480 && s->h == 272 && s->ncolor >= 2) { static int dgd = 0; if (dgd < 12) { dgd++; dlog("shadow: sg480 %ux%u nc=%u dg=%p og0=%p nogs=%u dgsz=%u", s->w, s->h, s->ncolor, (void *)dg, (void *)s->ogs[0], s->nogs, (unsigned)sizeof(ggd)); } }
         // barrier OGs: colour attachment write -> shader read; cached per attachment image (b509)
         MlnObjectGroup bogs[DD_MAX_COLOR];
         uint32_t nbog = 0;
@@ -4367,26 +4890,53 @@ static void ds_scope_submit(void) {
             if (im->barrier_og) bogs[nbog++] = (MlnObjectGroup)im->barrier_og;
         }
         if (s->w == 480 && s->h == 272 && s->ncolor >= 2) { static int bgd = 0; if (bgd < 8) { bgd++; dlog("shadow: bog480 nc=%u nbog=%u b0=%p b1=%p", s->ncolor, nbog, (void *)bogs[0], (void *)bogs[1]); } }
+        // b730: batched mode merges the scope's trailing barrier OGs into its own graphics DG: one pass node per scope
+        // instead of a separate barrier pass node behind an ALL_COMMANDS->ALL_COMMANDS edge (130 -> 65 nodes at title).
+        static int barm = -1;
+        if (barm < 0) { const char *e = getenv("LARECOMP_MLN_DIRECT_BARMERGE"); barm = (e && *e && atoi(e) == 0) ? 0 : 1; }
+        uint32_t nbar = (g_ds_batch && barm) ? nbog : 0;
+        MlnObjectGroup *merg = nullptr;
+        if (nbar) {
+            merg = (MlnObjectGroup *)malloc((s->nogs + nbar) * sizeof(MlnObjectGroup));
+            if (merg) {
+                memcpy(merg, s->ogs, s->nogs * sizeof(MlnObjectGroup));
+                memcpy(merg + s->nogs, bogs, nbar * sizeof(MlnObjectGroup));
+            } else nbar = 0;
+        }
+        MlnGraphicsDataGraphDescriptor ggd{};
+        ggd.objectGroupCount = merg ? (s->nogs + nbar) : s->nogs;
+        ggd.objectGroups = merg ? merg : s->ogs;
+        ggd.renderTarget = rt;
+        MlnDataGraph dg = g_api.CreateGraphicsDataGraph(d->dev, &ggd);
+        if (!dg) { free(merg); g_ds.stat_sub_fail++; goto cleanup; }
+        if (s->w == 480 && s->h == 272 && s->ncolor >= 2) { static int dgd = 0; if (dgd < 12) { dgd++; dlog("shadow: sg480 %ux%u nc=%u dg=%p og0=%p nogs=%u dgsz=%u", s->w, s->h, s->ncolor, (void *)dg, (void *)s->ogs[0], s->nogs, (unsigned)sizeof(ggd)); } }
         if (g_ds_batch) {
-            if (g_npasses + (nbog ? 2 : 1) > DS_MAX_PASSES) ds_frame_submit();
-            MlnObjectGroup *ogcopy = (MlnObjectGroup *)malloc(s->nogs * sizeof(MlnObjectGroup));
-            if (!ogcopy) { g_api.DestroyDataGraph(d->dev, dg); g_ds.stat_sub_fail++; goto cleanup; }
-            memcpy(ogcopy, s->ogs, s->nogs * sizeof(MlnObjectGroup));
-            DPass *p = &g_passes[g_npasses++];
-            memset(p, 0, sizeof *p);
-            p->dg = dg; p->rt = rt; p->ogs = ogcopy; p->nogs = s->nogs; p->owns_ogs = 1;
-            if (nbog) {
-                MlnTransferDataGraphDescriptor tgd{};
-                tgd.objectGroupCount = nbog;
-                tgd.objectGroups = bogs;
-                MlnDataGraph bdg = g_api.CreateTransferDataGraph(d->dev, &tgd);
-                if (bdg) {
-                    MlnObjectGroup *bc = (MlnObjectGroup *)malloc(nbog * sizeof(MlnObjectGroup));
-                    DPass *bp = &g_passes[g_npasses++];
-                    memset(bp, 0, sizeof *bp);
-                    bp->dg = bdg; bp->is_barrier = 1;
-                    if (bc) { memcpy(bc, bogs, nbog * sizeof(MlnObjectGroup)); bp->ogs = bc; bp->nogs = nbog; }
-                    bp->owns_ogs = 0;  // cached barrier OGs: never destroyed here
+            uint32_t need = (nbog && !nbar) ? 2 : 1;
+            if (g_npasses + need > DS_MAX_PASSES) ds_frame_submit();
+            if (nbar) {
+                DPass *p = &g_passes[g_npasses++];
+                memset(p, 0, sizeof *p);
+                p->dg = dg; p->rt = rt; p->ogs = merg; p->nogs = s->nogs; p->owns_ogs = 1;  // nogs = owned draw OGs; the merged tail is cached barrier OGs (not destroyed, freed with ogs)
+            } else {
+                MlnObjectGroup *ogcopy = (MlnObjectGroup *)malloc(s->nogs * sizeof(MlnObjectGroup));
+                if (!ogcopy) { g_api.DestroyDataGraph(d->dev, dg); g_ds.stat_sub_fail++; goto cleanup; }
+                memcpy(ogcopy, s->ogs, s->nogs * sizeof(MlnObjectGroup));
+                DPass *p = &g_passes[g_npasses++];
+                memset(p, 0, sizeof *p);
+                p->dg = dg; p->rt = rt; p->ogs = ogcopy; p->nogs = s->nogs; p->owns_ogs = 1;
+                if (nbog) {
+                    MlnTransferDataGraphDescriptor tgd{};
+                    tgd.objectGroupCount = nbog;
+                    tgd.objectGroups = bogs;
+                    MlnDataGraph bdg = g_api.CreateTransferDataGraph(d->dev, &tgd);
+                    if (bdg) {
+                        MlnObjectGroup *bc = (MlnObjectGroup *)malloc(nbog * sizeof(MlnObjectGroup));
+                        DPass *bp = &g_passes[g_npasses++];
+                        memset(bp, 0, sizeof *bp);
+                        bp->dg = bdg; bp->is_barrier = 1;
+                        if (bc) { memcpy(bc, bogs, nbog * sizeof(MlnObjectGroup)); bp->ogs = bc; bp->nogs = nbog; }
+                        bp->owns_ogs = 0;  // cached barrier OGs: never destroyed here
+                    }
                 }
             }
             s->nogs = 0; s->has_draw = 0; g_ds.sc_open = 0;
@@ -4398,42 +4948,613 @@ static void ds_scope_submit(void) {
         // non-batched fallback: submit + wait per scope (pre-b509 behaviour)
         ds_arena_flush();
         g_ds.pass_id++;
-        MlnPassNodeDescriptor pn{};
-        pn.passId = g_ds.pass_id;
+        // b722: fold the scope's barrier pass (colour write -> shader read) into the SAME SchedulingGraph as the
+        // graphics pass node instead of a second QueueSubmit + QueueWaitIdle per scope (measured ~45 ms/frame at 720p:
+        // 57 extra submit+wait round trips).  LARECOMP_MLN_DIRECT_BAROLD=1 restores the two-submit path.
+        static int barold = -1;
+        if (barold < 0) { const char *e = getenv("LARECOMP_MLN_DIRECT_BAROLD"); barold = (e && *e && atoi(e)) ? 1 : 0; }
+        MlnPassNodeDescriptor pn2[2]{};
+        MlnPassNodeDependencyDescriptor bdep{};
+        MlnDataGraphSubmitDescriptor dgs[2]{};
+        uint32_t npn = 1;
+        MlnDataGraph bdg = nullptr;
+        pn2[0].passId = g_ds.pass_id;
+        dgs[0].dataGraph = dg; dgs[0].passId = g_ds.pass_id;
+        if (nbog && !barold) {
+            MlnTransferDataGraphDescriptor tgd{};
+            tgd.objectGroupCount = nbog;
+            tgd.objectGroups = bogs;
+            bdg = g_api.CreateTransferDataGraph(d->dev, &tgd);
+            if (bdg) {
+                bdep.passId = g_ds.pass_id;
+                bdep.depResourceCount = 0;
+                bdep.srcStage = MLN_PROGRAM_STAGE_ALL_COMMANDS_BIT;
+                bdep.dstStage = MLN_PROGRAM_STAGE_ALL_COMMANDS_BIT;
+                g_ds.pass_id++;
+                pn2[1].passId = g_ds.pass_id;
+                pn2[1].depCount = 1;
+                pn2[1].depPasses = &bdep;
+                dgs[1].dataGraph = bdg; dgs[1].passId = g_ds.pass_id;
+                npn = 2;
+            }
+        }
         MlnSchedulingGraphDescriptor sgd{};
-        sgd.passNodeCount = 1; sgd.passNodes = &pn;
+        sgd.passNodeCount = npn; sgd.passNodes = pn2;
+        uint64_t pst0 = ds_now_ns();  // b720: per-scope submit breakdown (sg/qs/wt/ds buckets)
         MlnSchedulingGraph sg = g_api.CreateSchedulingGraph(d->dev, &sgd);
-        if (!sg) { g_api.DestroyDataGraph(d->dev, dg); g_ds.stat_sub_fail++; goto cleanup; }
-        MlnDataGraphSubmitDescriptor dgs{};
-        dgs.dataGraph = dg; dgs.passId = g_ds.pass_id;
+        uint64_t pst_sg = ds_now_ns();
+        if (!sg) { g_api.DestroyDataGraph(d->dev, dg); if (bdg) g_api.DestroyDataGraph(d->dev, bdg); g_ds.stat_sub_fail++; goto cleanup; }
         MlnSchedulingGraphSubmitDescriptor sgs{};
-        sgs.schedulingGraph = sg; sgs.dataGraphCount = 1; sgs.dataGraphs = &dgs;
+        sgs.schedulingGraph = sg; sgs.dataGraphCount = npn; sgs.dataGraphs = dgs;
         MlnSubmitDescriptor sd{};
         sd.schedulingGraphCount = 1; sd.schedulingGraphs = &sgs;
         MlnStatus stq = g_api.QueueSubmit(d->queue, &sd);
+        uint64_t pst_qs = ds_now_ns();
         MlnStatus wtq = g_api.QueueWaitIdle(d->queue);
+        uint64_t pst_wt = ds_now_ns();
         g_api.DestroySchedulingGraph(d->dev, sg);
         g_api.DestroyDataGraph(d->dev, dg);
+        if (bdg) g_api.DestroyDataGraph(d->dev, bdg);
+        uint64_t pst_ds = ds_now_ns();
+        g_ds_t_sg_ns += pst_sg - pst0; g_ds_t_qs_ns += pst_qs - pst_sg; g_ds_t_wt_ns += pst_wt - pst_qs; g_ds_t_ds_ns += pst_ds - pst_wt;
+        g_ds_t_submit_ns += pst_ds - pst0;
         if (stq != MLN_STATUS_SUCCESS || wtq != MLN_STATUS_SUCCESS) {
             if (g_ds.stat_sub_fail < 8) dlog("shadow: scope submit fail scope=%u ogs=%u st=%d wait=%d", g_ds.stat_scopes, s->nogs, (int)stq, (int)wtq);
             g_ds.stat_sub_fail++;
         } else {
-            if (nbog) { g_ds.pass_id++; submit_objects(d, bogs, nbog, true, g_ds.pass_id); }
+            // barrier still on the old path when BAROLD=1 or the transfer DG could not be created
+            if (nbog && !bdg) { g_ds.pass_id++; uint64_t pst_b0 = ds_now_ns(); submit_objects(d, bogs, nbog, true, g_ds.pass_id); g_ds_t_submit_ns += ds_now_ns() - pst_b0; }
             g_ds.stat_scopes_sub++;
         }
     }
 cleanup:
-    for (uint32_t i = 0; i < s->nogs; i++) if (s->ogs[i] && !ds_plan_og_cached(s->ogs[i])) g_api.DestroyObjectGroup(d->dev, s->ogs[i]);
+    {
+        uint64_t d0 = ds_now_ns();
+        for (uint32_t i = 0; i < s->nogs; i++) if (s->ogs[i] && !ds_plan_og_cached(s->ogs[i])) g_api.DestroyObjectGroup(d->dev, s->ogs[i]);
+        g_ds_t_dsog_ns += ds_now_ns() - d0;
+        if (!g_ds_batch) {
+            // b720: per-scope submit waits right after this scope, so its binding sets are idle -> recycle them into
+            // the pool now and reset the keeps list (the batched path does the same in ds_frame_submit).  Before this,
+            // the per-scope path never recycled: bspool always missed (CreateBindingSet every set: bscrt 23 ms/f) and
+            // g_ds.nkeeps grew without bound.
+            uint64_t b0 = ds_now_ns();
+            for (uint32_t ki = 0; ki < g_ds.nkeeps; ki++) {
+                DCmdKeep *k2 = &g_ds.keeps[ki];
+                for (uint32_t si = 0; si < 4; si++) if (k2->sets[si]) {
+                    if (!ds_bspool_give(k2->setlay[si], si, k2->sets[si])) g_api.DestroyBindingSet(d->dev, k2->sets[si]);
+                    k2->sets[si] = nullptr;
+                }
+            }
+            g_ds.nkeeps = 0;
+            g_ds_t_dsbs_ns += ds_now_ns() - b0;
+        }
+    }
     s->nogs = 0; s->has_draw = 0; g_ds.sc_open = 0;
     g_ds_t_scope_ns += ds_now_ns() - ts0;
     ds_peekscope_maybe();
     ds_peekat_maybe_dump();
 }
 
+// ---- b731: frame pipeline (async submit + 1-frame delayed present) ----
+// Goal: stop paying QueueWaitIdle inside every submitted frame.  Frame f is lowered on the CPU into slot s = f&1
+// (arena, DCmdKeeps, readback buffer).  ds_frame_submit() then only queues the frame's SchedulingGraph and signals a
+// Maleoon timeline (no wait); the graph also carries a trailing transfer pass that copies the final window texture
+// into slot s's host-cached readback buffer.  mlnVkPresent() then shows the PREVIOUS frame (f-1): wait its timeline
+// (normally already signalled while frame f was lowered) -> invalidate -> convert -> upload/XEG/present through
+// Vulkan.  The slot's objects (SchedulingGraph, DataGraphs, ObjectGroups, binding sets, arena) are retired / recycled
+// at the start of frame f+2, after its timeline completed.  Capture (g_ds_capture_now), LARECOMP_MLN_DIRECT_PIPE=0,
+// batch=0 or a missing timeline API fall back to the synchronous path.
+struct DPipRb {
+    MlnResource res;
+    MlnDeviceMemory mem;
+    void *map;
+    uint64_t bytes;
+};
+struct DPipQEnt { uint64_t seq; uint32_t w, h, rbslot; int kind; void *key; void *img; };
+struct DPipFrame {
+    uint8_t used;
+    uint8_t ok;
+    uint64_t seq;
+    MlnSchedulingGraph sg;
+    uint32_t npasses;
+    DPass passes[DS_MAX_PASSES];
+};
+static struct {
+    int inited;
+    int on;            // -1 unknown, 0 off, 1 on
+    MlnTimeline tl;
+    uint64_t seq;
+    uint64_t last_sig; // b746: last timeline value actually signalled by a successful SG submit (GPU wait chain)
+    int cur_slot;      // slot currently bound for lowering (selected at frame epoch start; -1 after a pipe submit)
+    int next_slot;     // slot to use for the next frame epoch
+    int keep_slot;     // slot g_ds.keeps is currently bound to (-1 = none)
+    int no_early;      // driver rejected the per-pass early signal descriptor (passIds/stageMasks) -> whole-frame signal
+    uint8_t submitted; // a pipe submit happened in the current mlnDirectShadowFrameEnd call (skip arena reset)
+    DPipFrame fr[DS_PIP_SLOTS];
+    DCmdKeep *keeps[DS_PIP_SLOTS];
+    uint32_t capkeeps[DS_PIP_SLOTS], nkeeps[DS_PIP_SLOTS];
+    DPipRb rb[DS_PIP_SLOTS];
+    DPipQEnt q[8];
+    int qh, qn;
+    void *present_tex;
+    void *recent[2];   // b741: the last two window textures the guest presented (recent[0] = latest)
+    uint64_t stat_retire_ns, stat_pwait_ns, stat_poll_ns, stat_inv_ns;
+    uint32_t stat_retire_n, stat_pwait_n, stat_pres, stat_drop, stat_ovf, stat_timeout, stat_body_n, stat_csub_fail;
+    uint64_t last_copy_fseq;  // fseq whose present-readback copy was already submitted (b737)
+} g_pip;
+static int ds_present_gamma_on(void);
+
+static void ds_pip_init_fields(void) {
+    if (g_pip.inited) return;
+    g_pip.inited = 1;
+    g_pip.on = -1;
+    g_pip.cur_slot = -1;
+    g_pip.next_slot = 0;
+    g_pip.keep_slot = -1;
+}
+
+static int ds_pipe_on(void) { return g_pip.inited && g_pip.on == 1; }
+
+// b744 debug: LARECOMP_MLN_PIPE_TRACE=<seqStart> logs present/submit pointer+wr_frame trace for 600 frames.
+static int ds_pip_trace_on(uint64_t seq) {
+    static long tr = -2;
+    if (tr == -2) { const char *e = getenv("LARECOMP_MLN_PIPE_TRACE"); tr = (e && *e) ? atol(e) : -1; }
+    return tr >= 0 && seq >= (uint64_t)tr && seq < (uint64_t)tr + 600;
+}
+
+static void ds_pip_bind_slot(int s) {
+    if (g_pip.keep_slot == s) return;
+    if (g_pip.keep_slot >= 0) {
+        g_pip.keeps[g_pip.keep_slot] = g_ds.keeps;
+        g_pip.capkeeps[g_pip.keep_slot] = g_ds.capkeeps;
+    }
+    g_ds.keeps = g_pip.keeps[s];
+    g_ds.capkeeps = g_pip.capkeeps[s];
+    g_ds.nkeeps = 0;
+    g_pip.keep_slot = s;
+}
+static void ds_pip_unbind_keeps(void) {
+    if (g_pip.keep_slot < 0) return;
+    g_pip.keeps[g_pip.keep_slot] = g_ds.keeps;
+    g_pip.capkeeps[g_pip.keep_slot] = g_ds.capkeeps;
+    g_ds.keeps = nullptr;
+    g_ds.capkeeps = 0;
+    g_ds.nkeeps = 0;
+    g_pip.keep_slot = -1;
+}
+
+// Wait until timeline >= seq.  Busy-poll first (the GPU usually finishes while the CPU lowers the next frame), then
+// block in MlnWaitForTimelines (bounded), and as a last resort QueueWaitIdle so a broken timeline can never wedge.
+static int ds_pip_wait_seq(uint64_t seq, int for_present) {
+    D *d = &g_ds.ctx;
+    if (!g_pip.tl || !d->dev) return 0;
+    uint64_t t0 = ds_now_ns();
+    uint64_t v = 0, v0 = 0;
+    if (for_present && g_api.GetTimelineValue) g_api.GetTimelineValue(d->dev, g_pip.tl, &v0);
+    for (int it = 0; it < 4000; it++) {
+        v = 0;
+        if (g_api.GetTimelineValue && g_api.GetTimelineValue(d->dev, g_pip.tl, &v) == MLN_STATUS_SUCCESS && v >= seq) {
+            uint64_t dt = ds_now_ns() - t0;
+            if (for_present) {
+                g_pip.stat_pwait_ns += dt; g_pip.stat_pwait_n++;
+                if ((g_pip.stat_pwait_n & 63) == 1)
+                    dlog("shadow: pipe pw#%u seq=%llu v0=%llu v=%llu wait=%.2fms",
+                         g_pip.stat_pwait_n, (unsigned long long)seq, (unsigned long long)v0,
+                         (unsigned long long)v, (double)dt / 1e6);
+            }
+            else { g_pip.stat_retire_ns += dt; g_pip.stat_retire_n++; }
+            return 1;
+        }
+        if (it < 50) sched_yield();
+        else usleep(20);
+    }
+    if (g_api.WaitForTimelines) {
+        MlnTimelineWaitDescriptor wd{};
+        wd.timelineCount = 1;
+        wd.timelines = &g_pip.tl;
+        wd.values = &seq;
+        uint64_t t1 = ds_now_ns();
+        MlnStatus st = g_api.WaitForTimelines(d->dev, &wd, 100000000ull);  // 100 ms
+        if (st == MLN_STATUS_SUCCESS) {
+            uint64_t dt = ds_now_ns() - t1;
+            if (for_present) { g_pip.stat_pwait_ns += dt; g_pip.stat_pwait_n++; }
+            else { g_pip.stat_retire_ns += dt; g_pip.stat_retire_n++; }
+            return 1;
+        }
+        g_pip.stat_timeout++;
+        if (g_pip.stat_timeout <= 4)
+            dlog("shadow: pipe timeline wait slow seq=%llu val=%llu st=%d (%s) -> QueueWaitIdle",
+                 (unsigned long long)seq, (unsigned long long)v, (int)st, for_present ? "present" : "retire");
+    }
+    if (g_api.QueueWaitIdle && d->queue) g_api.QueueWaitIdle(d->queue);
+    return 0;
+}
+
+static void ds_pip_retire_slot(int s) {
+    DPipFrame *f = &g_pip.fr[s];
+    if (!f->used) return;
+    D *d = &g_ds.ctx;
+    if (f->sg) g_api.DestroySchedulingGraph(d->dev, f->sg);
+    for (uint32_t i = 0; i < f->npasses; i++) {
+        DPass *p = &f->passes[i];
+        if (p->owns_ogs && p->ogs) {
+            uint64_t d0 = ds_now_ns();
+            for (uint32_t k = 0; k < p->nogs; k++)
+                if (p->ogs[k] && !ds_plan_og_cached(p->ogs[k])) g_api.DestroyObjectGroup(d->dev, p->ogs[k]);
+            g_ds_t_dsog_ns += ds_now_ns() - d0;
+        }
+        if (p->ogs) free(p->ogs);
+        if (p->dg) { uint64_t g0 = ds_now_ns(); g_api.DestroyDataGraph(d->dev, p->dg);
+                     g_ds_t_dsdg_ns += ds_now_ns() - g0; }
+    }
+    f->npasses = 0;
+    f->sg = nullptr;
+    f->used = 0;
+    if (g_pip.keeps[s]) {
+        uint64_t b0 = ds_now_ns();
+        for (uint32_t ki = 0; ki < g_pip.nkeeps[s]; ki++) {
+            DCmdKeep *k2 = &g_pip.keeps[s][ki];
+            for (uint32_t si = 0; si < 4; si++) if (k2->sets[si]) {
+                if (!ds_bspool_give(k2->setlay[si], si, k2->sets[si])) g_api.DestroyBindingSet(d->dev, k2->sets[si]);
+                k2->sets[si] = nullptr;
+            }
+        }
+        g_ds_t_dsbs_ns += ds_now_ns() - b0;
+        g_pip.nkeeps[s] = 0;
+    }
+}
+
+static void ds_pip_drain_all(void) {
+    for (int s = 0; s < DS_PIP_SLOTS; s++) {
+        if (g_pip.keep_slot == s) ds_pip_unbind_keeps();
+        if (g_pip.fr[s].used) {
+            ds_pip_wait_seq(g_pip.fr[s].seq, 0);
+            ds_pip_retire_slot(s);
+        }
+    }
+}
+
+// Called once per frame epoch (start of mlnDirectShadowBeginFrame's new-frame branch).  Makes the one-time decision
+// whether the pipeline is on, picks the frame's slot, retires the slot's previous (2-frames-old) frame and resets
+// that slot's arena.  Returns 1 when the pipeline handled the arena reset for this epoch.
+static int ds_pip_begin_frame(void) {
+    (void)ds_pip_drain_all;  // kept for teardown / debugging drain
+    ds_pip_init_fields();
+    if (g_pip.on < 0) {
+        if (!g_ds_always) { g_pip.on = 0; return 0; }
+        if (!ds_ensure_ctx()) return 0;
+        int v = 1;
+        const char *e = getenv("LARECOMP_MLN_DIRECT_PIPE");
+        if (e && *e && atoi(e) == 0) v = 0;
+        if (v && !(g_ds_batch && g_ds.ctx.dev && g_api.CreateTimeline && g_api.WaitForTimelines && g_api.GetTimelineValue))
+            v = 0;
+        MlnTimeline tl = nullptr;
+        if (v) {
+            MlnTimelineDescriptor td{};
+            td.type = MLN_TIMELINE_TYPE_COUNTER;
+            td.initialValue = 0;
+            tl = g_api.CreateTimeline(g_ds.ctx.dev, &td);
+            if (!tl) v = 0;
+        }
+        g_pip.tl = tl;
+        g_pip.on = v;
+        dlog("shadow: pipe %s timeline=%p", v ? "on" : "off", (void *)tl);
+    }
+    if (g_pip.on != 1) return 0;
+    if (g_pip.cur_slot < 0) {
+        int s = g_pip.next_slot;
+        if (g_pip.fr[s].used) {
+            ds_pip_wait_seq(g_pip.fr[s].seq, 0);
+            ds_pip_retire_slot(s);
+        }
+        g_pip.cur_slot = s;
+        ds_pip_bind_slot(s);
+        g_arena_slot = s;
+    }
+    ds_arena_reset();
+    return 1;
+}
+
+static int ds_pip_rb_ensure(int s, uint64_t bytes) {
+    DPipRb *r = &g_pip.rb[s];
+    if (r->res && r->bytes >= bytes) return 1;
+    if (r->res) {
+        // grow: only safe while nothing is queued/in flight; otherwise skip the copy this frame (sync present)
+        int busy = g_pip.qn;
+        for (int k = 0; k < DS_PIP_SLOTS; k++) if (g_pip.fr[k].used) busy = 1;
+        if (busy) return 0;
+        D *d = &g_ds.ctx;
+        if (r->map && g_api.UnmapMemory) {
+            MlnMemoryUnmapDescriptor um{};
+            um.memory = r->mem;
+            g_api.UnmapMemory(d->dev, &um);
+        }
+        if (r->res) g_api.DestroyResource(d->dev, r->res);
+        if (r->mem) g_api.FreeMemory(d->dev, r->mem);
+        r->res = nullptr; r->mem = nullptr; r->map = nullptr; r->bytes = 0;
+    }
+    D *d = &g_ds.ctx;
+    MlnBufferDescriptor bd{};
+    bd.size = bytes;
+    bd.usage = MLN_BUFFER_USAGE_TRANSFER_DST_BIT;
+    r->res = g_api.CreateBufferResource(d->dev, &bd);
+    if (!r->res) return 0;
+    {   // b742 A/B: uncached coherent readback memory instead of HOST_CACHED (+ invalidate)
+        static int unc = -1;
+        if (unc < 0) { const char *e = getenv("LARECOMP_MLN_PIPE_RB_UNCACHED"); unc = (e && *e && atoi(e)) ? 1 : 0; }
+        r->mem = unc ? alloc_resource_mem(d, r->res, true, nullptr) : alloc_resource_mem_cached(d, r->res, nullptr);
+    }
+    if (!r->mem) { g_api.DestroyResource(d->dev, r->res); r->res = nullptr; return 0; }
+    MlnMemoryMapDescriptor mm{};
+    mm.memory = r->mem; mm.offset = 0; mm.size = bytes;
+    if (g_api.MapMemory(d->dev, &mm, &r->map) != MLN_STATUS_SUCCESS || !r->map) {
+        g_api.DestroyResource(d->dev, r->res); g_api.FreeMemory(d->dev, r->mem);
+        r->res = nullptr; r->mem = nullptr; r->map = nullptr;
+        return 0;
+    }
+    r->bytes = bytes;
+    dlog("shadow: pipe rb[%d] %.1fMB res=%p map=%p", s, (double)bytes / 1048576.0, (void *)r->res, r->map);
+    return 1;
+}
+
+static int ds_pip_make_copy_ogs(DImg *im, DPipRb *rb, MlnObjectGroup out[3]) {
+    D *d = &g_ds.ctx;
+    const uint32_t w = im->w, h = im->h;
+    MlnImageMemoryBarrier imb{};
+    imb.srcStageMask = MLN_PROGRAM_STAGE_ALL_COMMANDS_BIT;
+    imb.srcAccessMask = MLN_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    imb.dstStageMask = MLN_PROGRAM_STAGE_ALL_COMMANDS_BIT;
+    imb.dstAccessMask = MLN_ACCESS_TRANSFER_READ_BIT;
+    imb.oldLayout = MLN_IMAGE_LAYOUT_GENERAL;
+    imb.newLayout = MLN_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    imb.imageResource = im->img;
+    imb.subresourceRange.aspectMask = MLN_IMAGE_ASPECT_COLOR_BIT;
+    imb.subresourceRange.levelCount = 1;
+    imb.subresourceRange.layerCount = 1;
+    MlnImageMemoryBarrier imb2 = imb;
+    imb2.srcAccessMask = MLN_ACCESS_TRANSFER_READ_BIT;
+    imb2.dstAccessMask = MLN_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    imb2.oldLayout = MLN_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    imb2.newLayout = MLN_IMAGE_LAYOUT_GENERAL;
+    MlnBarrierObjectGroupDescriptor b1d{};
+    b1d.imageMemoryBarrierCount = 1; b1d.imageMemoryBarriers = &imb;
+    MlnBarrierObjectGroupDescriptor b2d{};
+    b2d.imageMemoryBarrierCount = 1; b2d.imageMemoryBarriers = &imb2;
+    MlnBufferImageCopyRegion reg{};
+    reg.bufferRowLength = w; reg.bufferImageHeight = h;
+    reg.imageSubresource.aspectMask = MLN_IMAGE_ASPECT_COLOR_BIT;
+    reg.imageSubresource.layerCount = 1;
+    reg.imageSize.width = w; reg.imageSize.height = h; reg.imageSize.depth = 1;
+    MlnCopyImageToBufferDescriptor cib{};
+    cib.srcImageResource = im->img; cib.dstBufferResource = rb->res; cib.regionCount = 1; cib.regions = &reg;
+    MlnTransferCommandDescriptor tc{};
+    tc.type = MLN_TRANSFER_COMMAND_TYPE_COPY_IMAGE_TO_BUFFER; tc.data.copyImageToBufferDesc = &cib;
+    MlnTransferObjectGroupDescriptor td{};
+    td.commandCount = 1; td.commands = &tc;
+    out[0] = g_api.CreateBarrierObjectGroup(d->dev, &b1d);
+    out[1] = g_api.CreateTransferObjectGroup(d->dev, &td);
+    out[2] = g_api.CreateBarrierObjectGroup(d->dev, &b2d);
+    if (out[0] && out[1] && out[2]) return 1;
+    for (int i = 0; i < 3; i++) if (out[i]) g_api.DestroyObjectGroup(d->dev, out[i]);
+    out[0] = out[1] = out[2] = nullptr;
+    return 0;
+}
+
+static void ds_pip_q_push(const DPipQEnt *e) {
+    if (g_pip.qn >= 8) {
+        g_pip.qh = (g_pip.qh + 1) & 7;
+        g_pip.qn--;
+        g_pip.stat_ovf++;
+    }
+    g_pip.q[(g_pip.qh + g_pip.qn) & 7] = *e;
+    g_pip.qn++;
+}
+
+// b738: frame passes + a trailing readback copy pass (of g_pip.present_tex, the texture the guest presented at the
+// previous present) scheduled LAST in the same SG chain (safe order, no cross-submission dependency), one whole-SG
+// timeline signal (fseq).  The queue entry pushed here is consumed by the NEXT frame's present (Pipelined pops the
+// oldest entry, so while entry f is queued behind entry f-1 the presenter waits for f-1: one whole frame of GPU time).
+static void ds_frame_submit_pipe(void) {
+    ds_tex_flush();
+    if (!g_npasses) return;
+    D *d = &g_ds.ctx;
+    ds_arena_flush();
+    uint64_t t0 = ds_now_ns();
+    int s = g_pip.cur_slot;
+    if (s < 0) { s = g_pip.next_slot; g_pip.cur_slot = s; ds_pip_bind_slot(s); g_arena_slot = s; }
+    int rbs = -1;
+    uint32_t rbw = 0, rbh = 0;
+    int rbkind = 0;
+    void *copy_tex = nullptr;  // b741: window texture this frame rendered into (copied by the trailing pass)
+    void *copy_img = nullptr;  // b744 debug: MlnResource of copy_tex at submit time
+    {
+        // b741: copy the window texture THIS frame rendered into (wr_frame == cur_frame) as the last pass of this
+        // frame's own SG, chained behind the passes that wrote it.  b738 copied g_pip.present_tex (the texture the
+        // previous present asked for) = the texture the NEXT frame's SG renders into again (2-buffer swapchain):
+        // consecutive submissions are not serialized by the driver, so the next SG's clear raced the copy pass and
+        // the readback came back all-zero for single presented frames (the full-screen black flash).  Same-SG
+        // render->copy has an explicit node dependency, and the texture is not written again until frame f+2, which
+        // ds_pip_begin_frame only submits after this slot's SG (f) has signalled.
+        void *ptex = nullptr;
+        DImg *pim = nullptr;
+        {
+            void *cand[3] = {g_pip.recent[0], g_pip.recent[1], g_pip.present_tex};
+            const int trc = ds_pip_trace_on(g_pip.seq + 1);
+            for (int ci = 0; ci < 3 && !pim; ci++) {
+                if (!cand[ci]) continue;
+                DImg *im = ds_find_img(cand[ci]);
+                if (trc) {
+                    int di = (im && im->img) ? (int)(im - g_ds.imgs) : -1;
+                    dlog("trc f=%u s=%llu c%d=%p D%d wr=%u rt=%d %ux%u", g_ds.cur_frame, (unsigned long long)(g_pip.seq + 1),
+                         ci, cand[ci], di, im ? im->wr_frame : 0u, im ? (int)im->is_rt : 0, im ? im->w : 0u, im ? im->h : 0u);
+                }
+                if (im && im->is_rt && !im->is_depth && im->img && im->w && im->h && im->wr_frame == g_ds.cur_frame) {
+                    ptex = cand[ci]; pim = im;
+                }
+            }
+            if (!pim && g_pip.seq > 20 && (g_pip.seq & 1023) == 0)
+                dlog("shadow: pipe nocopy seq=%llu frame=%u recent=%p,%p", (unsigned long long)g_pip.seq, g_ds.cur_frame,
+                     g_pip.recent[0], g_pip.recent[1]);
+        }
+        if (pim && g_npasses < DS_MAX_PASSES) {
+            uint64_t bytes = (uint64_t)pim->w * pim->h * 4;
+            if (ds_pip_rb_ensure(s, bytes)) {
+                MlnObjectGroup ogs[3];
+                if (ds_pip_make_copy_ogs(pim, &g_pip.rb[s], ogs)) {
+                    MlnTransferDataGraphDescriptor tgd{};
+                    tgd.objectGroupCount = 3; tgd.objectGroups = ogs;
+                    MlnDataGraph tdg = g_api.CreateTransferDataGraph(d->dev, &tgd);
+                    MlnObjectGroup *ogc = tdg ? (MlnObjectGroup *)malloc(3 * sizeof(MlnObjectGroup)) : nullptr;
+                    if (tdg && ogc) {
+                        memcpy(ogc, ogs, 3 * sizeof(MlnObjectGroup));
+                        DPass *p = &g_passes[g_npasses++];
+                        memset(p, 0, sizeof *p);
+                        p->dg = tdg; p->ogs = ogc; p->nogs = 3; p->owns_ogs = 1;
+                        rbs = s; rbw = pim->w; rbh = pim->h; copy_tex = ptex; copy_img = pim->img;
+                        const int pg_raw = ds_present_gamma_on();
+                        rbkind = (int)pim->fmt * 2 + ((pg_raw && !pim->srgb_rt) ? 1 : 0);
+                    } else {
+                        if (tdg) g_api.DestroyDataGraph(d->dev, tdg);
+                        for (int k = 0; k < 3; k++) g_api.DestroyObjectGroup(d->dev, ogs[k]);
+                    }
+                }
+            }
+        }
+    }
+    uint32_t n = g_npasses;
+    static MlnPassNodeDescriptor pns[DS_MAX_PASSES];
+    static MlnPassNodeDependencyDescriptor deps[DS_MAX_PASSES];
+    static MlnDataGraphSubmitDescriptor dgs[DS_MAX_PASSES];
+    uint64_t base = g_ds.pass_id;
+    for (uint32_t j = 0; j < n; j++) {
+        uint64_t pid = base + 1 + j;
+        memset(&pns[j], 0, sizeof pns[j]);
+        memset(&dgs[j], 0, sizeof dgs[j]);
+        pns[j].passId = pid;
+        if (j > 0) {
+            memset(&deps[j], 0, sizeof deps[j]);
+            deps[j].passId = pid - 1;
+            deps[j].depResourceCount = 0;
+            deps[j].srcStage = MLN_PROGRAM_STAGE_ALL_COMMANDS_BIT;
+            deps[j].dstStage = MLN_PROGRAM_STAGE_ALL_COMMANDS_BIT;
+            pns[j].depCount = 1;
+            pns[j].depPasses = &deps[j];
+        }
+        dgs[j].dataGraph = g_passes[j].dg;
+        dgs[j].passId = pid;
+    }
+    g_ds.pass_id = base + n;
+    MlnSchedulingGraphDescriptor sgd{};
+    sgd.passNodeCount = n;
+    sgd.passNodes = pns;
+    MlnSchedulingGraph sg = g_api.CreateSchedulingGraph(d->dev, &sgd);
+    uint64_t tsg = ds_now_ns();
+    g_ds_t_sg_ns += tsg - t0;
+    int ok = 0;
+    uint64_t tqs = tsg;
+    uint64_t seq = 0;
+    if (sg) {
+        const uint64_t fseq = ++g_pip.seq;
+        const uint64_t frame_val = fseq;
+        MlnTimelineSubmitDescriptor ts{};
+        ts.timeline = g_pip.tl;
+        ts.value = frame_val;
+        ts.passCount = 0;
+        // b746: serialize this frame's SG behind the previous frame's SG on the GPU (wait its timeline value).
+        // Consecutive submissions are not ordered by the driver, but frames render into the SAME intermediate RTs
+        // (the 320x180/120x75/... scopes) and sample the previous frame's outputs, so overlapping frame SGs raced:
+        // a frame occasionally sampled half/never-written targets -> whole presented texture read back 0 (the
+        // full-screen black flash).  The wait is a GPU-side dependency; the CPU still does not block.
+        MlnTimelineSubmitDescriptor tw{};
+        tw.timeline = g_pip.tl;
+        tw.value = g_pip.last_sig;
+        MlnSchedulingGraphSubmitDescriptor sgs{};
+        sgs.schedulingGraph = sg; sgs.dataGraphCount = n; sgs.dataGraphs = dgs;
+        MlnSubmitDescriptor sd{};
+        sd.schedulingGraphCount = 1; sd.schedulingGraphs = &sgs;
+        sd.waitTimelineCount = g_pip.last_sig ? 1 : 0;
+        sd.waitTimelines = &tw;
+        sd.signalTimelineCount = 1;
+        sd.signalTimelines = &ts;
+        MlnStatus stq = g_api.QueueSubmit(d->queue, &sd);
+        tqs = ds_now_ns();
+        if (stq == MLN_STATUS_SUCCESS) {
+            seq = frame_val;
+            g_pip.last_sig = frame_val;  // b746: next SG waits on this value (frame-to-frame GPU serialization)
+            DPipFrame *f = &g_pip.fr[s];
+            f->used = 1; f->ok = 1; f->seq = frame_val; f->sg = sg; f->npasses = n;
+            memcpy(f->passes, g_passes, n * sizeof(DPass));
+            g_pip.nkeeps[s] = g_ds.nkeeps;
+            g_pip.keeps[s] = g_ds.keeps;
+            g_pip.capkeeps[s] = g_ds.capkeeps;
+            g_pip.keep_slot = s;  // g_ds.keeps still points into slot s's array; the next epoch binds the other slot
+            g_npasses = 0;
+            g_pip.cur_slot = -1;
+            g_pip.next_slot = s ^ 1;
+            g_pip.submitted = 1;
+            if (rbs >= 0) {
+                DPipQEnt e{};
+                e.seq = frame_val;
+                e.w = rbw; e.h = rbh; e.rbslot = (uint32_t)rbs; e.kind = rbkind; e.key = copy_tex;  // b741: = texture the frame rendered
+                e.img = copy_img;
+                ds_pip_q_push(&e);
+            }
+            if (ds_pip_trace_on(frame_val))
+                dlog("trs f=%u seq=%llu n=%u copy=%p pimg=%p slot=%d rbs=%d qn=%d", g_ds.cur_frame,
+                     (unsigned long long)frame_val, n, copy_tex, copy_img, s, rbs, g_pip.qn);
+            ok = 1;
+            g_ds.stat_scopes_sub++;
+            g_ds_frames_sub++;
+        } else {
+            if (g_ds.stat_sub_fail < 8)
+                dlog("shadow: pipe submit fail passes=%u st=%d", n, (int)stq);
+            g_ds.stat_sub_fail++;
+        }
+    } else {
+        g_ds.stat_sub_fail++;
+        if (g_ds.stat_sub_fail < 8) dlog("shadow: pipe sg create failed passes=%u", n);
+    }
+    uint64_t tds = ds_now_ns();
+    if (ok) {
+        g_ds_t_qs_ns += tqs - tsg;
+        g_ds_t_submit_ns += tds - t0;
+        static int plog;
+        if (plog < 4 || (g_pip.seq & 255) == 0) {
+            uint64_t v = 0;
+            if (g_api.GetTimelineValue) g_api.GetTimelineValue(d->dev, g_pip.tl, &v);
+            dlog("shadow: pipe submit#%d slot=%d passes=%u copy=%d seq=%llu tlval=%llu qs=%.2fms total=%.2fms rb=%d %ux%u qn=%d",
+                 ++plog, s, n, rbs >= 0 ? (int)n - 1 : -1, (unsigned long long)seq, (unsigned long long)v,
+                 (double)(tqs - tsg) / 1e6, (double)(tds - t0) / 1e6, rbs, rbw, rbh, g_pip.qn);
+        }
+        return;
+    }
+    // failure: synchronous cleanup like the old path (nothing was queued for this slot)
+    if (sg) {
+        if (g_api.QueueWaitIdle && d->queue) g_api.QueueWaitIdle(d->queue);
+        g_api.DestroySchedulingGraph(d->dev, sg);
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        DPass *p = &g_passes[i];
+        if (p->owns_ogs && p->ogs) {
+            for (uint32_t k = 0; k < p->nogs; k++)
+                if (p->ogs[k] && !ds_plan_og_cached(p->ogs[k])) g_api.DestroyObjectGroup(d->dev, p->ogs[k]);
+        }
+        if (p->ogs) free(p->ogs);
+        if (p->dg) g_api.DestroyDataGraph(d->dev, p->dg);
+        memset(p, 0, sizeof *p);
+    }
+    g_npasses = 0;
+    g_ds_t_qs_ns += tqs - tsg;
+    g_ds_t_wt_ns += tds - tqs;
+    g_ds_t_submit_ns += tds - t0;
+}
+
 // b509: submit every pass collected for the current frame as ONE SchedulingGraph (pass nodes chained by explicit
 // dependencies), then wait once and release the per-frame objects.  Called from mlnDirectShadowFrameEnd and from
 // mlnDirectShadowEndFrame when batching is disabled the scope is submitted per scope instead.
 static void ds_frame_submit(void) {
+    if (ds_pipe_on() && !g_ds_capture_now) { ds_frame_submit_pipe(); return; }
+    ds_tex_flush();  // b715: nothing staged by this frame may stay un-uploaded
     if (!g_npasses) return;
     D *d = &g_ds.ctx;
     ds_arena_flush();
@@ -4573,6 +5694,7 @@ static void ds_begin_render(const DShadowRt *rt) {
     g_scope_ndraws = 0;
     memset(&s->color_clear, 0, sizeof s->color_clear);
     s->depth_clear = 0; s->has_draw = 0; s->nogs = 0; s->depth = nullptr; s->ncolor = 0;
+    s->cube_flag = 0;
     s->w = 0; s->h = 0; s->depth_lv = 0; s->depth_ly = 0;
     if (!rt) { s->w = s->h = 0; g_ds.sc_open = 1; return; }
     s->ncolor = rt->color_count < DD_MAX_COLOR ? rt->color_count : DD_MAX_COLOR;
@@ -4584,6 +5706,7 @@ static void ds_begin_render(const DShadowRt *rt) {
         DImg *im = ct->valid && ct->ptr ? ds_get_rt_img(ct->ptr, ct->format, ct->width, ct->height,
                                                          MLN_FORMAT_R8G8B8A8_UNORM, 0, ct->levels, ct->layers, ct->target, ct->depth) : nullptr;
         if (im) {
+            im->wr_frame = g_ds.cur_frame;  // b741: this frame renders into this RT (used by the present-readback copy)
             if (!im->data_addr) {
                 im->data_addr = ct->data_addr; im->data_size = ct->data_size;
                 static int nrtlog;
@@ -4610,6 +5733,15 @@ static void ds_begin_render(const DShadowRt *rt) {
             s->color_ly[i] = ly;
             if (g_ds_capture_now && im->cube_ok)  // b607: cubemap RT face renders
                 dlog("shadow: capcube sco=%llu ptr=%p lv=%u ly=%u mask=%x lay=%d..%d lvrange=%d..%d tgt=%u", (unsigned long long)g_ds.stat_scopes, ct->ptr, lv, ly, ct->view_mask, ct->view_layer_min, ct->view_layer_max, ct->view_level_min, ct->view_level_max, ct->target);
+            {   // b709: whole-run cubemap target log — which (D, lv, ly) the guest renders over time (cubemap mips)
+                static int cubelog, cuberun = -1;
+                if (cuberun < 0) { const char *e = getenv("LARECOMP_MLN_DIRECT_CUBELOG"); cuberun = (e && *e && atoi(e)) ? 1 : 0; }
+                if (cuberun && im->cube_ok && im->w == 64 && im->h == 64 && cubelog < 4000) {
+                    cubelog++;
+                    dlog("shadow: cubetgt sco=%llu D%d lv=%u ly=%u %ux%u", (unsigned long long)g_ds.stat_scopes, (int)(im - g_ds.imgs), lv, ly, im->w, im->h);
+                }
+                if (im->cube_ok && im->w == 64 && im->h == 64) { s->cube_flag = 1; s->cube_d = (int16_t)(im - g_ds.imgs); s->cube_lv = (uint16_t)lv; s->cube_ly = (uint16_t)ly; }
+            }
             if (g_ds_capture_now && im->fmt == MLN_FORMAT_R16_UNORM && im->w == 1024 && im->h == 1024)  // b576 probe
                 dlog("shadow: rt16 ptr=%p D%d %ux%u lv=%u ly=%u levels=%u layers=%u mask=%x lay=%d..%d vlv=%d..%d tgt=%u tlay=%u",
                      ct->ptr, (int)(im - g_ds.imgs), im->w, im->h, lv, ly, im->levels, im->layers, ct->view_mask,
@@ -4643,13 +5775,27 @@ static void ds_begin_render(const DShadowRt *rt) {
         else if (ct->valid && ct->ptr) s->cf[i] = ct->format ? ds_vkfmt(ct->format) : MLN_FORMAT_R8G8B8A8_UNORM;
         else s->cf[i] = MLN_FORMAT_UNDEFINED;  // b580: sparse MRT hole
     }
+    {   // b695 probe: LARECOMP_MLN_DIRECT_SWAPDUP=1 swaps the layer of two attachments that are the same guest texture
+        // (array RT bound once per layer, e.g. D194 ly0+ly1).  If the contents follow the swap, the driver only keeps
+        // one of the two same-image attachment views (MUST be split); if nothing changes, the shader output itself is 0.
+        static int swd = -1;
+        if (swd < 0) { const char *e = getenv("LARECOMP_MLN_DIRECT_SWAPDUP"); swd = (e && *e && atoi(e)) ? 1 : 0; }
+        if (swd) {
+            for (uint32_t i = 0; i < s->ncolor; i++)
+                for (uint32_t j = i + 1; j < s->ncolor; j++)
+                    if (s->color[i] && s->color[i] == s->color[j] && s->color_ly[i] != s->color_ly[j]) {
+                        uint32_t tl = s->color_ly[i]; s->color_ly[i] = s->color_ly[j]; s->color_ly[j] = tl;
+                        dlog("shadow: swapdup i=%u j=%u ly -> %u,%u ptr=%p", i, j, s->color_ly[i], s->color_ly[j], s->color[i]);
+                    }
+        }
+    }
     if (g_ds_capture_now) {  // b528: per-scope attachment detail for the captured frame (P0-2)
         char cbuf[360]; int cn = 0; cbuf[0] = 0;
         for (uint32_t i = 0; i < s->ncolor && cn < 300; i++) {
             DImg *im = s->color[i] ? ds_find_img(s->color[i]) : nullptr;
-            cn += snprintf(cbuf + cn, sizeof cbuf - (size_t)cn, " [%u]%p->D%d_%ux%u_f%d_lv%u", i, s->color[i],
+            cn += snprintf(cbuf + cn, sizeof cbuf - (size_t)cn, " [%u]%p->D%d_%ux%u_f%d_lv%u_ly%u", i, s->color[i],
                            im ? (int)(im - g_ds.imgs) : -1, im ? im->w : 0, im ? im->h : 0, im ? (int)im->fmt : -1,
-                           s->color_lv[i]);
+                           s->color_lv[i], s->color_ly[i]);
         }
         dlog("shadow: capscope sco=%llu w=%u h=%u ncol=%u clr0=%d c0=(%.2f,%.2f,%.2f,%.2f) dclr=%d%s", (unsigned long long)g_ds.stat_scopes,
              s->w, s->h, s->ncolor, (int)s->color_clear[0], s->clear_color[0][0], s->clear_color[0][1], s->clear_color[0][2],
@@ -4727,8 +5873,10 @@ static int g_apibench_done;
 static void ds_apibench(const MlnGraphicsObjectGroupDescriptor *ogd, const MlnGraphicsObjectGroupModifier *mod,
                         DPipe *pipe, const DShadowState *st, uint32_t maxset) {
     if (g_apibench_done) return;
-    const char *e = getenv("LARECOMP_MLN_DIRECT_APIBENCH");
-    if (!e || !*e || !atoi(e)) return;
+    // b714: cache the env probe (this ran getenv() on every draw of the per-draw OG path)
+    static int ab_on = -1;
+    if (ab_on < 0) { const char *e = getenv("LARECOMP_MLN_DIRECT_APIBENCH"); ab_on = (e && *e && atoi(e)) ? 1 : 0; }
+    if (!ab_on) return;
     if (g_ds.stat_draws_ok != 59) return;
     g_apibench_done = 1;
     D *dev = &g_ds.ctx;
@@ -5076,9 +6224,11 @@ static void ds_draw(const DShadowDraw *d, const DShadowState *st, const DShadowK
             uint32_t fk = ds_code_key(sp->fs_code);
             char tok[16]; snprintf(tok, sizeof tok, "%08x", fk);
             if (strstr(lfs, tok))
-                dlog("shadow: lfs fs=%08x vs=%08x sco=%u w=%u h=%u ncol=%u dsucc=%u df=%d dt=%u dfunc=%u zw=%u", fk,
+                dlog("shadow: lfs fs=%08x vs=%08x sco=%u w=%u h=%u ncol=%u dsucc=%u df=%d dt=%u dfunc=%u zw=%u cc=%u wm=%x,%x,%x,%x,%x,%x bl=%x", fk,
                      (uint32_t)(ds_code_key64(sp->vs_code) >> 32), g_ds.stat_scopes, s->w, s->h, s->ncolor, g_scope_ndraws,
-                     (int)s->df, (unsigned)k->depth_test, (unsigned)k->depth_func, (unsigned)k->depth_write);
+                     (int)s->df, (unsigned)k->depth_test, (unsigned)k->depth_func, (unsigned)k->depth_write,
+                     (unsigned)k->color_count, (unsigned)k->write_mask[0], (unsigned)k->write_mask[1], (unsigned)k->write_mask[2],
+                     (unsigned)k->write_mask[3], (unsigned)k->write_mask[4], (unsigned)k->write_mask[5], (unsigned)k->blend_enable_mask);
         }
     }
     static int trace_big = -1, trace_all = -1;
@@ -5106,7 +6256,7 @@ static void ds_draw(const DShadowDraw *d, const DShadowState *st, const DShadowK
     {   // b618: one-shot debug dump (no capture frame needed) for fs keys in LARECOMP_MLN_DIRECT_VBDBG=<hex8,...>:
         // inline constants (vs/fs cb1), rscale table, index buffer, raw VB0 vertices (a0/a1).
         static int vbdbg_init = -1; static char vbdbg_s[128];
-        if (vbdbg_init < 0) { const char *e = getenv("LARECOMP_MLN_DIRECT_VBDBG"); vbdbg_s[0] = 0; if (e && *e) snprintf(vbdbg_s, sizeof vbdbg_s, "%s", e); vbdbg_init = 0; }
+        if (vbdbg_init < 0) { const char *e = getenv("LARECOMP_MLN_DIRECT_VBDBG"); vbdbg_s[0] = 0; if (e && *e) snprintf(vbdbg_s, sizeof vbdbg_s, "%s", e); vbdbg_init = 1; }  // b714: was vbdbg_init = 0 -> getenv() ran on every draw
         if (vbdbg_s[0]) {
             uint32_t fk = ds_code_key(sp->fs_code);
             char tok[16]; snprintf(tok, sizeof tok, "%08x", fk);
@@ -5258,8 +6408,8 @@ static void ds_draw(const DShadowDraw *d, const DShadowState *st, const DShadowK
         int ubmatch = 0;
         for (int ui = 0; ui < ubn && !ubmatch; ui++) {
             const char *t = ubtok[ui];
-            if (t[0] == 'f' && t[1]) ubmatch = ((uint32_t)ds_code_key64(sp->fs_code) == (uint32_t)strtoul(t + 1, nullptr, 16));
-            else if (t[0] == 'v' && t[1]) ubmatch = ((uint32_t)ds_code_key64(sp->vs_code) == (uint32_t)strtoul(t + 1, nullptr, 16));
+            if (t[0] == 'f' && t[1]) ubmatch = (ds_code_key8(sp->fs_code) == (uint32_t)strtoul(t + 1, nullptr, 16));
+            else if (t[0] == 'v' && t[1]) ubmatch = (ds_code_key8(sp->vs_code) == (uint32_t)strtoul(t + 1, nullptr, 16));
             else ubmatch = ((uint32_t)atoi(t) == g_ds.stat_draws);
         }
         if (ubmatch && g_ds_capture_now) {  // b650: only during the capture frame (whole-run dump flooded the log)
@@ -5955,12 +7105,26 @@ static void ds_dump_color_u16_img(DImg *im) {
     g_api.FreeMemory(d->dev, rbm);
 }
 
+// b718: bytes per pixel of a colour format for CPU readback buffers.  Until now the peek-dump readback allocated
+// w*h*4 regardless of format, so an 8-Bpp candidate (RGBA16F etc.) made the PPM loop read past the mapping -> SIGSEGV
+// right after the peek trigger.  Keep this in sync with the `ps` switch in ds_readback_top().
+static uint32_t ds_fmt_bpp(MlnFormat fmt) {
+    if (fmt == MLN_FORMAT_R16G16B16A16_SFLOAT || fmt == MLN_FORMAT_R16G16B16A16_UNORM) return 8;
+    if (fmt == MLN_FORMAT_R16_SFLOAT || fmt == MLN_FORMAT_R16_UNORM || fmt == MLN_FORMAT_R8G8_UNORM) return 2;
+    if (fmt == MLN_FORMAT_R32G32B32A32_SFLOAT) return 16;
+    if (fmt == MLN_FORMAT_R8_UNORM) return 1;
+    return 4;
+}
+
 // b592: raw-dump every mip level (baseMipLevel=lv copy) of a multi-mip RT for PEEK_MIP diagnosis
 static void ds_dump_mip_levels(DImg *im) {
     D *d = &g_ds.ctx;
+    // b707: also dump every layer for small multi-layer (cubemap) chains so cube mips can be inspected
+    uint32_t nly = (im->layers > 1) ? (im->layers > 6 ? 6 : im->layers) : 1;
+    for (uint32_t ly = 0; ly < nly; ly++)
     for (uint32_t lv = 0; lv < im->levels && lv < DS_IMG_MAX_LEVELS; lv++) {
         uint32_t wl = ds_level_extent(im->w, lv), hl = ds_level_extent(im->h, lv);
-        uint64_t bytes = (uint64_t)wl * hl * 4;
+        uint64_t bytes = (uint64_t)wl * hl * ds_fmt_bpp(im->fmt);  // b718: was *4
         MlnBufferDescriptor bd{};
         bd.size = bytes; bd.usage = MLN_BUFFER_USAGE_TRANSFER_DST_BIT;
         MlnResource rb = g_api.CreateBufferResource(d->dev, &bd);
@@ -5987,6 +7151,7 @@ static void ds_dump_mip_levels(DImg *im) {
         imb.subresourceRange.aspectMask = MLN_IMAGE_ASPECT_COLOR_BIT;
         imb.subresourceRange.baseMipLevel = lv;
         imb.subresourceRange.levelCount = 1;
+        imb.subresourceRange.baseArrayLayer = ly;
         imb.subresourceRange.layerCount = 1;
         MlnBarrierObjectGroupDescriptor bogd{};
         bogd.imageMemoryBarrierCount = 1; bogd.imageMemoryBarriers = &imb;
@@ -5996,6 +7161,7 @@ static void ds_dump_mip_levels(DImg *im) {
         reg.bufferImageHeight = hl;
         reg.imageSubresource.aspectMask = MLN_IMAGE_ASPECT_COLOR_BIT;
         reg.imageSubresource.mipLevel = lv;
+        reg.imageSubresource.baseArrayLayer = ly;
         reg.imageSubresource.layerCount = 1;
         reg.imageSize.width = wl; reg.imageSize.height = hl; reg.imageSize.depth = 1;
         MlnCopyImageToBufferDescriptor cib{};
@@ -6031,7 +7197,7 @@ static void ds_dump_mip_levels(DImg *im) {
         const char *dir = getenv("LARECOMP_MLN_DIRECT_DUMP_DIR");
         if (!dir || !*dir) dir = "/data/storage/el2/base/haps/entry/files";
         char path[512];
-        snprintf(path, sizeof path, "%s/mln_direct_%s_D%d_lv%u_%ux%u_f%u.bin", dir, g_ds_dump_tag, (int)(im - g_ds.imgs), lv, wl, hl, (unsigned)im->fmt);
+        snprintf(path, sizeof path, "%s/mln_direct_%s_D%d_lv%u_ly%u_%ux%u_f%u.bin", dir, g_ds_dump_tag, (int)(im - g_ds.imgs), lv, ly, wl, hl, (unsigned)im->fmt);
         FILE *fo = fopen(path, "wb");
         if (fo) { fwrite(rbmap, 1, (size_t)bytes, fo); fclose(fo); }
         double sm = 0; float mx = 0; uint32_t nz = 0;
@@ -6045,7 +7211,7 @@ static void ds_dump_mip_levels(DImg *im) {
                 if (m == m && m < 1e6f) sm += m;
             }
         }
-        dlog("shadow: mipdump D%d lv=%u %ux%u nz=%u/%u max=%g mean=%g path=%s", (int)(im - g_ds.imgs), lv, wl, hl, nz, wl * hl, mx,
+        dlog("shadow: mipdump D%d lv=%u ly=%u %ux%u nz=%u/%u max=%g mean=%g path=%s", (int)(im - g_ds.imgs), lv, ly, wl, hl, nz, wl * hl, mx,
              sm / (double)(wl * hl ? wl * hl : 1), path);
         if (g_api.UnmapMemory) { MlnMemoryUnmapDescriptor um{}; um.memory = rbm; g_api.UnmapMemory(d->dev, &um); }
         g_api.DestroyResource(d->dev, rb);
@@ -6088,7 +7254,9 @@ static void ds_readback_top(void) {
                 for (uint32_t i = 0; i < g_ds.nimgs; i++) {
                     DImg *im = &g_ds.imgs[i];
                     if (!im->is_rt || im->is_depth || !im->img || im->levels < 2) continue;
-                    if (im->w < 256 || im->w > 512 || im->h < 128 || im->h > 512) continue;
+                    if (!(im->w == 64 && im->h == 64 && im->layers >= 6)) {  // b707: include 64x64 cubemap chains
+                        if (im->w < 256 || im->w > 512 || im->h < 128 || im->h > 512) continue;
+                    }
                     ds_dump_mip_levels(im);
                 }
             }
@@ -6159,9 +7327,19 @@ static void ds_readback_top(void) {
         if (picks[p] < 0) continue;
         DImg *im = &g_ds.imgs[picks[p]];
         if (!from_cap && im->dumped) continue;
-        uint64_t bytes = (uint64_t)im->w * im->h * 4;
+        uint32_t ps = ds_fmt_bpp(im->fmt);  // b718: was hard-coded 4 -> OOB read on 8/16-Bpp formats
+        uint64_t bytes = (uint64_t)im->w * im->h * ps;
         if (bytes > (64u << 20)) continue;
         MlnResourceView v = im->view;
+        // b693: with LARECOMP_MLN_DIRECT_DUMP_LAYERS=1 also dump array layers 1.. of multi-layer RTs
+        // (D194 = 2-layer lighting target: layer0 was seen all-zero on geometry, layer1 never inspected).
+        static int dump_layers = -1;
+        if (dump_layers < 0) { const char *e = getenv("LARECOMP_MLN_DIRECT_DUMP_LAYERS"); dump_layers = (e && *e && atoi(e)) ? 1 : 0; }
+        int nly = 1;
+        if (dump_layers && im->layers > 1) { nly = (int)im->layers; if (nly > 4) nly = 4; }
+        for (int dly = 0; dly < nly; dly++) {
+        uint32_t base_ly = (uint32_t)dly;
+        char lysfx[16]; lysfx[0] = 0; if (nly > 1) snprintf(lysfx, sizeof lysfx, "_ly%d", dly);
         MlnResource rb = nullptr; MlnDeviceMemory rbm = nullptr; void *rbmap = nullptr;
         MlnBufferDescriptor bd{};
         bd.size = bytes;
@@ -6196,6 +7374,7 @@ static void ds_readback_top(void) {
         reg.bufferRowLength = im->w;
         reg.bufferImageHeight = im->h;
         reg.imageSubresource.aspectMask = MLN_IMAGE_ASPECT_COLOR_BIT;
+        reg.imageSubresource.baseArrayLayer = base_ly;
         reg.imageSubresource.layerCount = 1;
         reg.imageSize.width = im->w; reg.imageSize.height = im->h; reg.imageSize.depth = 1;
         MlnCopyImageToBufferDescriptor cib{};
@@ -6235,9 +7414,9 @@ static void ds_readback_top(void) {
         if (!dir || !*dir) dir = "/data/storage/el2/base/haps/entry/files";
         char path[512];
         if (g_ds_dump_tag[0])
-            snprintf(path, sizeof path, "%s/mln_direct_%s_rt%d_%dx%d_fmt%d.ppm", dir, g_ds_dump_tag, p, im->w, im->h, (int)im->fmt);
+            snprintf(path, sizeof path, "%s/mln_direct_%s_rt%d%s_%dx%d_fmt%d.ppm", dir, g_ds_dump_tag, p, lysfx, im->w, im->h, (int)im->fmt);
         else
-            snprintf(path, sizeof path, "%s/mln_direct_rt%d_%dx%d_fmt%d.ppm", dir, p, im->w, im->h, (int)im->fmt);
+            snprintf(path, sizeof path, "%s/mln_direct_rt%d%s_%dx%d_fmt%d.ppm", dir, p, lysfx, im->w, im->h, (int)im->fmt);
         FILE *f = fopen(path, "wb");
         if (f) {
             fprintf(f, "P6\n%u %u\n255\n", im->w, im->h);
@@ -6256,11 +7435,8 @@ static void ds_readback_top(void) {
             uint32_t anz = 0, raw0 = 0, rawc = 0;
             uint64_t asum = 0;
             uint32_t npix = im->w * im->h;
-            uint32_t ps = 4;  // b550: tightly packed per-pixel byte size
-            if (im->fmt == MLN_FORMAT_R16G16B16A16_SFLOAT || im->fmt == MLN_FORMAT_R16G16B16A16_UNORM) ps = 8;
-            else if (im->fmt == MLN_FORMAT_R16_SFLOAT || im->fmt == MLN_FORMAT_R16_UNORM || im->fmt == MLN_FORMAT_R8G8_UNORM) ps = 2;
-            else if (im->fmt == MLN_FORMAT_R32G32B32A32_SFLOAT) ps = 16;
-            else if (im->fmt == MLN_FORMAT_R8_UNORM) ps = 1;
+            // b718: ps (= ds_fmt_bpp(im->fmt)) is computed with `bytes` above; the readback buffer matches it exactly.
+            (void)0;
             for (uint32_t i = 0; i < npix; i++) {
                 const unsigned char *q = px + (size_t)i * ps;
                 unsigned char r = 0, g = 0, b = 0;
@@ -6336,6 +7512,7 @@ static void ds_readback_top(void) {
             dlog("shadow: dump %s bytes=%llu nonblack=%u hash=%08x alpha_nz=%u/%u asum=%llu raw0=%08x rawc=%08x", path,
                  (unsigned long long)bytes, nonblack, hash, anz, npix, (unsigned long long)asum, raw0, rawc);
         }
+        }  // dly
     }
 }
 
@@ -6480,6 +7657,8 @@ static void ds_peekscope_maybe(void) {
 static unsigned char *g_dp_out;
 static uint64_t g_dp_out_cap;
 static uint32_t g_dp_ok, g_dp_fail;
+static uint64_t g_dp_t_og, g_dp_t_oop, g_dp_t_conv, g_dp_t_n;  // b725: readback breakdown (create / submit+wait+destroy); conv now measured in g_cv_*
+static uint64_t g_cv_ns, g_cv_n;  // b726: ds_convert_rgba time (ms per call in dpbrk conv)
 
 // b599: linear -> sRGB encode for the direct present.  NVN renders the display image through an sRGB twin view
 // (the HW encodes linear shader output when storing); our direct renderer only has the UNORM image, so the window
@@ -6499,7 +7678,7 @@ static unsigned char ds_srgb8(unsigned v, unsigned maxv) {
     return (unsigned char)(q < 0 ? 0 : q > 255 ? 255 : q);
 }
 
-static int ds_present_texture(void *tex, const unsigned char **out_px, uint32_t *out_w, uint32_t *out_h) {
+static int ds_present_readback(void *tex, const unsigned char **out_raw, uint32_t *out_w, uint32_t *out_h, int *out_kind) {
     if (!g_ds.ctx_ok || !tex) return 0;
     D *d = &g_ds.ctx;
     DImg *im = ds_find_img(tex);
@@ -6531,7 +7710,7 @@ static int ds_present_texture(void *tex, const unsigned char **out_px, uint32_t 
         bd.usage = MLN_BUFFER_USAGE_TRANSFER_DST_BIT;
         rb = g_api.CreateBufferResource(d->dev, &bd);
         if (!rb) { g_dp_fail++; return 0; }
-        rbm = alloc_resource_mem(d, rb, true, nullptr);
+        rbm = alloc_resource_mem_cached(d, rb, nullptr);
         if (!rbm) { g_api.DestroyResource(d->dev, rb); rb = nullptr; g_dp_fail++; return 0; }
         MlnMemoryMapDescriptor mm{};
         mm.memory = rbm; mm.offset = 0; mm.size = bytes;
@@ -6541,6 +7720,7 @@ static int ds_present_texture(void *tex, const unsigned char **out_px, uint32_t 
         }
         rbytes = bytes;
     }
+    uint64_t dpT0 = ds_now_ns();  // b725: readback breakdown (og create / submit_objects(incl qs+wt) / destroy)
     MlnImageMemoryBarrier imb{};
     imb.srcStageMask = MLN_PROGRAM_STAGE_ALL_COMMANDS_BIT;
     imb.srcAccessMask = MLN_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
@@ -6575,46 +7755,91 @@ static int ds_present_texture(void *tex, const unsigned char **out_px, uint32_t 
     td.commandCount = 1; td.commands = &tc;
     MlnObjectGroup tog = g_api.CreateTransferObjectGroup(d->dev, &td);
     MlnObjectGroup b2 = g_api.CreateBarrierObjectGroup(d->dev, &b2d);
+    uint64_t dpT1 = ds_now_ns();
     int ok = 0;
     if (b1 && tog && b2) {
         MlnObjectGroup ogs[3] = {b1, tog, b2};
         g_ds.pass_id++;
         ok = submit_objects(d, ogs, 3, true, g_ds.pass_id);
     }
+    uint64_t dpT2 = ds_now_ns();
     if (tog) g_api.DestroyObjectGroup(d->dev, tog);
     if (b1) g_api.DestroyObjectGroup(d->dev, b1);
     if (b2) g_api.DestroyObjectGroup(d->dev, b2);
+    uint64_t dpT3 = ds_now_ns();
     if (!ok) {
         if (g_dp_fail < 4) dlog("present: readback submit failed %ux%u fmt=%d", w, h, (int)im->fmt);
         g_dp_fail++;
         return 0;
     }
-    if (g_dp_out_cap < bytes) {
-        free(g_dp_out);
-        g_dp_out = (unsigned char *)malloc((size_t)bytes);
-        g_dp_out_cap = g_dp_out ? bytes : 0;
-        if (!g_dp_out) { g_dp_fail++; return 0; }
-    }
-    const unsigned char *sp = (const unsigned char *)rbmap;
-    unsigned char *op = g_dp_out;
-    const uint32_t np = w * h;
     // b655: an image written through an sRGB twin view already holds gamma-encoded bytes (the HW did the encode on
     // store): encode on the CPU only when the pixels are still linear (plain UNORM target).
     const int pg_raw = ds_present_gamma_on();
     const int pg = (pg_raw && !im->srgb_rt) ? 1 : 0;
-    switch ((int)im->fmt) {
+    if (g_api.InvalidateMappedMemoryRanges) {  // b726: cached (non-coherent) readback memory: pull the GPU's writes into the CPU cache
+        MlnMappedMemoryRangeDescriptor ir{};
+        ir.memory = rbm; ir.offset = 0; ir.size = bytes;
+        g_api.InvalidateMappedMemoryRanges(d->dev, 1, &ir);
+    }
+    *out_raw = (const unsigned char *)rbmap; *out_w = w; *out_h = h; *out_kind = (int)im->fmt * 2 + pg;
+    g_dp_ok++;
+    g_dp_t_og += dpT1 - dpT0; g_dp_t_oop += dpT3 - dpT2; g_dp_t_n++;
+    if (g_dp_ok == 1 || (g_dp_ok & 63) == 0)
+        dlog("present: direct %ux%u fmt=%d pg=%d srgb_rt=%d ok=%u fail=%u", w, h, (int)im->fmt, pg, (int)im->srgb_rt, g_dp_ok, g_dp_fail);
+    return 1;
+}
+
+// b726: RGBA8 conversion.  kind = fmt*2 + pg.  The A2B10G10R10 / pg=0 case (1080p title/save list) is vectorised with
+// NEON: 4 pixels per iteration, out = (r*255 + ((r*255)>>10) + 1) >> 10 == r*255/1023 for r in [0,1023] (checked over
+// the whole input domain), bit-identical to the scalar integer path.
+static void ds_convert_rgba(int kind, const unsigned char *sp, unsigned char *op, uint32_t np) {
+    const int pg = kind & 1;
+    const int fmt = kind >> 1;
+    switch (fmt) {
         case MLN_FORMAT_A2B10G10R10_UNORM_PACK32:
-            for (uint32_t i = 0; i < np; i++) {
-                uint32_t v32;
-                memcpy(&v32, sp + i * 4, 4);
-                unsigned r = (v32 >> 0) & 0x3ff, g = (v32 >> 10) & 0x3ff, b = (v32 >> 20) & 0x3ff;
-                if (pg) { op[i * 4 + 0] = ds_srgb8(r, 1023); op[i * 4 + 1] = ds_srgb8(g, 1023); op[i * 4 + 2] = ds_srgb8(b, 1023); }
-                else {
+            if (!pg) {
+#if defined(__aarch64__) || defined(__ARM_NEON)
+                uint32_t i = 0;
+                const uint32x4_t m10 = vdupq_n_u32(1023u), c255 = vdupq_n_u32(255u), one = vdupq_n_u32(1u), ca = vdupq_n_u32(0xff000000u);
+                for (; i + 4 <= np; i += 4) {
+                    uint32x4_t v = vreinterpretq_u32_u8(vld1q_u8(sp + (size_t)i * 4));
+                    uint32x4_t r = vmulq_u32(vandq_u32(v, m10), c255);
+                    uint32x4_t g = vmulq_u32(vandq_u32(vshrq_n_u32(v, 10), m10), c255);
+                    uint32x4_t b = vmulq_u32(vandq_u32(vshrq_n_u32(v, 20), m10), c255);
+                    r = vshrq_n_u32(vaddq_u32(vaddq_u32(r, vshrq_n_u32(r, 10)), one), 10);
+                    g = vshrq_n_u32(vaddq_u32(vaddq_u32(g, vshrq_n_u32(g, 10)), one), 10);
+                    b = vshrq_n_u32(vaddq_u32(vaddq_u32(b, vshrq_n_u32(b, 10)), one), 10);
+                    uint32x4_t px = vorrq_u32(vorrq_u32(r, vshlq_n_u32(g, 8)), vorrq_u32(vshlq_n_u32(b, 16), ca));
+                    vst1q_u8(op + (size_t)i * 4, vreinterpretq_u8_u32(px));
+                }
+                for (; i < np; i++) {
+                    uint32_t v32;
+                    memcpy(&v32, sp + (size_t)i * 4, 4);
+                    unsigned r = (v32 >> 0) & 0x3ff, g = (v32 >> 10) & 0x3ff, b = (v32 >> 20) & 0x3ff;
                     op[i * 4 + 0] = (unsigned char)(r * 255 / 1023);
                     op[i * 4 + 1] = (unsigned char)(g * 255 / 1023);
                     op[i * 4 + 2] = (unsigned char)(b * 255 / 1023);
+                    op[i * 4 + 3] = 255;
                 }
-                op[i * 4 + 3] = 255;
+#else
+                for (uint32_t i = 0; i < np; i++) {
+                    uint32_t v32;
+                    memcpy(&v32, sp + i * 4, 4);
+                    unsigned r = (v32 >> 0) & 0x3ff, g = (v32 >> 10) & 0x3ff, b = (v32 >> 20) & 0x3ff;
+                    op[i * 4 + 0] = (unsigned char)(r * 255 / 1023);
+                    op[i * 4 + 1] = (unsigned char)(g * 255 / 1023);
+                    op[i * 4 + 2] = (unsigned char)(b * 255 / 1023);
+                    op[i * 4 + 3] = 255;
+                }
+#endif
+            } else {
+                for (uint32_t i = 0; i < np; i++) {
+                    uint32_t v32;
+                    memcpy(&v32, sp + i * 4, 4);
+                    unsigned r = (v32 >> 0) & 0x3ff, g = (v32 >> 10) & 0x3ff, b = (v32 >> 20) & 0x3ff;
+                    op[i * 4 + 0] = ds_srgb8(r, 1023); op[i * 4 + 1] = ds_srgb8(g, 1023); op[i * 4 + 2] = ds_srgb8(b, 1023);
+                    op[i * 4 + 3] = 255;
+                }
             }
             break;
         case MLN_FORMAT_B8G8R8A8_UNORM:
@@ -6631,10 +7856,39 @@ static int ds_present_texture(void *tex, const unsigned char **out_px, uint32_t 
             }
             break;
         case MLN_FORMAT_R8G8B8A8_UNORM:
-            for (uint32_t i = 0; i < np; i++) {
-                if (pg) { op[i * 4 + 0] = ds_srgb8(sp[i * 4 + 0], 255); op[i * 4 + 1] = ds_srgb8(sp[i * 4 + 1], 255); op[i * 4 + 2] = ds_srgb8(sp[i * 4 + 2], 255); }
-                else { op[i * 4 + 0] = sp[i * 4 + 0]; op[i * 4 + 1] = sp[i * 4 + 1]; op[i * 4 + 2] = sp[i * 4 + 2]; }
-                op[i * 4 + 3] = 255;
+            if (!pg) {
+                // b729: the 1080p title / save-list window RT is actually fmt 37 R8G8B8A8_UNORM (not A2B10G10R10):
+                // this path was a byte-at-a-time scalar loop (7.5 ms/frame).  Vectorised: 4 pixels per NEON iteration,
+                // RGB bytes untouched, alpha forced to 255 (same result as the scalar loop).
+#if defined(__aarch64__) || defined(__ARM_NEON)
+                uint32_t i = 0;
+                const uint32x4_t ca = vdupq_n_u32(0xff000000u);
+                for (; i + 16 <= np; i += 16) {
+                    uint32x4_t v0 = vreinterpretq_u32_u8(vld1q_u8(sp + (size_t)i * 4));
+                    uint32x4_t v1 = vreinterpretq_u32_u8(vld1q_u8(sp + (size_t)(i + 4) * 4));
+                    uint32x4_t v2 = vreinterpretq_u32_u8(vld1q_u8(sp + (size_t)(i + 8) * 4));
+                    uint32x4_t v3 = vreinterpretq_u32_u8(vld1q_u8(sp + (size_t)(i + 12) * 4));
+                    vst1q_u8(op + (size_t)i * 4, vreinterpretq_u8_u32(vorrq_u32(v0, ca)));
+                    vst1q_u8(op + (size_t)(i + 4) * 4, vreinterpretq_u8_u32(vorrq_u32(v1, ca)));
+                    vst1q_u8(op + (size_t)(i + 8) * 4, vreinterpretq_u8_u32(vorrq_u32(v2, ca)));
+                    vst1q_u8(op + (size_t)(i + 12) * 4, vreinterpretq_u8_u32(vorrq_u32(v3, ca)));
+                }
+                for (; i + 4 <= np; i += 4) {
+                    uint32x4_t v = vreinterpretq_u32_u8(vld1q_u8(sp + (size_t)i * 4));
+                    vst1q_u8(op + (size_t)i * 4, vreinterpretq_u8_u32(vorrq_u32(v, ca)));
+                }
+                for (; i < np; i++) { memcpy(op + (size_t)i * 4, sp + (size_t)i * 4, 4); op[i * 4 + 3] = 255; }
+#else
+                for (uint32_t i = 0; i < np; i++) {
+                    op[i * 4 + 0] = sp[i * 4 + 0]; op[i * 4 + 1] = sp[i * 4 + 1]; op[i * 4 + 2] = sp[i * 4 + 2];
+                    op[i * 4 + 3] = 255;
+                }
+#endif
+            } else {
+                for (uint32_t i = 0; i < np; i++) {
+                    op[i * 4 + 0] = ds_srgb8(sp[i * 4 + 0], 255); op[i * 4 + 1] = ds_srgb8(sp[i * 4 + 1], 255); op[i * 4 + 2] = ds_srgb8(sp[i * 4 + 2], 255);
+                    op[i * 4 + 3] = 255;
+                }
             }
             break;
         case MLN_FORMAT_R8G8B8A8_SRGB:
@@ -6644,13 +7898,28 @@ static int ds_present_texture(void *tex, const unsigned char **out_px, uint32_t 
             }
             break;
         default:
-            memcpy(op, sp, (size_t)bytes);
+            memcpy(op, sp, (size_t)np * 4);
             for (uint32_t i = 0; i < np; i++) op[i * 4 + 3] = 255;
             break;
     }
-    g_dp_ok++;
-    if (g_dp_ok == 1 || (g_dp_ok & 63) == 0)
-        dlog("present: direct %ux%u fmt=%d pg=%d srgb_rt=%d ok=%u fail=%u", w, h, (int)im->fmt, pg, (int)im->srgb_rt, g_dp_ok, g_dp_fail);
+}
+
+// legacy one-shot path (readback + convert into g_dp_out); the presenter uses readback + convert + VK staging instead
+static int ds_present_texture(void *tex, const unsigned char **out_px, uint32_t *out_w, uint32_t *out_h) {
+    const unsigned char *raw = nullptr;
+    uint32_t w = 0, h = 0;
+    int kind = 0;
+    if (!ds_present_readback(tex, &raw, &w, &h, &kind)) return 0;
+    const uint64_t bytes = (uint64_t)w * h * 4;
+    if (g_dp_out_cap < bytes) {
+        free(g_dp_out);
+        g_dp_out = (unsigned char *)malloc((size_t)bytes);
+        g_dp_out_cap = g_dp_out ? bytes : 0;
+        if (!g_dp_out) { g_dp_fail++; return 0; }
+    }
+    uint64_t c0 = ds_now_ns();
+    ds_convert_rgba(kind, raw, g_dp_out, w * h);
+    g_cv_ns += ds_now_ns() - c0; g_cv_n++;
     *out_px = g_dp_out;
     *out_w = w;
     *out_h = h;
@@ -6665,6 +7934,148 @@ extern "C" int mlnDirectPresentEnabled(void) {
 extern "C" int mlnDirectPresentTexture(void *mln_texture, const unsigned char **rgba, uint32_t *w, uint32_t *h) {
     if (!mlnDirectPresentEnabled() || !rgba || !w || !h) return 0;
     return ds_present_texture(mln_texture, rgba, w, h);
+}
+// b726: two-step present for the fused path: readback leaves the raw pixels in the mapped readback buffer, the caller
+// gets the target pointer from vk_mln_present_stage(w,h) and converts straight into it, then vk_mln_present_rgba_go.
+extern "C" int mlnDirectPresentReadback(void *mln_texture, const unsigned char **raw, uint32_t *w, uint32_t *h, int *kind) {
+    if (!mlnDirectPresentEnabled() || !raw || !w || !h || !kind) return 0;
+    return ds_present_readback(mln_texture, raw, w, h, kind);
+}
+// b748: convert only the source rectangle (sx, sy, w, h) of the src_w-wide readback into a packed w x h RGBA8 buffer:
+// the window crop the game asked for (nvnWindowSetCrop; BOTW handheld: 1280x720 layout in a 1920x1080 window texture), so
+// the presenter fits that rectangle to the window instead of the whole canvas.
+extern "C" void mlnDirectPresentConvert(int kind, const unsigned char *src, unsigned char *dst, uint32_t src_w,
+                                        uint32_t sx, uint32_t sy, uint32_t w, uint32_t h) {
+    uint64_t c0 = ds_now_ns();
+    for (uint32_t y = 0; y < h; y++)
+        ds_convert_rgba(kind, src + ((size_t)(sy + y) * src_w + sx) * 4, dst + (size_t)y * w * 4, w);
+    g_cv_ns += ds_now_ns() - c0; g_cv_n++;
+}
+// b738: pipeline present.  Each submitted frame pushes one queue entry (its trailing copy pass wrote the previous
+// present's window texture into its slot's readback buffer; whole-SG timeline seq orders that write).  The presenter
+// pops the OLDEST entry only when a newer one is queued behind it (qn >= 2): the entry it takes was submitted a whole
+// frame earlier, so its GPU work had a full frame to finish.  Returns 0 (caller falls back to synchronous readback)
+// when the pipeline is off or fewer than two entries are queued (first frame, zero-pass frames).
+extern "C" int mlnDirectPresentPipelined(void *mln_texture, const unsigned char **raw, uint32_t *w, uint32_t *h, int *kind) {
+    if (!mlnDirectPresentEnabled() || !ds_pipe_on() || g_pip.qn < 2 || !raw || !w || !h || !kind) return 0;
+    DPipQEnt e = g_pip.q[g_pip.qh];
+    g_pip.qh = (g_pip.qh + 1) & 7;
+    g_pip.qn--;
+    DPipRb *r = &g_pip.rb[e.rbslot];
+    if (!r->res || !r->map) { g_pip.stat_drop++; return 0; }
+    uint64_t q0 = ds_now_ns();
+    if (e.key != g_pip.present_tex) {
+        // b741: the popped entry e (submitted in frame f-1) holds the copy of the texture frame f-1 rendered; the
+        // present before this one must have asked for that same texture.  Any other state (a frame that rendered
+        // nothing, a skipped copy) -> let the caller take the synchronous readback of the current texture.
+        if (g_pip.stat_drop < 8)
+            dlog("shadow: pipe present key %p vs prev arg %p seq=%llu rbslot=%u -> sync fallback", e.key, g_pip.present_tex,
+                 (unsigned long long)e.seq, e.rbslot);
+        g_pip.stat_drop++;
+        return 0;
+    }
+    ds_pip_wait_seq(e.seq, 1);
+    uint64_t q1 = ds_now_ns();
+    const uint64_t bytes = (uint64_t)e.w * e.h * 4;
+    if (g_api.InvalidateMappedMemoryRanges) {  // host-cached memory: pull the copy pass's writes into the CPU cache
+        MlnMappedMemoryRangeDescriptor ir{};
+        ir.memory = r->mem; ir.offset = 0; ir.size = bytes;
+        g_api.InvalidateMappedMemoryRanges(g_ds.ctx.dev, 1, &ir);
+    }
+    uint64_t q2 = ds_now_ns();
+    g_pip.stat_poll_ns += q1 - q0;  // Pipelined total minus invalidate = timeline read/poll + bookkeeping
+    g_pip.stat_inv_ns += q2 - q1;
+    g_pip.stat_body_n++;
+    {   // b740 debug: detect an all-zero readback (the presented-black flash) and log its context
+        const unsigned char *m = (const unsigned char *)r->map;
+        uint32_t nz = 0;
+        for (int k = 0; k < 64; k++) { uint32_t off = (uint32_t)(((uint64_t)bytes * (uint64_t)k) / 64u); nz += (m[off] | m[off + 1] | m[off + 2]); }
+        if (ds_pip_trace_on(e.seq)) {  // b744: pointer / wr_frame trace around each pipelined present
+            DImg *xim = ds_find_img(e.key);
+            dlog("trpop pres=%u seq=%llu key=%p arg=%p nz=%u xD=%d xwr=%u ximg=%p eimg=%p eq=%d xw=%u xh=%u xfmt=%d qn=%d",
+                 g_pip.stat_pres, (unsigned long long)e.seq, e.key, mln_texture, nz,
+                 xim ? (int)(xim - g_ds.imgs) : -1, xim ? xim->wr_frame : 0u, xim ? (void *)xim->img : nullptr, e.img,
+                 (xim && xim->img == e.img) ? 1 : 0, xim ? xim->w : 0u, xim ? xim->h : 0u, xim ? (int)xim->fmt : -1, g_pip.qn);
+        }
+        if (!nz && bytes >= 4096) {
+            // b742 diagnostic: is the buffer really all-zero (GPU wrote zeros) or was the read too early / cache stale?
+            // Block until the whole queue is idle, invalidate again and recount.
+            if (g_api.QueueWaitIdle && g_ds.ctx.queue) g_api.QueueWaitIdle(g_ds.ctx.queue);
+            if (g_api.InvalidateMappedMemoryRanges) {
+                MlnMappedMemoryRangeDescriptor ir2{};
+                ir2.memory = r->mem; ir2.offset = 0; ir2.size = bytes;
+                g_api.InvalidateMappedMemoryRanges(g_ds.ctx.dev, 1, &ir2);
+            }
+            uint32_t nz2 = 0;
+            for (int k = 0; k < 64; k++) { uint32_t off = (uint32_t)(((uint64_t)bytes * (uint64_t)k) / 64u); nz2 += (m[off] | m[off + 1] | m[off + 2]); }
+            uint64_t vnow = 0;
+            if (g_api.GetTimelineValue) g_api.GetTimelineValue(g_ds.ctx.dev, g_pip.tl, &vnow);
+            // b743: independent synchronous readback of the SAME texture (the one this entry copied): does the
+            // texture itself hold zeros at this point, or did only the SG's copy pass miss?
+            const unsigned char *zraw = nullptr; uint32_t zw = 0, zh = 0; int zk = 0;
+            int zok = ds_present_readback(e.key, &zraw, &zw, &zh, &zk);
+            uint32_t nz3 = 0;
+            if (zok && zraw) {
+                uint64_t zb = (uint64_t)zw * zh * 4;
+                for (int k = 0; k < 64; k++) { uint32_t off = (uint32_t)((zb * (uint64_t)k) / 64u); nz3 += (zraw[off] | zraw[off + 1] | zraw[off + 2]); }
+            }
+            dlog("shadow: pipe ZERO pres=%u seq=%llu rbslot=%u qn=%d key=%p arg=%p w=%u h=%u kind=%d rbmap=%p qh=%d | after idle: nz2=%u tlnow=%llu sync nz3=%u zok=%d",
+                 g_pip.stat_pres, (unsigned long long)e.seq, e.rbslot, g_pip.qn, e.key, mln_texture, e.w, e.h,
+                 e.kind, (const void *)m, g_pip.qh, nz2, (unsigned long long)vnow, nz3, zok);
+        }
+    }
+    *raw = (const unsigned char *)r->map;
+    *w = e.w; *h = e.h; *kind = e.kind;
+    g_pip.stat_pres++;
+    return 1;
+}
+// b731/b738: remember the window texture the presenter asked for last; ds_frame_submit_pipe appends the readback copy
+// of that texture as the last pass of the NEXT frame's SG (frame f copies T_{f-1}, presented at f+1's present).
+extern "C" void mlnDirectPresentNoteTex(void *mln_texture) {
+    ds_pip_init_fields();
+    if (ds_pip_trace_on(g_pip.seq)) {
+        static unsigned tn;
+        DImg *im = ds_find_img(mln_texture);
+        dlog("trnote n=%u arg=%p D%d wr=%u", ++tn, mln_texture, im ? (int)(im - g_ds.imgs) : -1, im ? im->wr_frame : 0u);
+    }
+    if (g_pip.recent[0] != mln_texture) {
+        g_pip.recent[1] = g_pip.recent[0];
+        g_pip.recent[0] = mln_texture;
+    }
+    g_pip.present_tex = mln_texture;
+}
+extern "C" int mlnDirectPipeOn(void) { return ds_pipe_on() ? 1 : 0; }
+// b725/b726/b731: breakdown of direct present readback + submit_objects + conversion, averaged per occurrence (ms).
+// out[0..8]: dp_og, dp_submit_objects_total(=oop incl create+dg/sg+qs+wait+destroy), conv(ms per convert call), dp_n,
+// so_create, so_qs, so_wt, so_des, so_n.  out[9..15] (b731 pipeline, averaged over the print window): pip_pwait_ms,
+// pip_pres_n, pip_drop_n, pip_retire_wait_ms, pip_timeout_n, pip_qn, pip_retire_n.  Reset after read.
+extern "C" void mlnDirectPresentBrk(double *out) {
+    double dn = g_dp_t_n ? (double)g_dp_t_n : 1.0, sn = g_so_n ? (double)g_so_n : 1.0;
+    double cvn = g_cv_n ? (double)g_cv_n : 1.0;
+    out[0] = (double)g_dp_t_og / dn / 1e6; out[1] = (double)g_dp_t_oop / dn / 1e6; out[2] = (double)g_cv_ns / cvn / 1e6;
+    out[3] = (double)g_dp_t_n;
+    out[4] = (double)g_so_t_create / sn / 1e6; out[5] = (double)g_so_t_qs / sn / 1e6; out[6] = (double)g_so_t_wt / sn / 1e6;
+    out[7] = (double)g_so_t_des / sn / 1e6; out[8] = (double)g_so_n;
+    double pwn = g_pip.stat_pwait_n ? (double)g_pip.stat_pwait_n : 1.0;
+    double rwn = g_pip.stat_retire_n ? (double)g_pip.stat_retire_n : 1.0;
+    out[9] = (double)g_pip.stat_pwait_ns / pwn / 1e6;
+    out[10] = (double)g_pip.stat_pres;
+    out[11] = (double)g_pip.stat_drop;
+    out[12] = (double)g_pip.stat_retire_ns / rwn / 1e6;
+    out[13] = (double)g_pip.stat_timeout;
+    out[14] = (double)g_pip.qn;
+    out[15] = (double)g_pip.stat_retire_n;
+    double pbn = g_pip.stat_body_n ? (double)g_pip.stat_body_n : 1.0;
+    out[16] = (double)g_pip.stat_poll_ns / pbn / 1e6;
+    out[17] = (double)g_pip.stat_inv_ns / pbn / 1e6;
+    out[18] = (double)g_pip.stat_body_n;
+    g_pip.stat_poll_ns = 0; g_pip.stat_inv_ns = 0; g_pip.stat_body_n = 0;
+    g_pip.stat_pwait_ns = 0; g_pip.stat_pwait_n = 0;
+    g_pip.stat_retire_ns = 0; g_pip.stat_retire_n = 0;
+    g_pip.stat_pres = 0; g_pip.stat_drop = 0;
+    g_dp_t_og = g_dp_t_oop = g_dp_t_n = 0;
+    g_cv_ns = g_cv_n = 0;
+    g_so_t_create = g_so_t_qs = g_so_t_wt = g_so_t_des = g_so_n = 0;
 }
 
 extern "C" void mlnDSBeginRender(const DShadowRt *rt) { ds_begin_render(rt); }
@@ -6741,14 +8152,14 @@ extern "C" void mlnDirectShadowBeginFrame(uint32_t frame) {
         if (e && *e) g_ds_always = atoi(e) ? 1 : 0;
         else g_ds_always = ds_present_env() ? 1 : 0;
     }
-    if (!g_ds_batch_init) { const char *e = getenv("LARECOMP_MLN_DIRECT_BATCH"); g_ds_batch = (e && *e && atoi(e) != 0) ? 1 : 0;  /* b646: default per-scope submit (batch=1 in one SG gave wrong RT reads: sharp key art / missing blur on the save-list + title frames) */ g_ds_batch_init = 1; }
+    if (!g_ds_batch_init) { const char *e = getenv("LARECOMP_MLN_DIRECT_BATCH"); g_ds_batch = (e && *e && atoi(e) == 0) ? 0 : 1;  /* b723: default one SG per frame (batch); re-verified 2027-01-02 on b722: gameplay 5.3fps@1080p, title/savelist correct (31.5/35.8fps). LARECOMP_MLN_DIRECT_BATCH=0 = per-scope submit */ g_ds_batch_init = 1; }
     // b509: a frame may span several command-buffer runs (mlnVkLower per cb, all with the same frame number);
     // the epoch starts on the first run and ends in mlnDirectShadowFrameEnd.
     if (!g_ds_epoch_valid || frame != g_ds_epoch_frame) {
         g_ds_epoch_valid = 1;
         g_ds_epoch_frame = frame;
         g_ds_capture_now = 0;
-        ds_arena_reset();
+        if (!ds_pip_begin_frame()) ds_arena_reset();  // b731: pipeline picks this frame's slot + resets that slot's arena
     }
     // Optional host-driven capture: a file appearing in the app files dir triggers capture on the next frame.
     const char *tf = getenv("LARECOMP_MLN_DIRECT_TRIGGER_FILE");
@@ -6828,17 +8239,20 @@ extern "C" void mlnDirectShadowEndFrame(void) {
 // b509: end of one nvnQueueSubmitCommands frame (called from mlnVkSubmitFrame): submit the pass batch, wait once,
 // release per-frame objects + arena, and report the capture dump.
 extern "C" void mlnDirectShadowFrameEnd(void) {
-    if (!g_ds_batch_init) { const char *e = getenv("LARECOMP_MLN_DIRECT_BATCH"); g_ds_batch = (e && *e && atoi(e) != 0) ? 1 : 0;  /* b646: default per-scope submit (batch=1 in one SG gave wrong RT reads: sharp key art / missing blur on the save-list + title frames) */ g_ds_batch_init = 1; }
+    if (!g_ds_batch_init) { const char *e = getenv("LARECOMP_MLN_DIRECT_BATCH"); g_ds_batch = (e && *e && atoi(e) == 0) ? 0 : 1;  /* b723: default one SG per frame (batch); re-verified 2027-01-02 on b722: gameplay 5.3fps@1080p, title/savelist correct (31.5/35.8fps). LARECOMP_MLN_DIRECT_BATCH=0 = per-scope submit */ g_ds_batch_init = 1; }
     if (g_ds_batch && g_npasses) ds_frame_submit();
     if (g_ds_capture_now) {
         g_ds_capture_now = 0;
         if (g_ds_batch || ds_capture_allruns_on()) ds_capture_report();
     }
-    if (g_ds_always && g_ds_frames_sub && (g_ds_frames_sub % 10) == 0) {
+    if (!g_ds_batch && g_ds_always) g_ds_frames_ps++;  // b720: perf report for the default per-scope submit path
+    uint32_t pfr = g_ds_batch ? g_ds_frames_sub : g_ds_frames_ps;
+    if (g_ds_always && pfr && (pfr % 10) == 0) {
         uint64_t cap = 0;
-        for (uint32_t i = 0; i < g_arena_n; i++) cap += g_arena[i].cap;
+        for (uint32_t i = 0; i < g_arena[0].n; i++) cap += g_arena[0].ch[i].cap;
+        for (uint32_t i = 0; i < g_arena[1].n; i++) cap += g_arena[1].ch[i].cap;
         dlog("shadow: perf frames=%u scopes=%u sub=%u draw_ok=%u pipes=%u draw_ms/f=%.2f pipe_ms/f=%.2f gmem_ms/f=%.2f bs_ms/f=%.2f rest_ms/f=%.2f dynchk/f=%u/%.1fMB/%.2fms scope_ms/f=%.2f submit_ms/f=%.2f [sg=%.2f qs=%.2f wt=%.2f ds=%.2f] arena=%.0fMB/%u chunks",
-             g_ds_frames_sub, g_ds.stat_scopes, g_ds.stat_scopes_sub, g_ds.stat_draws_ok, g_ds.npipes,
+             pfr, g_ds.stat_scopes, g_ds.stat_scopes_sub, g_ds.stat_draws_ok, g_ds.npipes,
              (double)g_ds_t_draw_ns / 10.0 / 1e6, (double)g_ds_t_pipe_ns / 10.0 / 1e6, (double)g_ds_t_gmem_ns / 10.0 / 1e6,
              (double)g_ds_t_bs_ns / 10.0 / 1e6,
              (double)(g_ds_t_draw_ns - g_ds_t_pipe_ns - g_ds_t_gmem_ns - g_ds_t_bs_ns) / 10.0 / 1e6,
@@ -6846,19 +8260,21 @@ extern "C" void mlnDirectShadowFrameEnd(void) {
              (double)g_ds_t_scope_ns / 10.0 / 1e6, (double)g_ds_t_submit_ns / 10.0 / 1e6,
              (double)g_ds_t_sg_ns / 10.0 / 1e6, (double)g_ds_t_qs_ns / 10.0 / 1e6, (double)g_ds_t_wt_ns / 10.0 / 1e6,
              (double)g_ds_t_ds_ns / 10.0 / 1e6,
-             (double)cap / 1048576.0, g_arena_n);
+             (double)cap / 1048576.0, g_arena[0].n + g_arena[1].n);
         g_ds_t_scope_ns = 0;
         g_ds_t_submit_ns = 0;
         g_ds_t_sg_ns = 0; g_ds_t_qs_ns = 0; g_ds_t_wt_ns = 0; g_ds_t_ds_ns = 0;
-        dlog("shadow: perf2 keep_ms/f=%.2f og_ms/f=%.2f(%u/f) snap_ms/f=%.2f(%u/f %.1fMB/f) plans=%u hits=%u miss=%u updfail=%u bsfill=%.2f bsupd=%.2f bscrt=%.2f dsog=%.2f dsbs=%.2f dsdg=%.2f nt=%u ni=%u",
+        dlog("shadow: perf2 keep_ms/f=%.2f og_ms/f=%.2f(%u/f) snap_ms/f=%.2f(%u/f %.1fMB/f) plans=%u hits=%u miss=%u updfail=%u bsfill=%.2f bsupd=%.2f bscrt=%.2f dsog=%.2f dsbs=%.2f dsdg=%.2f txfl=%.2f(%u/%u/f) nt=%u ni=%u",
              (double)g_ds_t_keep_ns / 10.0 / 1e6, (double)g_ds_t_og_ns / 10.0 / 1e6,
              g_ds_og_n / 10, (double)g_ds_t_snap_ns / 10.0 / 1e6, g_ds_snap_n / 10,
              (double)g_ds_snap_bytes / 10.0 / 1048576.0, g_nplans, g_stat_plan_hits, g_stat_plan_miss, g_stat_plan_upd_fail,
              (double)g_ds_t_bsfill_ns / 10.0 / 1e6, (double)g_ds_t_bsupd_ns / 10.0 / 1e6,
              (double)g_ds_t_bscrt_ns / 10.0 / 1e6, (double)g_ds_t_dsog_ns / 10.0 / 1e6,
-             (double)g_ds_t_dsbs_ns / 10.0 / 1e6, (double)g_ds_t_dsdg_ns / 10.0 / 1e6, g_ds.ntexs, g_ds.nimgs);
+             (double)g_ds_t_dsbs_ns / 10.0 / 1e6, (double)g_ds_t_dsdg_ns / 10.0 / 1e6,
+             (double)g_ds_t_texup_ns / 10.0 / 1e6, g_ds_texflush_n / 10, g_ds_texflushed_n / 10, g_ds.ntexs, g_ds.nimgs);
         g_ds_t_bsfill_ns = 0; g_ds_t_bsupd_ns = 0; g_ds_t_bscrt_ns = 0;
         g_ds_t_dsog_ns = 0; g_ds_t_dsbs_ns = 0; g_ds_t_dsdg_ns = 0;
+        g_ds_t_texup_ns = 0; g_ds_texflush_n = 0; g_ds_texflushed_n = 0;
         g_ds_t_keep_ns = 0; g_ds_t_og_ns = 0; g_ds_t_snap_ns = 0; g_ds_snap_n = 0; g_ds_og_n = 0; g_ds_snap_bytes = 0;
         g_ds_t_draw_ns = 0;
         g_ds_t_pipe_ns = 0;
@@ -6869,6 +8285,7 @@ extern "C" void mlnDirectShadowFrameEnd(void) {
         g_ds_t_dynchk_ns = 0;
     }
     if (g_ds_always && g_ds_frames_sub >= 100000) {}
-    ds_arena_reset();
+    if (g_pip.submitted) g_pip.submitted = 0;  // b731: async submit -> this slot's arena stays live for the GPU
+    else ds_arena_reset();
     g_ds_epoch_valid = 0;
 }

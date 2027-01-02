@@ -5,6 +5,9 @@
 #   nx2m start -Backend nvn|vulkan|mln [-EnvExtra "K=V ..."] [-TimeoutSec N]
 #   nx2m run   -Backend nvn|vulkan|mln [-SavePoint <name>] [-EnvExtra "K=V ..."] [-MinFrames N] [-TimeoutSec N]
 #                                   force-stop -> aa start -> (restore save point) -> start game -> wait frames >= MinFrames
+#   -MlnShadow on|off|compute       mln mode only: Vulkan lowering as a debug shadow frame next to the direct Maleoon
+#                                   renderer (LARECOMP_MLN_VK_SHADOW; default on). off = direct only, compute = Vulkan
+#                                   compute only. Ignored by the vulkan/nvn backends (no mln presence there).
 #   nx2m saves                      list local save snapshots (work\saves\<name>) and the device's current save / save-points
 #   nx2m snap <name>                snapshot files/save -> files/save-points/<name> (in the app) + mirror to work\saves\<name>
 #   nx2m pushpoint <name>           PC mirror work\saves\<name> -> device files/save-points/<name> (hdc file send -b, recursive)
@@ -28,6 +31,7 @@ param(
   [Parameter(Position = 1)][string]$Arg = '',
   [string]$Backend = 'nvn',
   [string]$EnvExtra = '',
+  [string]$MlnShadow = '',
   [int]$TimeoutSec = 60,
   [int]$MinFrames = 0,
   [string]$Stage = '',
@@ -145,6 +149,13 @@ function Mirror-SavePoint([string]$Name) {
   $files = (Get-ChildItem -LiteralPath $dst -Recurse -File | Measure-Object).Count
   $mb = [math]::Round(((Get-ChildItem -LiteralPath $dst -Recurse -File | Measure-Object Length -Sum).Sum) / 1MB, 1)
   return "mirror: $files files, $mb MB -> $dst"
+}
+
+# -MlnShadow on|off|compute -> LARECOMP_MLN_VK_SHADOW=<v> in the run's driver_env (mln mode only; the runtime ignores
+# it in the vulkan/nvn backends, where the Vulkan lowering is the main renderer rather than a shadow frame).  b726: off by default.
+if ($MlnShadow) {
+  $tok = "LARECOMP_MLN_VK_SHADOW=$MlnShadow"
+  $EnvExtra = if ($EnvExtra) { "$tok $EnvExtra" } else { $tok }
 }
 
 $exit = 0

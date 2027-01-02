@@ -25,6 +25,7 @@
 extern const char *rt_data_root(void);
 // b619: direct-backend switch (mln_maleoon.cpp); the vertex textureSize table rewrite is for the MLN direct renderer only
 int mlnDirectShadowEnabled(void);
+int mln_gfx_mode_direct(void);  // b680: mln_backend.c: 1 only in mln mode (direct Maleoon lowering)
 
 // b79: LARECOMP_MLN_SAVE_GLSL=1 dumps every translated MLN shader's GLSL into <rt_data_root()>/build/glsl/<code>_<vs|fs>.glsl
 // (same layout/name as legacy exec.c save_glsl, so the legacy dump tooling works)
@@ -336,6 +337,99 @@ static char *glsl_dbg_patch(const char *src, int stage, uint64_t code) {
                                 cur = glsl_dbg_chain(cur, "c0[1] = as_f(r1);", "c0[1] = uintBitsToFloat(r7);");
                                 cur = glsl_dbg_chain(cur, "c0[2] = as_f(r2);", "c0[2] = uintBitsToFloat(r10);");
                                 cur = glsl_dbg_chain(cur, "c0[3] = as_f(r3);", "c0[3] = 1.0;");
+                            } else if (!strcmp(mode, "p0dbg")) {
+                                // b696: 0f68c27d probe: c0 = (p0, t8.x, cb1[2][3], 1); c1 = magenta (coverage marker); c2/c3 untouched.
+                                cur = glsl_dbg_chain(cur ? cur : strdup(src), "  uint r0 = 0u;",
+                                                     "  uint r0 = 0u;\n  float dbg0 = 0.0; float dbg1 = 0.0; float dbg2 = 0.0;");
+                                cur = glsl_dbg_chain(cur, "p0 = cmp && pp;",
+                                                     "p0 = cmp && pp; dbg0 = p0 ? 1.0 : 0.0; dbg1 = uintBitsToFloat(r27); dbg2 = uintBitsToFloat(cb1[2][3]);");
+                                cur = glsl_dbg_chain(cur,
+                                    "  c0[0] = as_f(r0);\n  c0[1] = as_f(r1);\n  c0[2] = as_f(r2);\n  c0[3] = as_f(r3);\n  c1[0] = as_f(r4);\n  c1[1] = as_f(r5);\n  c1[2] = as_f(r6);\n  c1[3] = as_f(r7);",
+                                    "  c0[0] = dbg0;\n  c0[1] = clamp(dbg1, 0.0, 1.0);\n  c0[2] = clamp(dbg2, 0.0, 1.0);\n  c0[3] = 1.0;\n  c1[0] = 1.0;\n  c1[1] = 0.0;\n  c1[2] = 1.0;\n  c1[3] = 1.0;");
+                            } else if (!strcmp(mode, "c2p")) {
+                                // b702: b481157a c2 (ly0) base/factor numeric probe.
+                                // c0(RGBA8 clamp) = (base0 r28@460, base1 r41@463, base2 r26@468, 1)
+                                // c1(f122) = (r34 weight@450, r27 depth scalar, t8.y, cb4[1][3])
+                                // c2(f122) = (r40@381, r39@387, r21@460, r6@460)
+                                // c3(f122) = (t5.x LUT, t5.y, t5.z)
+                                cur = glsl_dbg_chain(cur ? cur : strdup(src), "  uint r0 = 0u;",
+                                    "  uint r0 = 0u;\n  float d0_=0.0,d1_=0.0,d2_=0.0,d3_=0.0,d4_=0.0,d5_=0.0,d6_=0.0,d7_=0.0,d8_=0.0,d9_=0.0,d10_=0.0,d11_=0.0,d12_=0.0,d13_=0.0;");
+                                cur = glsl_dbg_chain(cur, "      r45 = as_u(t[2]);\n    }",
+                                    "      r45 = as_u(t[2]);\n    }\n    d11_ = uintBitsToFloat(r0); d12_ = uintBitsToFloat(r1); d13_ = uintBitsToFloat(r45);");
+                                cur = glsl_dbg_chain(cur, "    r34 = floatBitsToUint(saturate(fma(uintBitsToFloat(r27), uintBitsToFloat(cb1[0][2]), (-uintBitsToFloat(r34)))));",
+                                    "    r34 = floatBitsToUint(saturate(fma(uintBitsToFloat(r27), uintBitsToFloat(cb1[0][2]), (-uintBitsToFloat(r34)))));\n    d0_ = uintBitsToFloat(r34); d1_ = uintBitsToFloat(r27);");
+                                cur = glsl_dbg_chain(cur, "    r28 = floatBitsToUint(fma(uintBitsToFloat(r34), uintBitsToFloat(r40), uintBitsToFloat(r39)));",
+                                    "    r28 = floatBitsToUint(fma(uintBitsToFloat(r34), uintBitsToFloat(r40), uintBitsToFloat(r39)));\n    d2_ = uintBitsToFloat(r28); d3_ = uintBitsToFloat(r40); d4_ = uintBitsToFloat(r39); d9_ = uintBitsToFloat(r21); d10_ = uintBitsToFloat(r6);");
+                                cur = glsl_dbg_chain(cur, "    r41 = floatBitsToUint(fma(uintBitsToFloat(r34), uintBitsToFloat(r44), uintBitsToFloat(r41)));",
+                                    "    r41 = floatBitsToUint(fma(uintBitsToFloat(r34), uintBitsToFloat(r44), uintBitsToFloat(r41)));\n    d5_ = uintBitsToFloat(r41);");
+                                cur = glsl_dbg_chain(cur, "    r26 = floatBitsToUint(fma(uintBitsToFloat(r34), uintBitsToFloat(r45), uintBitsToFloat(r46)));",
+                                    "    r26 = floatBitsToUint(fma(uintBitsToFloat(r34), uintBitsToFloat(r45), uintBitsToFloat(r46)));\n    d6_ = uintBitsToFloat(r26);");
+                                cur = glsl_dbg_chain(cur, "    r11 = floatBitsToUint((uintBitsToFloat(r1) * uintBitsToFloat(cb4[1][3])));",
+                                    "    d7_ = uintBitsToFloat(r1); d8_ = uintBitsToFloat(cb4[1][3]);\n    r11 = floatBitsToUint((uintBitsToFloat(r1) * uintBitsToFloat(cb4[1][3])));");
+                                cur = glsl_dbg_chain(cur,
+                                    "  c0[0] = as_f(r0);\n  c0[1] = as_f(r1);\n  c0[2] = as_f(r2);\n  c0[3] = as_f(r3);",
+                                    "  c0[0] = clamp(d2_, 0.0, 1.0);\n  c0[1] = clamp(d5_, 0.0, 1.0);\n  c0[2] = clamp(d6_, 0.0, 1.0);\n  c0[3] = 1.0;");
+                                cur = glsl_dbg_chain(cur,
+                                    "  c1[0] = as_f(r4);\n  c1[1] = as_f(r5);\n  c1[2] = as_f(r6);\n  c1[3] = as_f(r7);\n  c2[0] = as_f(r8);\n  c2[1] = as_f(r9);\n  c2[2] = as_f(r10);\n  c2[3] = as_f(r11);\n  c3[0] = as_f(r12);\n  c3[1] = as_f(r13);\n  c3[2] = as_f(r14);\n  c3[3] = as_f(r15);",
+                                    "  c1[0] = d0_; c1[1] = d1_; c1[2] = d7_; c1[3] = d8_;\n  c2[0] = d3_; c2[1] = d4_; c2[2] = d9_; c2[3] = d10_;\n  c3[0] = d11_; c3[1] = d12_; c3[2] = d13_; c3[3] = 1.0;");
+                                cur = glsl_dbg_chain(cur, "if (ltint[0].w > 0.0f)", "if (false)");
+                            } else if (!strcmp(mode, "c2q")) {
+                                // b702: 0d9a9bac c2 probe. c0 = (base0 r37@455, base1 r35@452, base2 r24@518, 1)
+                                // c1(f122) = (r17 factor, t8.y@445, result0 r22@455, result1 r9@452)
+                                // c2(f122) = (result2 r24@518, t8.x, t8.y)
+                                // c3(f122) = (cb4[1][0..3])
+                                cur = glsl_dbg_chain(cur ? cur : strdup(src), "  uint r0 = 0u;",
+                                    "  uint r0 = 0u;\n  float d0_=0.0,d1_=0.0,d2_=0.0,d3_=0.0,d4_=0.0,d5_=0.0,d6_=0.0,d7_=0.0,d8_=0.0,d9_=0.0;");
+                                cur = glsl_dbg_chain(cur, "    { vec4 t = texture(t8, vec2(uintBitsToFloat(r7), uintBitsToFloat(r6)));\n      r6 = as_u(t[0]);\n      r7 = as_u(t[1]);\n    }",
+                                    "    { vec4 t = texture(t8, vec2(uintBitsToFloat(r7), uintBitsToFloat(r6)));\n      r6 = as_u(t[0]);\n      r7 = as_u(t[1]);\n    }\n    d8_ = uintBitsToFloat(r6); d9_ = uintBitsToFloat(r7);");
+                                cur = glsl_dbg_chain(cur, "    r17 = floatBitsToUint((uintBitsToFloat(r7) * uintBitsToFloat(cb4[1][3])));",
+                                    "    d1_ = uintBitsToFloat(r7);\n    r17 = floatBitsToUint((uintBitsToFloat(r7) * uintBitsToFloat(cb4[1][3])));\n    d0_ = uintBitsToFloat(r17);");
+                                cur = glsl_dbg_chain(cur, "    r9 = floatBitsToUint(fma(uintBitsToFloat(r35), uintBitsToFloat(r9), uintBitsToFloat(r35)));",
+                                    "    d3_ = uintBitsToFloat(r35);\n    r9 = floatBitsToUint(fma(uintBitsToFloat(r35), uintBitsToFloat(r9), uintBitsToFloat(r35)));\n    d5_ = uintBitsToFloat(r9);");
+                                cur = glsl_dbg_chain(cur, "    r22 = floatBitsToUint(fma(uintBitsToFloat(r37), uintBitsToFloat(r22), uintBitsToFloat(r37)));",
+                                    "    d2_ = uintBitsToFloat(r37);\n    r22 = floatBitsToUint(fma(uintBitsToFloat(r37), uintBitsToFloat(r22), uintBitsToFloat(r37)));\n    d6_ = uintBitsToFloat(r22);");
+                                cur = glsl_dbg_chain(cur, "    r24 = floatBitsToUint(fma(uintBitsToFloat(r24), uintBitsToFloat(r30), uintBitsToFloat(r24)));",
+                                    "    d4_ = uintBitsToFloat(r24);\n    r24 = floatBitsToUint(fma(uintBitsToFloat(r24), uintBitsToFloat(r30), uintBitsToFloat(r24)));\n    d7_ = uintBitsToFloat(r24);");
+                                cur = glsl_dbg_chain(cur,
+                                    "  c0[0] = as_f(r0);\n  c0[1] = as_f(r1);\n  c0[2] = as_f(r2);\n  c0[3] = as_f(r3);",
+                                    "  c0[0] = clamp(d2_, 0.0, 1.0);\n  c0[1] = clamp(d3_, 0.0, 1.0);\n  c0[2] = clamp(d4_, 0.0, 1.0);\n  c0[3] = 1.0;");
+                                cur = glsl_dbg_chain(cur,
+                                    "  c1[0] = as_f(r4);\n  c1[1] = as_f(r5);\n  c1[2] = as_f(r6);\n  c1[3] = as_f(r7);\n  c2[0] = as_f(r8);\n  c2[1] = as_f(r9);\n  c2[2] = as_f(r10);\n  c2[3] = as_f(r11);\n  c3[0] = as_f(r12);\n  c3[1] = as_f(r13);\n  c3[2] = as_f(r14);\n  c3[3] = as_f(r15);",
+                                    "  c1[0] = d0_; c1[1] = d1_; c1[2] = d5_; c1[3] = d6_;\n  c2[0] = d7_; c2[1] = d8_; c2[2] = d9_; c2[3] = 1.0;\n  c3[0] = uintBitsToFloat(cb4[1][0]); c3[1] = uintBitsToFloat(cb4[1][1]); c3[2] = uintBitsToFloat(cb4[1][2]); c3[3] = uintBitsToFloat(cb4[1][3]);");
+                                cur = glsl_dbg_chain(cur, "if (ltint[0].w > 0.0f)", "if (false)");
+                            } else if (!strcmp(mode, "lutp")) {
+                                // b704: 2781f18f (12x1 LUT generator) probe.  c0 = (t1.x sample, r4 weight, cube.x code)
+                                // cube.x code: 0 = cube branch not taken, 0.25 = sampled 0.0, 0.25+0.75*v = value
+                                cur = glsl_dbg_chain(cur ? cur : strdup(src), "  uint r0 = 0u;",
+                                    "  uint r0 = 0u;\n  float pt1_ = 0.0; float pr4_ = 0.0; float pc_ = -1.0;");
+                                cur = glsl_dbg_chain(cur,
+                                    "    { vec4 t = texture(t1, vec2(uintBitsToFloat(r0), uintBitsToFloat(r1)));\n      r0 = as_u(t[0]);\n      r1 = as_u(t[1]);\n      r2 = as_u(t[2]);\n    }",
+                                    "    { vec4 t = texture(t1, vec2(uintBitsToFloat(r0), uintBitsToFloat(r1)));\n      r0 = as_u(t[0]);\n      r1 = as_u(t[1]);\n      r2 = as_u(t[2]);\n    }\n    pt1_ = uintBitsToFloat(r0);");
+                                cur = glsl_dbg_chain(cur,
+                                    "    r4 = floatBitsToUint(fma(uintBitsToFloat(r2), uintBitsToFloat(cb1[0][1]), uintBitsToFloat(r4)));",
+                                    "    r4 = floatBitsToUint(fma(uintBitsToFloat(r2), uintBitsToFloat(cb1[0][1]), uintBitsToFloat(r4)));\n    pr4_ = uintBitsToFloat(r4);");
+                                cur = glsl_dbg_chain(cur,
+                                    "    { vec4 t = textureLod(t2, vec3(uintBitsToFloat(r0), uintBitsToFloat(r1), uintBitsToFloat(r2)), uintBitsToFloat(r3));\n      r0 = as_u(t[0]);\n      r1 = as_u(t[1]);\n      r3 = as_u(t[2]);\n    }",
+                                    "    { vec4 t = textureLod(t2, vec3(uintBitsToFloat(r0), uintBitsToFloat(r1), uintBitsToFloat(r2)), uintBitsToFloat(r3));\n      r0 = as_u(t[0]);\n      r1 = as_u(t[1]);\n      r3 = as_u(t[2]);\n    }\n    pc_ = max(pc_, uintBitsToFloat(r0));");
+                                cur = glsl_dbg_chain(cur,
+                                    "    { vec4 t = textureLod(t2, vec3(uintBitsToFloat(r0), uintBitsToFloat(r1), uintBitsToFloat(r2)), uintBitsToFloat(r3));\n      r0 = as_u(t[0]);\n      r1 = as_u(t[1]);\n      r2 = as_u(t[2]);\n    }\n    r7 = cb3[5][1];",
+                                    "    { vec4 t = textureLod(t2, vec3(uintBitsToFloat(r0), uintBitsToFloat(r1), uintBitsToFloat(r2)), uintBitsToFloat(r3));\n      r0 = as_u(t[0]);\n      r1 = as_u(t[1]);\n      r2 = as_u(t[2]);\n    }\n    pc_ = max(pc_, uintBitsToFloat(r0));\n    r7 = cb3[5][1];");
+                                cur = glsl_dbg_chain(cur,
+                                    "    { vec4 t = textureLod(t2, vec3(uintBitsToFloat(r0), uintBitsToFloat(r1), uintBitsToFloat(r2)), uintBitsToFloat(r3));\n      r0 = as_u(t[0]);\n      r1 = as_u(t[1]);\n      r2 = as_u(t[2]);\n    }\n    r7 = cb3[6][0];",
+                                    "    { vec4 t = textureLod(t2, vec3(uintBitsToFloat(r0), uintBitsToFloat(r1), uintBitsToFloat(r2)), uintBitsToFloat(r3));\n      r0 = as_u(t[0]);\n      r1 = as_u(t[1]);\n      r2 = as_u(t[2]);\n    }\n    pc_ = max(pc_, uintBitsToFloat(r0));\n    r7 = cb3[6][0];");
+                                cur = glsl_dbg_chain(cur,
+                                    "  c0[0] = as_f(r0);\n  c0[1] = as_f(r1);\n  c0[2] = as_f(r2);\n  c0[3] = as_f(r3);",
+                                    "  c0[0] = clamp(pt1_, 0.0, 1.0);\n  c0[1] = clamp(pr4_, 0.0, 1.0);\n  c0[2] = (pc_ < 0.0) ? 0.0 : (0.25 + 0.75 * clamp(pc_, 0.0, 1.0));\n  c0[3] = 1.0;");
+                                cur = glsl_dbg_chain(cur, "if (ltint[0].w > 0.0f)", "if (false)");
+                            } else if (!strcmp(mode, "cst")) {
+                                // b708: cube-mip write probe for fdfa1d1c (cube face copy / prefilter).  Ignores the sampled
+                                // colour: c0 = (0.5 write marker, lod r11, sampled r0, 1).  If a cube mip scope really writes
+                                // its (mip, layer) slice view, that subresource becomes nonzero (and G/B tell the lod and the
+                                // sampled value that fed it).
+                                cur = glsl_dbg_chain(cur ? cur : strdup(src),
+                                    "  c0[0] = as_f(r0);\n  c0[1] = as_f(r1);\n  c0[2] = as_f(r2);\n  c0[3] = as_f(r3);",
+                                    "  c0[0] = 0.5;\n  c0[1] = clamp(uintBitsToFloat(r11), 0.0, 1.0);\n  c0[2] = clamp(uintBitsToFloat(r0), 0.0, 1.0);\n  c0[3] = 1.0;");
+                                cur = glsl_dbg_chain(cur, "if (ltint[0].w > 0.0f)", "if (false)");
                             }
                         } else {
                             if (!strcmp(mode, "fullscreen")) {
@@ -790,6 +884,7 @@ static uint32_t g_npairs, g_cpairs, g_nfail;
 // b361: O(1) pair lookup (the old linear scan under g_lock made cache misses ~5.6 us each).
 #define SHADER_PAIR_HT 8192
 static uint32_t *g_pair_ht;
+static uint32_t g_pair_ht_cap;  // b724: current table capacity (power of two; grows to keep load < 3/4)
 static inline uint32_t shader_pair_hash(uint64_t vs_code, uint64_t fs_code, uint64_t flags, uint32_t vs_csize,
                                         uint32_t fs_csize) {
     uint64_t h = vs_code * 0x9e3779b97f4a7c15ull;
@@ -801,18 +896,12 @@ static inline uint32_t shader_pair_hash(uint64_t vs_code, uint64_t fs_code, uint
 }
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 
-// b477: direct Maleoon backend needs the raw SPIR-V words too (vk_module consumes/frees them). Opt-in for now so
-// normal Vulkan runs keep the old memory footprint.
+// b477: direct Maleoon backend needs the raw SPIR-V words too (vk_module consumes/frees them).
+// b680: decided by the graphics mode alone: mln mode keeps them (the direct renderer translates them), the vulkan
+// backend never does (no direct-backend state there, even when LARECOMP_MLN_DIRECT_* knobs are set in the env).
 static int direct_keep_spv(void) {
     static int v = -1;
-    if (v < 0) {
-        const char *e = getenv("LARECOMP_MLN_DIRECT_VALIDATE");
-        const char *e2 = getenv("LARECOMP_MLN_DIRECT_SPV");
-        const char *e3 = getenv("LARECOMP_MLN_DIRECT_SHADOW");
-        const char *e4 = getenv("LARECOMP_MLN_IMPL");
-        v = ((e && *e && atoi(e) != 0) || (e2 && *e2 && atoi(e2) != 0) || (e3 && *e3 && atoi(e3) != 0) ||
-             (e4 && !strcmp(e4, "direct"))) ? 1 : 0;
-    }
+    if (v < 0) v = mln_gfx_mode_direct() ? 1 : 0;
     return v;
 }
 
@@ -1119,10 +1208,28 @@ const MlnShaderPair *mlnShaderPair(uint64_t vs_code, uint32_t vs_max, uint32_t v
     // Only the conventions this target uses are part of the key; the code block addresses + cbuf sizes identify a
     // program pair.  (vs_max is a fixed window; kept out of the key like before.)
     pthread_mutex_lock(&g_lock);
-    if (!g_pair_ht) g_pair_ht = (uint32_t *)calloc(SHADER_PAIR_HT, sizeof *g_pair_ht);
+    if (!g_pair_ht) { g_pair_ht = (uint32_t *)calloc(SHADER_PAIR_HT, sizeof *g_pair_ht); if (g_pair_ht) g_pair_ht_cap = SHADER_PAIR_HT; }
+    // b724: grow the table instead of freezing it at 3/4 full.  The old code stopped inserting new pairs once
+    // g_npairs >= 6144: those pairs then missed on every lookup (no linear-scan fallback under g_pair_ht) -> each draw
+    // recompiled its shader pair + allocated a new one; the direct pipe cache followed it up to its 8192 cap and the
+    // renderer dropped every draw afterwards (720p handheld run 16:10 2027-01-02: 1000 ms frames, frozen picture).
+    if (g_pair_ht && (g_npairs + 1) * 4u >= g_pair_ht_cap * 3u) {
+        uint32_t ncap = g_pair_ht_cap * 2u;
+        uint32_t *n = (uint32_t *)calloc(ncap, sizeof *n);
+        if (n) {
+            free(g_pair_ht); g_pair_ht = n; g_pair_ht_cap = ncap;
+            for (uint32_t i = 0; i < g_npairs; i++) {
+                MlnShaderPair *q = g_pairs[i];
+                uint32_t sl = shader_pair_hash(q->vs_code, q->fs_code, q->flags, q->vs_csize, q->fs_csize) & (ncap - 1u);
+                while (g_pair_ht[sl]) sl = (sl + 1u) & (ncap - 1u);
+                g_pair_ht[sl] = i + 1u;
+            }
+            LOG("[mln] shader pair table -> %u slots (pairs=%u)\n", ncap, g_npairs);
+        }
+    }
     if (g_pair_ht) {
-        uint32_t slot = shader_pair_hash(vs_code, fs_code, flags, vs_csize, fs_csize) & (SHADER_PAIR_HT - 1);
-        for (uint32_t n = 0; n < SHADER_PAIR_HT; n++) {
+        uint32_t slot = shader_pair_hash(vs_code, fs_code, flags, vs_csize, fs_csize) & (g_pair_ht_cap - 1u);
+        for (uint32_t n = 0; n < g_pair_ht_cap; n++) {
             uint32_t e = g_pair_ht[slot];
             if (!e) break;
             uint32_t i = e - 1;
@@ -1132,7 +1239,7 @@ const MlnShaderPair *mlnShaderPair(uint64_t vs_code, uint32_t vs_max, uint32_t v
                 pthread_mutex_unlock(&g_lock);
                 return g_pairs[i];
             }
-            slot = (slot + 1) & (SHADER_PAIR_HT - 1);
+            slot = (slot + 1u) & (g_pair_ht_cap - 1u);
         }
     } else {
         for (uint32_t i = 0; i < g_npairs; i++) {
@@ -1232,10 +1339,10 @@ const MlnShaderPair *mlnShaderPair(uint64_t vs_code, uint32_t vs_max, uint32_t v
     }
     p->state = (okv && okf) ? 1 : 2;
     if (p->state != 1) g_nfail++;
-    if (g_pair_ht && g_npairs < SHADER_PAIR_HT * 3 / 4) {
-        uint32_t slot = shader_pair_hash(vs_code, fs_code, flags, vs_csize, fs_csize) & (SHADER_PAIR_HT - 1);
-        while (g_pair_ht[slot]) slot = (slot + 1) & (SHADER_PAIR_HT - 1);
-        g_pair_ht[slot] = g_npairs + 1;
+    if (g_pair_ht) {
+        uint32_t slot = shader_pair_hash(vs_code, fs_code, flags, vs_csize, fs_csize) & (g_pair_ht_cap - 1u);
+        while (g_pair_ht[slot]) slot = (slot + 1u) & (g_pair_ht_cap - 1u);
+        g_pair_ht[slot] = g_npairs + 1u;
     }
     g_npairs++;
     pthread_mutex_unlock(&g_lock);

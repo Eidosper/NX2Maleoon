@@ -124,8 +124,19 @@ static int env_backend(void) {
     return MLN_BACKEND_NVN;
 }
 
+// b680: LARECOMP_MLN_IMPL=direct selects the direct Maleoon lowering (the "mln" mode); anything else is the plain
+// Vulkan lowering ("vulkan" mode).  The old LARECOMP_MLN_DIRECT=1 spelling is folded in so the perf tag and the
+// mode gate can never disagree.
+static int impl_is_direct(void) {
+    const char *impl = getenv("LARECOMP_MLN_IMPL");
+    if (impl && *impl && (strcmp(impl, "direct") == 0 || strcmp(impl, "maleoon") == 0 || strcmp(impl, "mln") == 0 ||
+                          strcmp(impl, "1") == 0)) return 1;
+    const char *direct = getenv("LARECOMP_MLN_DIRECT");
+    if (direct && *direct && atoi(direct) != 0) return 1;
+    return 0;
+}
+
 void mln_backend_init(void) {
-    mln_direct_probe_once();
     int want = env_backend();
     const char *st = getenv("LARECOMP_MLN_SELFTEST");
     if (!g_selftest_done && st && *st && strcmp(st, "0") != 0) {
@@ -137,6 +148,8 @@ void mln_backend_init(void) {
     }
     int eff = want;
     if (want == MLN_BACKEND_MLN && !mln_abi_available()) eff = MLN_BACKEND_NVN;
+    // b680: the direct (libmaleoon) probe is part of the mln mode only - never dlopen libmaleoon in the vulkan backend
+    if (eff == MLN_BACKEND_MLN && impl_is_direct()) mln_direct_probe_once();
     // (the very first lookups can happen before driver_env is applied, and stderr is not yet in the log file then:
     //  warn again once the request is visible after the env is in place, not only on the first call)
     if (want == MLN_BACKEND_MLN && eff == MLN_BACKEND_NVN && !g_warned_unavailable) {
@@ -159,12 +172,45 @@ int mln_backend_active(void) {
 
 const char *mln_backend_name(void) { return mln_backend_active() ? "mln" : "nvn"; }
 
+// b680: the graphics mode of this run (see mln.h).  Requires the MLN front end to be active (LARECOMP_BACKEND=mln +
+// LARECOMP_MLN_VK=1); within it LARECOMP_MLN_IMPL=direct picks the direct Maleoon lowering, everything else stays pure
+// Vulkan lowering.
+int mln_gfx_mode(void) {
+    if (!mln_backend_active()) return MLN_MODE_NVN;
+    return impl_is_direct() ? MLN_MODE_MLN : MLN_MODE_VULKAN;
+}
+
+int mln_gfx_mode_direct(void) { return mln_gfx_mode() == MLN_MODE_MLN; }
+
+// b680: debug shadow frame switch of mln mode (see mln.h).  Read once.  Only mln mode has a shadow frame: the vulkan
+// backend's Vulkan lowering is its main renderer (always 1 there), and nvn mode never reaches it.
+int mln_vk_shadow_level(void) {
+    static int v = -1;
+    if (v < 0) {
+        int lv = 0;  // b726: MLN mode runs direct-only by default (the Vulkan shadow frame doubles CPU + GPU work: title GPU 14.6 -> 4.1 ms); LARECOMP_MLN_VK_SHADOW=on|compute re-enables it for debugging
+        if (mln_gfx_mode_direct()) {
+            const char *e = getenv("LARECOMP_MLN_VK_SHADOW");
+            if (e && *e) {
+                if (strcmp(e, "0") == 0 || strcmp(e, "off") == 0 || strcmp(e, "false") == 0 || strcmp(e, "no") == 0) lv = 0;
+                else if (strcmp(e, "2") == 0 || strcmp(e, "compute") == 0) lv = 2;
+                else lv = 1;
+            } else {
+                const char *e2 = getenv("LARECOMP_MLN_DIRECT_ONLY");  // b640 legacy alias (unset == direct only now)
+                int m = (e2 && *e2) ? atoi(e2) : 1;
+                lv = (m == 1) ? 0 : (m == 2 ? 2 : 1);
+            }
+        }
+        v = lv;
+        if (mln_gfx_mode_direct()) LOG("[mln] gfx mode=%s vk-shadow=%s\n", mln_lowering_name(), lv == 0 ? "off" : (lv == 2 ? "compute-only" : "on"));
+        else LOG("[mln] gfx mode=%s (no mln-mode code: direct renderer off, vk-shadow n/a)\n", mln_lowering_name());
+    }
+    return v;
+}
+
 const char *mln_lowering_name(void) {
-    if (!mln_backend_active()) return "NVN";
-    const char *impl = getenv("LARECOMP_MLN_IMPL");
-    if (impl && *impl && (strcmp(impl, "direct") == 0 || strcmp(impl, "maleoon") == 0 || strcmp(impl, "mln") == 0))
-        return "Mln";
-    const char *direct = getenv("LARECOMP_MLN_DIRECT");
-    if (direct && *direct && atoi(direct) != 0) return "Mln";
-    return "Vulkan";
+    switch (mln_gfx_mode()) {
+        case MLN_MODE_NVN: return "NVN";
+        case MLN_MODE_MLN: return "Mln";
+        default: return "Vulkan";
+    }
 }

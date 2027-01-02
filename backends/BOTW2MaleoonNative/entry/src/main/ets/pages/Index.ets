@@ -109,16 +109,21 @@ function jsonWithDriverEnv(text: string, env: string): string {
 // make sure MLN's Vulkan emission switch is on for the MLN-based lowerings (mln_abi_available() needs LARECOMP_MLN_VK)
 // and gone for nvn.
 //   nvn    : NVN backend (LARECOMP_BACKEND=nvn)
-//   vulkan : MLN lowering emitting Vulkan (LARECOMP_BACKEND=mln, LARECOMP_MLN_VK=1)
-//   mln    : MLN direct-Maleoon lowering (LARECOMP_MLN_IMPL=direct)
+//   vulkan : MLN front end -> Vulkan lowering only (LARECOMP_BACKEND=mln, LARECOMP_MLN_VK=1).  No mln-mode presence:
+//            the LARECOMP_MLN_DIRECT_* / LARECOMP_MLN_IMPL_* tokens are stripped so nothing of the direct Maleoon
+//            renderer can be switched on from here.
+//   mln    : MLN front end -> direct Maleoon lowering (LARECOMP_MLN_IMPL=direct).  May run the Vulkan lowering as a
+//            debug shadow frame: LARECOMP_MLN_VK_SHADOW=1|0|compute (default 1 = on) can be passed via EnvExtra.
 function envFor(env: string, backend: string): string {
   const out: string[] = [];
   const parts = env.split(' ');
+  const mlnMode = backend === 'mln';
   for (let i = 0; i < parts.length; i++) {
     const t = parts[i].trim();
     if (t.length === 0) continue;
     if (t.startsWith('LARECOMP_BACKEND=') || t.startsWith('LARECOMP_MLN_VK=') ||
-      t.startsWith('LARECOMP_MLN_IMPL=')) continue;
+      t.startsWith('LARECOMP_MLN_IMPL=') || t.startsWith('LARECOMP_MLN_DIRECT=')) continue;
+    if (!mlnMode && t.startsWith('LARECOMP_MLN_DIRECT_')) continue;   // direct (mln-mode) knobs never leak into nvn/vulkan
     out.push(t);
   }
   if (backend === 'nvn') {

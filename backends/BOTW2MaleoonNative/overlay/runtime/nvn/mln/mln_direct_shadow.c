@@ -108,8 +108,11 @@ static void fill_rt(DShadowRt *o, const MlnRenderTargets *rt) {
     }
 }
 
+// b724: per-stage texture-valid mask handed to the previous fill_state() call.  fill_state() no longer memsets the
+// whole DShadowState (~54 KB) on every draw (51 MB per 1000 draws): every non-texture field is fully overwritten
+// below, and texture slots that dropped out of a stage's tex_valid_mask are invalidated explicitly.
+static uint32_t g_fill_state_tmask[DS_SHADOW_SETS];
 static void fill_state(DShadowState *o, const MlnLowerState *st) {
-    memset(o, 0, sizeof *o);
     for (uint32_t s = 0; s < DS_SHADOW_SETS && s < MLN_LOWER_STAGES; s++) {
         for (uint32_t q = 0; q < DS_SHADOW_UNI_SLOTS && q < MLN_LOWER_UNI_SLOTS; q++) {
             o->uni[s][q].addr = st->uni[s][q].addr;
@@ -121,7 +124,19 @@ static void fill_state(DShadowState *o, const MlnLowerState *st) {
             o->ssbo[s][q].size = st->ssbo[s][q].size;
             o->ssbo[s][q].valid = st->ssbo[s][q].valid;
         }
+        // b714: only the slots ever bound in this stage carry data (tex_valid_mask); the rest stay as memset left
+        // them (valid=0, ptr=NULL) exactly like a fill_tex_full of an unbound slot would produce.  This used to run
+        // 8 stages x 32 slots = 256 fill_tex_full() copies (each a 200-byte memset + field copies) on EVERY draw.
+        uint32_t tmask = st->tex_valid_mask[s];
+        uint32_t drop = g_fill_state_tmask[s] & ~tmask;
+        while (drop) {
+            uint32_t q = (uint32_t)__builtin_ctz(drop);
+            drop &= drop - 1u;
+            if (q < DS_SHADOW_TEX_SLOTS && q < MLN_LOWER_TEX_SLOTS) { o->tex[s][q].valid = 0; o->tex[s][q].ptr = NULL; }
+        }
+        g_fill_state_tmask[s] = tmask;
         for (uint32_t q = 0; q < DS_SHADOW_TEX_SLOTS && q < MLN_LOWER_TEX_SLOTS; q++) {
+            if (!(tmask & (1u << q))) continue;
             const MlnLowerTexBind *tb = &st->tex[s][q];
             fill_tex_full(&o->tex[s][q], tb, tb->valid);
         }
@@ -238,7 +253,7 @@ static void b_draw(void *u, const MlnLowerDraw *d, const MlnLowerState *st) {
                                             fs->code_size ? (uint32_t)fs->code_size : 0x10000u, fs->const_size,
                                             fs->const_addr, fs->const_size, flags);
     if (!sp) return;
-    DShadowState ds;
+    static DShadowState ds;  // b724: persistent (single-threaded bridge) — no per-draw 54 KB stack object / memset
     DShadowKey dk;
     DShadowDraw dd;
     fill_state(&ds, st);
